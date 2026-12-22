@@ -1,0 +1,52 @@
+{
+  "coda": 1,
+  "id": "kugou",
+  "name": {
+    "zh-Hans": "酷狗音乐",
+    "en": "Kugou Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "酷狗 TOP500 榜单、全网曲库检索与标准同步歌词；支持官方扫码与手机验证码登录",
+  "brandColor": "#0088FF",
+  "order": 30,
+  "overseas": false,
+  "authBadges": ["扫码", "手机验证码", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "mobilecdn.kugou.com",
+    "m.kugou.com",
+    "krcs.kugou.com",
+    "lyrics.kugou.com",
+    "login-user.kugou.com",
+    "www.kugou.com"
+  ],
+  "sources": [
+    {
+      "id": "kugou",
+      "name": {
+        "zh-Hans": "酷狗音乐",
+        "en": "Kugou Music"
+      },
+      "shortName": {
+        "zh-Hans": "酷狗",
+        "en": "Kugou"
+      },
+      "mark": {
+        "glyph": "K",
+        "image": "assets/icon.png",
+        "palette": ["#0088FF", "#38BDF8", "#0A2340", "#071426"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "explore@1",
+        "auth@1"
+      ]
+    }
+  ]
+}

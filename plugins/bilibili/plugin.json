@@ -1,0 +1,50 @@
+{
+  "coda": 1,
+  "id": "bilibili",
+  "name": {
+    "zh-Hans": "哔哩哔哩音乐",
+    "en": "Bilibili Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "B 站音乐区排行榜、高清音频流直连；支持 B 站官方扫码与收藏夹同步",
+  "brandColor": "#FB7299",
+  "order": 70,
+  "overseas": false,
+  "authBadges": ["扫码", "官方网页", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "api.bilibili.com",
+    "passport.bilibili.com",
+    "www.bilibili.com"
+  ],
+  "sources": [
+    {
+      "id": "bilibili",
+      "name": {
+        "zh-Hans": "哔哩哔哩音乐",
+        "en": "Bilibili Music"
+      },
+      "shortName": {
+        "zh-Hans": "B站音乐",
+        "en": "Bilibili"
+      },
+      "mark": {
+        "glyph": "B",
+        "image": "assets/icon.png",
+        "palette": ["#FB7299", "#FF8FB1", "#381222", "#1C0A12"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ]
+    }
+  ]
+}

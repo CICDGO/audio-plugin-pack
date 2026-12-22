@@ -1,0 +1,58 @@
+{
+  "coda": 1,
+  "id": "qqmusic",
+  "name": {
+    "zh-Hans": "QQ 音乐",
+    "en": "QQ Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "流行热榜、海量曲库搜索与同步歌词；支持本机 QQ 快捷登录、QQ / 微信扫码登录",
+  "brandColor": "#22C55E",
+  "order": 20,
+  "overseas": false,
+  "authBadges": ["本机 QQ 快捷", "QQ / 微信扫码", "官方网页", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "u.y.qq.com",
+    "c.y.qq.com",
+    "y.qq.com",
+    "xui.ptlogin2.qq.com",
+    "ssl.ptlogin2.qq.com",
+    "localhost.ptlogin2.qq.com",
+    "graph.qq.com",
+    "open.weixin.qq.com",
+    "lp.open.weixin.qq.com",
+    "cdn.jsdelivr.net"
+  ],
+  "sources": [
+    {
+      "id": "qqmusic",
+      "name": {
+        "zh-Hans": "QQ 音乐",
+        "en": "QQ Music"
+      },
+      "shortName": {
+        "zh-Hans": "QQ音乐",
+        "en": "QQ Music"
+      },
+      "mark": {
+        "glyph": "Q",
+        "image": "assets/icon.png",
+        "palette": ["#22C55E", "#10B981", "#0C2D1B", "#081A10"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ]
+    }
+  ]
+}

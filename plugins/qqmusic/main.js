@@ -1,0 +1,629 @@
+// QQ 音乐全能力 .codaplugin 扩展：支持热榜/歌单/新碟、搜歌、AMLL 与原生歌词、QQ/微信双通道扫码、本机桌面 QQ 快捷登录与自建/收藏歌单分组。
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const QQ_OAUTH_JUMP = 'https://graph.qq.com/oauth2.0/login_jump';
+const QQ_OAUTH_REDIRECT = 'https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/';
+const QQ_APPID = '716027609';
+const QQ_3RD_AID = '100497308';
+const WX_APPID = 'wx48db31d50e334801';
+const LOCAL_PORTS = [4301, 4300, 4302];
+
+function normalizeUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return 'https:' + s;
+  if (s.startsWith('http://')) return 'https://' + s.slice(7);
+  return s;
+}
+
+function qqCover(albumMid) {
+  const m = String(albumMid || '').trim();
+  return m ? 'https://y.gtimg.cn/music/photo_new/T002R500x500M000' + m + '.jpg' : '';
+}
+
+function hash33(seed, text) {
+  let h = seed | 0;
+  for (let i = 0; i < text.length; i++) {
+    h = (h + (h << 5) + text.charCodeAt(i)) | 0;
+  }
+  return h & 2147483647;
+}
+
+function mergeCookies(base, extra) {
+  const order = [];
+  const map = {};
+  const parts = String(base || '').split(';').concat(String(extra || '').split(';'));
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i].trim();
+    const eq = seg.indexOf('=');
+    if (eq <= 0) continue;
+    const k = seg.slice(0, eq).trim();
+    const v = seg.slice(eq + 1).trim();
+    if (!k || !v) continue;
+    if (!(k in map)) order.push(k);
+    map[k] = v;
+  }
+  return order.map((k) => k + '=' + map[k]).join('; ');
+}
+
+function getCookieValue(cookie, name) {
+  const target = name.toLowerCase();
+  const parts = String(cookie || '').split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i].trim();
+    const eq = seg.indexOf('=');
+    if (eq > 0 && seg.slice(0, eq).trim().toLowerCase() === target) {
+      const val = seg.slice(eq + 1).trim();
+      if (val) return val;
+    }
+  }
+  return '';
+}
+
+function extractUin(cookie) {
+  const keys = ['uin', 'p_uin', 'musicid', 'wxuin'];
+  for (let i = 0; i < keys.length; i++) {
+    const v = getCookieValue(cookie, keys[i]).replace(/\D/g, '');
+    if (v && v !== '0') return v;
+  }
+  return '0';
+}
+
+function collectSetCookies(res) {
+  const arr = Array.isArray(res && res.setCookies) ? res.setCookies : [];
+  const rawHdr = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('set-cookie') : '';
+  const all = arr.length > 0 ? arr : (rawHdr ? [rawHdr] : []);
+  const out = [];
+  for (let i = 0; i < all.length; i++) {
+    const first = String(all[i] || '').split(';')[0].trim();
+    if (first && first.indexOf('=') > 0) out.push(first);
+  }
+  return out.join('; ');
+}
+
+function extractBetween(text, startMarker, endMarker) {
+  const i = text.indexOf(startMarker);
+  if (i < 0) return '';
+  const rest = text.slice(i + startMarker.length);
+  const j = rest.indexOf(endMarker);
+  return j >= 0 ? rest.slice(0, j) : '';
+}
+
+function extractQueryParam(urlStr, key) {
+  const q = String(urlStr || '').split('?')[1] || '';
+  const pairs = q.split('#')[0].split('&');
+  for (let i = 0; i < pairs.length; i++) {
+    const eq = pairs[i].indexOf('=');
+    if (eq > 0 && pairs[i].slice(0, eq) === key) return pairs[i].slice(eq + 1);
+  }
+  return '';
+}
+
+function parsePtuiCb(raw) {
+  const s = raw.indexOf('(');
+  const e = raw.lastIndexOf(')');
+  if (s < 0 || e <= s) return [];
+  return raw.slice(s + 1, e).split(',').map((p) => p.trim().replace(/^['"]|['"]$/g, ''));
+}
+
+function maskUin(uin) {
+  if (uin.length <= 5) return uin;
+  return uin.slice(0, 3) + '****' + uin.slice(-2);
+}
+
+function parseMusicuSong(item) {
+  if (!item || typeof item !== 'object') return null;
+  const mid = String(item.mid || item.songmid || '').trim();
+  const title = String(item.title || item.name || item.songname || '').trim();
+  if (!mid || !title) return null;
+  const artists = Array.isArray(item.singer) ? item.singer.map((s) => String((s && s.name) || '').trim()).filter(Boolean) : [];
+  const albumName = String((item.album && item.album.name) || item.albumname || '');
+  const albumMid = String((item.album && item.album.mid) || item.albummid || '');
+  const interval = Number(item.interval || 0) || 0;
+  return {
+    id: mid,
+    sourceId: 'qqmusic',
+    sourceName: 'QQ 音乐',
+    title,
+    artists: artists.length > 0 ? artists : ['未知歌手'],
+    album: { id: albumMid, name: albumName },
+    albumId: albumMid,
+    albumName,
+    durationMs: interval * 1000,
+    coverUrl: qqCover(albumMid),
+  };
+}
+
+function summarizeGroups(playlists) {
+  const map = {};
+  for (let i = 0; i < playlists.length; i++) {
+    const pl = playlists[i];
+    const gid = pl.groupId || 'qqmusic:created';
+    if (!map[gid]) {
+      map[gid] = { id: gid, name: pl.groupName || '个人歌单', sourceId: 'qqmusic', sourceName: 'QQ 音乐', order: Number(pl.groupOrder || 10), count: 0 };
+    }
+    map[gid].count += 1;
+  }
+  return Object.values(map).sort((a, b) => a.order - b.order);
+}
+
+function activate(coda) {
+  let savedCookie = '';
+  const qrSessions = {};
+  const localSessions = {};
+
+  function randT() {
+    return '0.' + String(Math.floor(Math.random() * 1e16)).padStart(16, '0');
+  }
+
+  async function postMusicu(payload, ck) {
+    const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
+    const effective = ck !== undefined ? ck : savedCookie;
+    if (effective) headers.Cookie = effective;
+    const res = await coda.net.fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      method: 'POST',
+      cookies: false,
+      headers,
+      json: payload,
+      timeout: 10000,
+    });
+    return { data: await res.json(), setCookies: collectSetCookies(res) };
+  }
+
+  async function followCheckSig(startUrl, initCookie) {
+    let url = startUrl;
+    let collected = initCookie;
+    for (let i = 0; i < 5; i++) {
+      const headers = { 'User-Agent': UA };
+      if (collected) headers.Cookie = collected;
+      let res;
+      try {
+        res = await coda.net.fetch(url, { method: 'GET', cookies: false, redirect: 'manual', headers, timeout: 10000 });
+      } catch (_e) { break; }
+      const extra = collectSetCookies(res);
+      if (extra) collected = mergeCookies(collected, extra);
+      const loc = res.headers.get('location') || '';
+      if (loc && loc.startsWith('http')) url = loc;
+      else break;
+    }
+    return collected;
+  }
+
+  async function exchangeQqOauth(cookies) {
+    const pSkey = getCookieValue(cookies, 'p_skey') || getCookieValue(cookies, 'skey');
+    if (!pSkey) return '';
+    const gtk = hash33(5381, pSkey);
+    const res = await coda.net.fetch('https://graph.qq.com/oauth2.0/authorize', {
+      method: 'POST',
+      cookies: false,
+      redirect: 'manual',
+      headers: { 'User-Agent': UA, Referer: 'https://graph.qq.com/oauth2.0/show', Cookie: cookies },
+      form: {
+        response_type: 'code',
+        client_id: QQ_3RD_AID,
+        redirect_uri: QQ_OAUTH_REDIRECT,
+        scope: 'get_user_info',
+        state: 'state',
+        switch: '',
+        from_ptlogin: '1',
+        src: '1',
+        update_auth: '1',
+        openapi: '80901010_1030',
+        g_tk: String(gtk),
+        auth_time: String(Date.now()),
+        ui: String(coda.crypto.uuid()).toUpperCase(),
+      },
+      timeout: 10000,
+    });
+    const code = extractQueryParam(res.headers.get('location') || '', 'code');
+    if (!code) return '';
+    const { data, setCookies } = await postMusicu({
+      comm: { g_tk: gtk, platform: 'yqq', ct: 24, cv: 0 },
+      req: { module: 'QQConnectLogin.LoginServer', method: 'QQLogin', param: { code } },
+    }, cookies);
+    let out = setCookies;
+    const d = data && data.req && data.req.data;
+    if (d) {
+      const parts = [];
+      if (d.musickey) { parts.push('qqmusic_key=' + d.musickey); parts.push('qm_keyst=' + d.musickey); }
+      if (d.musicid > 0) parts.push('uin=' + d.musicid);
+      if (parts.length > 0) out = mergeCookies(out, parts.join('; '));
+    }
+    return out;
+  }
+
+  coda.sources.register({
+    id: 'qqmusic',
+    capabilities: {
+      'recommendations@1': {
+        async getRecommendations() {
+          const [topRes, plRes, alRes] = await Promise.all([
+            postMusicu({
+              comm: { ct: 24, cv: 0 },
+              toplist: { module: 'musicToplist.ToplistInfoServer', method: 'GetDetail', param: { topId: 26, offset: 0, num: 18, period: '' } },
+            }).catch(() => null),
+            coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/fcg_get_diss_by_tag.fcg?picmid=1&rnd=0.5&g_tk=5381&loginUin=0&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&categoryId=10000000&sortId=5&sin=0&ein=15', {
+              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 9000,
+            }).then((r) => r.json()).catch(() => null),
+            postMusicu({
+              comm: { ct: 24, cv: 0 },
+              new_album: { module: 'newalbum.NewAlbumServer', method: 'get_new_album_info', param: { area: 1, sin: 0, num: 14 } },
+            }).catch(() => null),
+          ]);
+          const songs = (((topRes && topRes.data && topRes.data.toplist && topRes.data.toplist.data && topRes.data.toplist.data.songInfoList) || [])).map(parseMusicuSong).filter(Boolean);
+          const playlists = (((plRes && plRes.data && plRes.data.list) || [])).map((row) => {
+            const id = String(row.dissid || '');
+            const name = String(row.dissname || '').trim();
+            if (!id || !name) return null;
+            return {
+              id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name, title: name,
+              coverUrl: normalizeUrl(row.imgurl || ''),
+              copywriter: String((row.creator && row.creator.name) || 'QQ 音乐精选'),
+              playCount: Number(row.listennum || 0) || 0, trackCount: 0, isPersonalized: false,
+            };
+          }).filter(Boolean);
+          const albums = (((alRes && alRes.data && alRes.data.new_album && alRes.data.new_album.data && alRes.data.new_album.data.albums) || [])).map((al) => {
+            const mid = String(al.mid || '').trim();
+            const name = String(al.name || '').trim();
+            if (!mid || !name) return null;
+            const singers = Array.isArray(al.singers) ? al.singers : [];
+            const artistName = singers.map((s) => s && s.name).filter(Boolean).join(' / ') || '未知歌手';
+            return {
+              id: mid, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name, title: name,
+              artistId: String((singers[0] && singers[0].mid) || ''),
+              artistName, coverUrl: qqCover(mid), trackCount: 0, publishDate: String(al.release_time || ''),
+            };
+          }).filter(Boolean);
+          return { songs, playlists, albums };
+        },
+      },
+      'explore@1': {
+        async getHotKeywords() {
+          try {
+            const { data } = await postMusicu({
+              comm: { ct: 24, cv: 0 },
+              req: { module: 'music.musicsearch.HotkeyService', method: 'GetHotkeyForQQMusicMobile', param: { remoteplace: 'txt.mqq.all', searchid: '1' } },
+            }, '');
+            const vec = (data && data.req && data.req.data && data.req.data.vec_hotkey) || [];
+            const items = vec.map((x) => String(x.query || x.title || '')).filter(Boolean).slice(0, 24);
+            if (items.length > 0) return items;
+          } catch (_e) {}
+          try {
+            const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/gethotkey.fcg?format=json', {
+              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 6000,
+            });
+            const data = await res.json();
+            return ((data && data.data && data.data.hotkey) || []).map((x) => String(x.k || '')).filter(Boolean).slice(0, 24);
+          } catch (_e) { return []; }
+        },
+      },
+      'search@1': {
+        async searchSongs(keyword, limit, offset) {
+          const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
+          const pn = Math.floor((Number(offset) || 0) / ps) + 1;
+          let items = [];
+          try {
+            const { data } = await postMusicu({
+              comm: { ct: 24, cv: 0 },
+              req: { module: 'music.search.SearchCgiService', method: 'DoSearchForQQMusicDesktop', param: { query: String(keyword || ''), page_num: pn, num_per_page: ps, search_type: 0 } },
+            });
+            items = (((data && data.req && data.req.data && data.req.data.body && data.req.data.body.song && data.req.data.body.song.list) || [])).map(parseMusicuSong).filter(Boolean);
+          } catch (_e) {}
+          if (items.length === 0) {
+            try {
+              const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + encodeURIComponent(String(keyword || '')) + '&format=json', {
+                cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 8000,
+              });
+              const sd = await res.json();
+              const arr = (sd && sd.data && sd.data.song && sd.data.song.itemlist) || [];
+              items = arr.slice(0, ps).map((row) => ({
+                id: String(row.mid || ''), sourceId: 'qqmusic', sourceName: 'QQ 音乐',
+                title: String(row.name || '').trim(), artists: [String(row.singer || '未知歌手')],
+                album: { name: 'QQ 音乐' }, albumName: 'QQ 音乐', durationMs: 0, coverUrl: '',
+              })).filter((x) => x.id && x.title);
+            } catch (_e) {}
+          }
+          return { items, total: items.length, hasMore: false };
+        },
+      },
+      'playback.audio@1': {
+        async getAudioSource(song) {
+          const mid = song && song.id ? String(song.id) : '';
+          if (!mid) return null;
+          const uin = extractUin(savedCookie);
+          const { data } = await postMusicu({
+            comm: { uin, format: 'json', ct: 24, cv: 0 },
+            req: {
+              module: 'vkey.GetVkeyServer', method: 'CgiGetVkey',
+              param: { guid: 'codaomni001', songmid: [mid], songtype: [0], uin, loginflag: uin !== '0' ? 1 : 0, platform: '20' },
+            },
+          });
+          const rd = data && data.req && data.req.data;
+          const purl = rd && Array.isArray(rd.midurlinfo) && rd.midurlinfo[0] && rd.midurlinfo[0].purl;
+          if (!purl) return null;
+          const sip = (rd && Array.isArray(rd.sip) && rd.sip[0] && String(rd.sip[0]).startsWith('http')) ? rd.sip[0] : 'https://ws.stream.qqmusic.qq.com/';
+          return {
+            url: String(purl).startsWith('http') ? purl : sip + purl,
+            quality: 'higher',
+            resolvedBy: 'QQ 音乐',
+          };
+        },
+      },
+      'lyrics@1': {
+        async getLyrics(song) {
+          const mid = song && song.id ? String(song.id).trim() : '';
+          if (!mid) return null;
+          try {
+            if (/^[a-zA-Z0-9_-]+$/.test(mid)) {
+              const amll = await coda.net.fetch('https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/qq-lyrics/' + mid + '.ttml', { cookies: false, timeout: 2600 });
+              if (amll.ok) {
+                const txt = await amll.text();
+                if (txt.indexOf('<tt') >= 0 && txt.indexOf('<p') >= 0) {
+                  return { main: { format: 'ttml', text: txt }, lrc: txt, provider: 'AMLL TTML DB' };
+                }
+              }
+            }
+          } catch (_e) {}
+          const res = await coda.net.fetch('https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + encodeURIComponent(mid) + '&format=json&nobase64=0', {
+            cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 8000,
+          });
+          const data = await res.json();
+          const decodeB64 = (raw) => {
+            const s = String(raw || '').trim();
+            if (!s) return '';
+            try { return coda.codec.utf8.decode(coda.codec.base64.decode(s)); } catch (_e) { return ''; }
+          };
+          const lrc = decodeB64(data && data.lyric);
+          if (!lrc.trim()) return null;
+          const trans = decodeB64(data && data.trans);
+          return { lrc, translation: trans.trim() ? trans : null, provider: 'QQ 音乐' };
+        },
+      },
+      'catalog@1': {
+        async getPlaylistDetail(entity) {
+          const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
+          const disstid = Number(id);
+          if (!id || !Number.isFinite(disstid)) return null;
+          const { data } = await postMusicu({
+            comm: { ct: 24, cv: 0 },
+            req: { module: 'music.srfDissInfo.aiDissInfo', method: 'uniform_get_Dissinfo', param: { disstid, userinfo: 1, tag: 1, song_begin: 0, song_num: 80 } },
+          });
+          const node = data && data.req && data.req.data;
+          if (!node) return null;
+          const dir = node.dirinfo || {};
+          const tracks = (node.songlist || []).map(parseMusicuSong).filter(Boolean);
+          return {
+            id, sourceId: 'qqmusic', sourceName: 'QQ 音乐',
+            name: String(dir.title || 'QQ 音乐歌单'),
+            coverUrl: normalizeUrl(dir.picurl || ''),
+            description: String(dir.desc || ''),
+            trackCount: tracks.length, tracks, songs: tracks,
+          };
+        },
+      },
+      'auth@1': {
+        qrChannels: [
+          { id: 'qq', label: 'QQ 扫码登录' },
+          { id: 'wx', label: '微信扫码登录' },
+        ],
+        webLoginUrl: 'https://y.qq.com/',
+        async createQr(channel) {
+          if (channel === 'wx' || channel === 'wechat') {
+            const redir = encodeURIComponent('https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/');
+            const pageUrl = 'https://open.weixin.qq.com/connect/qrconnect?appid=' + WX_APPID + '&redirect_uri=' + redir + '&response_type=code&scope=snsapi_login&state=STATE&href=https%3A%2F%2Fy.qq.com%2Fmediastyle%2Fmusic_v17%2Fsrc%2Fcss%2Fpopup_wechat.css#wechat_redirect';
+            const html = await (await coda.net.fetch(pageUrl, { cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 10000 })).text();
+            const rawUuid = extractBetween(html, '/connect/qrcode/', '"') || extractBetween(html, 'uuid=', '"');
+            const uuid = rawUuid.split(/[&'" ]/)[0];
+            if (!uuid) throw new Error('未能解析微信扫码凭证 uuid');
+            const imgRes = await coda.net.fetch('https://open.weixin.qq.com/connect/qrcode/' + uuid, { cookies: false, headers: { 'User-Agent': UA, Referer: 'https://open.weixin.qq.com/' }, timeout: 10000 });
+            const b64 = coda.codec.base64.encode(await imgRes.bytes());
+            const key = String(coda.crypto.uuid()).replace(/-/g, '');
+            qrSessions[key] = { kind: 'wx', uuid, lastCode: 408 };
+            return { key, imageBase64: b64, prompt: '请使用手机微信扫描二维码并确认授权 QQ 音乐登录' };
+          }
+          const u1Enc = encodeURIComponent(QQ_OAUTH_JUMP);
+          const xRes = await coda.net.fetch('https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=' + QQ_APPID + '&daid=383&style=33&login_text=%E7%99%BB%E5%BD%95&hide_title_bar=1&hide_border=1&target=self&s_url=' + u1Enc + '&pt_3rd_aid=' + QQ_3RD_AID, {
+            cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 10000,
+          });
+          const initCookies = collectSetCookies(xRes);
+          const loginSig = getCookieValue(initCookies, 'pt_login_sig');
+          const qrRes = await coda.net.fetch('https://ssl.ptlogin2.qq.com/ptqrshow?appid=' + QQ_APPID + '&e=2&l=M&s=3&d=72&v=4&t=' + randT() + '&daid=383&pt_3rd_aid=' + QQ_3RD_AID, {
+            cookies: false, headers: Object.assign({ 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/' }, initCookies ? { Cookie: initCookies } : {}), timeout: 10000,
+          });
+          const qrCookies = collectSetCookies(qrRes);
+          const qrsig = getCookieValue(qrCookies, 'qrsig');
+          if (!qrsig) throw new Error('QQ 登录接口未返回 qrsig');
+          const b64 = coda.codec.base64.encode(await qrRes.bytes());
+          const key = String(coda.crypto.uuid()).replace(/-/g, '');
+          qrSessions[key] = { kind: 'qq', qrsig, loginSig, initCookies: mergeCookies(initCookies, qrCookies), createdMs: Date.now() };
+          return { key, imageBase64: b64, prompt: '请使用手机 QQ 扫描二维码并确认授权 QQ 音乐登录' };
+        },
+        async checkLogin(key) {
+          const sess = qrSessions[key];
+          if (!sess) throw new Error('二维码会话已失效，请重新刷新');
+          if (sess.kind === 'wx') {
+            let txt = '';
+            try {
+              const res = await coda.net.fetch('https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=' + sess.uuid + '&last=' + sess.lastCode + '&_=' + Date.now(), {
+                cookies: false, headers: { 'User-Agent': UA, Referer: 'https://open.weixin.qq.com/' }, timeout: 2500,
+              });
+              txt = await res.text();
+            } catch (_e) {
+              return { status: 'waiting', message: '等待手机微信扫码' };
+            }
+            const errcode = Number(extractBetween(txt, 'wx_errcode=', ';').trim()) || 408;
+            if (errcode === 408) return { status: 'waiting', message: '等待手机微信扫码' };
+            if (errcode === 404) { sess.lastCode = 404; return { status: 'scanned', message: '已扫码，请在微信点击确认登录' }; }
+            if (errcode === 402 || errcode === 403) { delete qrSessions[key]; return { status: 'expired', message: '微信二维码已失效，请点击刷新' }; }
+            if (errcode === 405) {
+              delete qrSessions[key];
+              const wxCode = extractBetween(txt, "wx_code='", "'") || extractBetween(txt, 'wx_code="', '"');
+              if (!wxCode) return { status: 'expired', message: '未获取到微信授权码，请刷新重试' };
+              const { data, setCookies } = await postMusicu({
+                comm: { g_tk: 5381, platform: 'yqq', ct: 24, cv: 0 },
+                req: { module: 'music.login.LoginServer', method: 'Login', param: { strAppid: WX_APPID, code: wxCode, tmeLoginType: 1 } },
+              }, '');
+              let cookies = setCookies;
+              const d = data && data.req && data.req.data;
+              const extra = [];
+              if (d && d.musickey) { extra.push('qqmusic_key=' + d.musickey); extra.push('qm_keyst=' + d.musickey); }
+              if (d && d.musicid > 0) { extra.push('uin=' + d.musicid); extra.push('wxuin=' + d.musicid); }
+              if (extra.length > 0) cookies = mergeCookies(cookies, extra.join('; '));
+              savedCookie = cookies;
+              return { status: 'confirmed', nickname: (d && d.nick) || 'QQ 音乐听友', message: '登录成功', credentials: { cookie: cookies } };
+            }
+            return { status: 'waiting', message: '等待扫码确认' };
+          }
+          const token = hash33(0, sess.qrsig);
+          const elapsed = Math.max(1, Date.now() - sess.createdMs);
+          const cookieHdr = mergeCookies(sess.initCookies, 'qrsig=' + sess.qrsig);
+          const res = await coda.net.fetch('https://ssl.ptlogin2.qq.com/ptqrlogin?u1=' + encodeURIComponent(QQ_OAUTH_JUMP) + '&ptqrtoken=' + token + '&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-' + elapsed + '&js_ver=23091516&js_type=1&login_sig=' + encodeURIComponent(sess.loginSig) + '&pt_uistyle=40&aid=' + QQ_APPID + '&daid=383&pt_3rd_aid=' + QQ_3RD_AID + '&', {
+            cookies: false, headers: { 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/', Cookie: cookieHdr }, timeout: 10000,
+          });
+          const fields = parsePtuiCb(await res.text());
+          const code = fields[0] || '';
+          if (code === '66') return { status: 'waiting', message: '等待手机 QQ 扫码' };
+          if (code === '67') return { status: 'scanned', message: '已扫码，请在手机 QQ 点击确认' };
+          if (code === '65' || code === '68') {
+            delete qrSessions[key];
+            return { status: 'expired', message: code === '68' ? '已取消本次授权，请刷新二维码重试' : '二维码已失效，请点击刷新' };
+          }
+          if (code === '0') {
+            delete qrSessions[key];
+            const checkUrl = fields[2] || '';
+            const nickname = (fields[5] || '').trim() || 'QQ 音乐听友';
+            let collected = mergeCookies(cookieHdr, collectSetCookies(res));
+            if (checkUrl.startsWith('http')) collected = await followCheckSig(checkUrl, collected);
+            const oauthCookies = await exchangeQqOauth(collected).catch(() => '');
+            if (oauthCookies) collected = mergeCookies(collected, oauthCookies);
+            savedCookie = collected;
+            return { status: 'confirmed', nickname, message: '登录成功', credentials: { cookie: collected } };
+          }
+          return { status: 'waiting', message: '等待扫码确认' };
+        },
+        cancelQr(key) { delete qrSessions[key]; },
+        async detectLocalAccounts() {
+          try {
+            const xRes = await coda.net.fetch('https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=' + QQ_APPID + '&daid=383&style=33&login_text=%E7%99%BB%E5%BD%95&hide_title_bar=1&hide_border=1&target=self&s_url=' + encodeURIComponent(QQ_OAUTH_JUMP) + '&pt_3rd_aid=' + QQ_3RD_AID, {
+              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 6000,
+            });
+            const initCookies = collectSetCookies(xRes);
+            const ptLocalTk = getCookieValue(initCookies, 'pt_local_tk') || randT();
+            for (let i = 0; i < LOCAL_PORTS.length; i++) {
+              const port = LOCAL_PORTS[i];
+              try {
+                const lRes = await coda.net.fetch('https://localhost.ptlogin2.qq.com:' + port + '/pt_get_uins?callback=ptui_getuins_CB&r=' + randT() + '&pt_local_tk=' + encodeURIComponent(ptLocalTk), {
+                  cookies: false, insecureLocalTls: true, timeout: 1400,
+                  headers: { 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/', Cookie: 'pt_local_tk=' + ptLocalTk },
+                });
+                const txt = await lRes.text();
+                const s = txt.indexOf('['), e = txt.lastIndexOf(']');
+                if (s < 0 || e <= s) continue;
+                const parsed = JSON.parse(txt.slice(s, e + 1));
+                const accounts = (Array.isArray(parsed) ? parsed : []).map((it) => {
+                  const uin = String(it.uin || '').trim();
+                  if (!uin || uin === '0') return null;
+                  return { uin, maskedUin: maskUin(uin), nickname: String(it.nickname || '').trim() || ('QQ 用户 ' + uin), avatarUrl: 'https://q1.qlogo.cn/g?b=qq&nk=' + uin + '&s=100' };
+                }).filter(Boolean);
+                if (accounts.length === 0) continue;
+                const sessionToken = String(coda.crypto.uuid()).replace(/-/g, '');
+                localSessions[sessionToken] = { port, ptLocalTk, initCookies };
+                return {
+                  supported: true, protocolAvailable: true, sessionToken,
+                  accounts: accounts.map((a) => Object.assign({}, a, { sessionToken })),
+                };
+              } catch (_e) {}
+            }
+          } catch (_e) {}
+          return { supported: true, protocolAvailable: false, accounts: [] };
+        },
+        async localQuickLogin(params) {
+          const cleanUin = String((params && params.uin) || '').replace(/\D/g, '');
+          const token = String((params && params.sessionToken) || '').trim();
+          const sess = localSessions[token];
+          if (!cleanUin) throw new Error('无效的 QQ 账号');
+          if (!sess) throw new Error('本机快捷会话已过期，请刷新重新识别');
+          const stRes = await coda.net.fetch('https://localhost.ptlogin2.qq.com:' + sess.port + '/pt_get_st?clientuin=' + cleanUin + '&callback=ptui_getst_CB&r=' + randT() + '&pt_local_tk=' + encodeURIComponent(sess.ptLocalTk), {
+            cookies: false, insecureLocalTls: true, timeout: 2000,
+            headers: { 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/', Cookie: 'pt_local_tk=' + sess.ptLocalTk },
+          });
+          const clientkey = getCookieValue(collectSetCookies(stRes), 'clientkey');
+          if (!clientkey) throw new Error('本机 QQ 客户端未授予快捷票据，请改用手机 QQ 扫码登录');
+          const jumpUrl = 'https://ssl.ptlogin2.qq.com/jump?clientuin=' + cleanUin + '&keyindex=9&pt_aid=' + QQ_APPID + '&daid=383&u1=' + encodeURIComponent(QQ_OAUTH_JUMP) + '&pt_local_tk=' + encodeURIComponent(sess.ptLocalTk) + '&pt_3rd_aid=' + QQ_3RD_AID + '&ptopt=1&style=40';
+          const baseCk = mergeCookies(sess.initCookies, 'clientuin=' + cleanUin + '; clientkey=' + clientkey + '; pt_local_tk=' + sess.ptLocalTk);
+          let collected = await followCheckSig(jumpUrl, baseCk);
+          const oauthCk = await exchangeQqOauth(collected).catch(() => '');
+          if (oauthCk) collected = mergeCookies(collected, oauthCk);
+          if (collected.indexOf('p_skey=') < 0 && collected.indexOf('qqmusic_key=') < 0) {
+            throw new Error('QQ 快捷票据换取登录态未完成，请使用下方扫码登录');
+          }
+          savedCookie = collected;
+          return {
+            ok: true,
+            nickname: 'QQ 听友 (' + cleanUin + ')',
+            avatarUrl: 'https://q1.qlogo.cn/g?b=qq&nk=' + cleanUin + '&s=100',
+            credentials: { cookie: collected },
+          };
+        },
+        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
+        getProfile(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          const uin = extractUin(ck);
+          if (uin === '0' && !ck) return null;
+          return {
+            id: uin,
+            nickname: uin !== '0' ? ('QQ 听友 (' + uin + ')') : 'QQ 音乐听友',
+            avatarUrl: uin !== '0' ? ('https://q1.qlogo.cn/g?b=qq&nk=' + uin + '&s=100') : '',
+          };
+        },
+        getMembership() { return null; },
+        logout() { savedCookie = ''; },
+      },
+      'library@1': {
+        async getUserLibrary() {
+          const uin = extractUin(savedCookie);
+          if (uin === '0' || !savedCookie) {
+            return { sourceId: 'qqmusic', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
+          }
+          const playlists = [];
+          try {
+            const hRes = await coda.net.fetch('https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?format=json&inCharset=utf-8&outCharset=utf-8&cid=205360838&userid=' + uin + '&reqfrom=1&reqtype=0', {
+              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: savedCookie }, timeout: 9000,
+            });
+            const d = (await hRes.json()).data || {};
+            ((d.mymusic) || []).forEach((it) => {
+              const id = String(it.id || '');
+              if (id && id !== '0') {
+                playlists.push({ id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name: String(it.title || '我喜欢'), coverUrl: normalizeUrl(it.laypic || ''), trackCount: Number(it.num0 || 0) || 0, groupId: 'qqmusic:created', groupName: '创建的歌单', groupOrder: 10, isSubscribed: false });
+              }
+            });
+            (((d.mydiss && d.mydiss.list) || [])).forEach((it) => {
+              const id = String(it.dissid || '');
+              if (id && id !== '0') {
+                const m = String(it.subtitle || '').match(/\d+/);
+                playlists.push({ id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name: String(it.title || 'QQ 音乐歌单'), coverUrl: normalizeUrl(it.picurl || ''), trackCount: m ? Number(m[0]) : 0, groupId: 'qqmusic:created', groupName: '创建的歌单', groupOrder: 10, isSubscribed: false });
+              }
+            });
+          } catch (_e) {}
+          try {
+            const fRes = await coda.net.fetch('https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?format=json&inCharset=utf-8&outCharset=utf-8&cid=205360956&userid=' + uin + '&reqtype=3&sin=0&ein=50', {
+              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: savedCookie }, timeout: 9000,
+            });
+            const cdlist = (((await fRes.json()).data || {}).cdlist) || [];
+            cdlist.forEach((it) => {
+              const id = String(it.dissid || '');
+              if (id && id !== '0') {
+                playlists.push({ id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name: String(it.dissname || '收藏歌单'), coverUrl: normalizeUrl(it.logo || ''), trackCount: Number(it.songnum || 0) || 0, creatorName: String(it.nickname || ''), groupId: 'qqmusic:subscribed', groupName: '收藏的歌单', groupOrder: 20, isSubscribed: true });
+              }
+            });
+          } catch (_e) {}
+          return { sourceId: 'qqmusic', playlists, playlistGroups: summarizeGroups(playlists), likedSongs: [], albums: [], artists: [], recentSongs: [] };
+        },
+        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
+        async getLikedSongs() { return []; },
+      },
+    },
+  });
+}
+
+module.exports = { activate };

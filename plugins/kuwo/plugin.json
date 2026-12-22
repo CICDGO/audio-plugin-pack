@@ -1,0 +1,54 @@
+{
+  "coda": 1,
+  "id": "kuwo",
+  "name": {
+    "zh-Hans": "酷我音乐",
+    "en": "Kuwo Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "酷我飙升热榜、精选歌单、高码公开流与同步歌词；支持官方网页登录与 Cookie 导入",
+  "brandColor": "#F59E0B",
+  "order": 40,
+  "overseas": false,
+  "authBadges": ["官方网页", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "kbangserver.kuwo.cn",
+    "wapi.kuwo.cn",
+    "nplserver.kuwo.cn",
+    "search.kuwo.cn",
+    "antiserver.kuwo.cn",
+    "www.kuwo.cn",
+    "hotword.kuwo.cn"
+  ],
+  "sources": [
+    {
+      "id": "kuwo",
+      "name": {
+        "zh-Hans": "酷我音乐",
+        "en": "Kuwo Music"
+      },
+      "shortName": {
+        "zh-Hans": "酷我",
+        "en": "Kuwo"
+      },
+      "mark": {
+        "glyph": "W",
+        "image": "assets/icon.png",
+        "palette": ["#F59E0B", "#FBBF24", "#3B2406", "#1C1204"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1"
+      ]
+    }
+  ]
+}

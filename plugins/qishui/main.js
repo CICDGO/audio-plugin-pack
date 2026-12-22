@@ -1,0 +1,280 @@
+// 汽水音乐全能力 .codaplugin 扩展：支持潮流热歌榜、精选歌单、全曲库搜索、字节 VOD 音频流、逐字歌词与听友热评。
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const PC_QUERY_TAIL = 'aid=386088&app_name=luna_pc&device_platform=web';
+
+function normalizeUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return 'https:' + s;
+  if (s.startsWith('http://')) return 'https://' + s.slice(7);
+  return s;
+}
+
+function buildImg(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  const uri = String(obj.uri || '').trim();
+  const base = Array.isArray(obj.urls) && obj.urls[0] ? String(obj.urls[0]).trim() : '';
+  return uri && base ? normalizeUrl(base + uri + '~c5_500x500.jpeg') : '';
+}
+
+function parseTrack(track) {
+  if (!track || !track.id) return null;
+  const title = String(track.name || '').trim();
+  if (!title) return null;
+  const arList = Array.isArray(track.artists) ? track.artists : [];
+  const artistId = arList[0] && arList[0].id ? String(arList[0].id) : '';
+  const artists = arList.map((a) => String((a && a.name) || '').trim()).filter(Boolean);
+  const al = track.album || {};
+  return {
+    id: String(track.id),
+    sourceId: 'qishui',
+    sourceName: '汽水音乐',
+    title,
+    artistId,
+    artists: artists.length > 0 ? artists : ['汽水音乐人'],
+    album: { id: String(al.id || ''), name: String(al.name || '').trim() },
+    albumId: String(al.id || ''),
+    albumName: String(al.name || '').trim(),
+    durationMs: Number(track.duration || 0) || 0,
+    coverUrl: buildImg(al.url_cover),
+  };
+}
+
+function parsePlaylist(pl) {
+  if (!pl || !pl.id) return null;
+  const title = String(pl.title || '').trim();
+  if (!title) return null;
+  return {
+    id: String(pl.id),
+    sourceId: 'qishui',
+    sourceName: '汽水音乐',
+    name: title,
+    title,
+    coverUrl: buildImg(pl.url_cover),
+    creator: String((pl.owner && pl.owner.nickname) || '汽水音乐'),
+    trackCount: Number(pl.count_tracks || 0) || 0,
+    playCount: Number((pl.stats && pl.stats.count_played) || 0) || 0,
+    description: String(pl.desc || ''),
+  };
+}
+
+function activate(coda) {
+  let savedCookie = '';
+
+  async function getJson(url, timeout) {
+    const headers = { 'User-Agent': UA, Referer: 'https://music.douyin.com/' };
+    if (savedCookie) headers.Cookie = savedCookie;
+    const res = await coda.net.fetch(url, { cookies: false, headers, timeout: timeout || 9000 });
+    return res.json();
+  }
+
+  async function fetchSeoTrack(trackId) {
+    return getJson('https://beta-luna.douyin.com/luna/h5/seo_track?track_id=' + encodeURIComponent(trackId) + '&device_platform=web', 9000);
+  }
+
+  async function getRecommendPlaylists() {
+    const data = await getJson('https://api.qishui.com/luna/pc/search/playlist?q=' + encodeURIComponent('汽水热歌榜') + '&cursor=0&' + PC_QUERY_TAIL);
+    const out = [];
+    const groups = (data && data.result_groups) || [];
+    for (let i = 0; i < groups.length; i++) {
+      const items = (groups[i] && groups[i].data) || [];
+      for (let j = 0; j < items.length; j++) {
+        const pl = parsePlaylist(items[j] && items[j].entity && items[j].entity.playlist);
+        if (pl) out.push(pl);
+        if (out.length >= 12) return out;
+      }
+    }
+    return out;
+  }
+
+  async function getPlaylistDetail(entity) {
+    const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
+    if (!pid) return null;
+    const data = await getJson('https://api.qishui.com/luna/pc/playlist/detail?playlist_id=' + encodeURIComponent(pid) + '&' + PC_QUERY_TAIL, 10000);
+    const pl = (data && data.playlist) || {};
+    const title = String(pl.title || '汽水歌单').trim();
+    const tracks = [];
+    const arr = (data && data.media_resources) || [];
+    for (let i = 0; i < Math.min(arr.length, 60); i++) {
+      const ent = (arr[i] && arr[i].entity) || {};
+      const t = (ent.track_wrapper && ent.track_wrapper.track) || ent.track;
+      const parsed = parseTrack(t);
+      if (parsed) tracks.push(parsed);
+    }
+    return {
+      id: pid, sourceId: 'qishui', sourceName: '汽水音乐', name: title, title,
+      coverUrl: buildImg(pl.url_cover), description: String(pl.desc || '').trim(),
+      trackCount: tracks.length, tracks, songs: tracks,
+    };
+  }
+
+  async function searchSongs(keyword, limit) {
+    const lim = Math.min(Math.max(Number(limit) || 20, 1), 25);
+    const data = await getJson('https://api.qishui.com/luna/pc/search/all?q=' + encodeURIComponent(String(keyword || '')) + '&cursor=0&count=' + lim + '&' + PC_QUERY_TAIL);
+    const out = [];
+    let firstPid = '';
+    const groups = (data && data.result_groups) || [];
+    for (let i = 0; i < groups.length; i++) {
+      const items = (groups[i] && groups[i].data) || [];
+      for (let j = 0; j < items.length; j++) {
+        const ent = (items[j] && items[j].entity) || {};
+        if (ent.track) {
+          const s = parseTrack(ent.track);
+          if (s) out.push(s);
+        } else if (!firstPid && ent.playlist && ent.playlist.id) {
+          firstPid = String(ent.playlist.id);
+        }
+      }
+    }
+    if (out.length < 8 && firstPid) {
+      const detail = await getPlaylistDetail(firstPid).catch(() => null);
+      const extras = (detail && detail.tracks) || [];
+      for (let i = 0; i < Math.min(extras.length, 12); i++) {
+        if (!out.some((x) => x.id === extras[i].id)) out.push(extras[i]);
+        if (out.length >= lim) break;
+      }
+    }
+    return { items: out.slice(0, lim), total: Math.min(out.length, lim), hasMore: false };
+  }
+
+  async function searchTyped(keyword, kind, limit) {
+    const lim = Math.min(Math.max(Number(limit) || 15, 1), 20);
+    const ep = { artists: 'artist', albums: 'album', playlists: 'playlist' }[kind];
+    const data = await getJson('https://api.qishui.com/luna/pc/search/' + ep + '?q=' + encodeURIComponent(String(keyword || '')) + '&cursor=0&' + PC_QUERY_TAIL);
+    const out = [];
+    const groups = (data && data.result_groups) || [];
+    for (let i = 0; i < groups.length; i++) {
+      const items = (groups[i] && groups[i].data) || [];
+      for (let j = 0; j < items.length; j++) {
+        const ent = (items[j] && items[j].entity) || {};
+        if (kind === 'artists' && ent.artist && ent.artist.id && ent.artist.name) {
+          out.push({ id: String(ent.artist.id), sourceId: 'qishui', sourceName: '汽水音乐', name: String(ent.artist.name).trim(), avatarUrl: buildImg(ent.artist.url_avatar) });
+        } else if (kind === 'albums' && ent.album && ent.album.id && ent.album.name) {
+          const ar = (Array.isArray(ent.album.artists) && ent.album.artists[0] && ent.album.artists[0].name) || '汽水音乐';
+          out.push({ id: String(ent.album.id), sourceId: 'qishui', sourceName: '汽水音乐', title: String(ent.album.name).trim(), name: String(ent.album.name).trim(), artistName: ar, artists: [ar], coverUrl: buildImg(ent.album.url_cover) });
+        } else if (kind === 'playlists' && ent.playlist) {
+          const pl = parsePlaylist(ent.playlist);
+          if (pl) out.push(pl);
+        }
+        if (out.length >= lim) return { items: out, total: out.length, hasMore: false };
+      }
+    }
+    return { items: out, total: out.length, hasMore: false };
+  }
+
+  async function getRecommendTracks(playlists) {
+    for (let i = 0; i < Math.min(playlists.length, 2); i++) {
+      const detail = await getPlaylistDetail(playlists[i].id).catch(() => null);
+      if (detail && detail.tracks && detail.tracks.length > 0) return detail.tracks.slice(0, 20);
+    }
+    return (await searchSongs('热歌', 16).catch(() => ({ items: [] }))).items;
+  }
+
+  coda.sources.register({
+    id: 'qishui',
+    capabilities: {
+      'recommendations@1': {
+        async getRecommendations() {
+          const playlists = await getRecommendPlaylists().catch(() => []);
+          const songs = await getRecommendTracks(playlists);
+          return { songs, playlists, albums: [] };
+        },
+      },
+      'explore@1': {
+        async getHotKeywords() {
+          try {
+            const playlists = await getRecommendPlaylists().catch(() => []);
+            const tracks = await getRecommendTracks(playlists);
+            const words = [];
+            for (let i = 0; i < Math.min(tracks.length, 16); i++) {
+              if (tracks[i].title) words.push(tracks[i].title);
+              const ar = tracks[i].artists && tracks[i].artists[0];
+              if (ar && ar !== '汽水音乐人') words.push(ar);
+            }
+            return words;
+          } catch (_e) { return []; }
+        },
+      },
+      'search@1': {
+        searchSongs,
+        searchArtists: (kw, limit) => searchTyped(kw, 'artists', limit),
+        searchAlbums: (kw, limit) => searchTyped(kw, 'albums', limit),
+        searchPlaylists: (kw, limit) => searchTyped(kw, 'playlists', limit),
+      },
+      'catalog@1': { getPlaylistDetail },
+      'playback.audio@1': {
+        async getAudioSource(song) {
+          const id = song && song.id ? String(song.id) : '';
+          if (!id) return null;
+          const seo = await fetchSeoTrack(id);
+          const vodUrl = seo && seo.track_player && seo.track_player.url_player_info;
+          if (!vodUrl || !String(vodUrl).startsWith('http')) return null;
+          const vod = await (await coda.net.fetch(vodUrl, { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 })).json();
+          const plist = (vod && vod.Result && vod.Result.Data && vod.Result.Data.PlayInfoList) || [];
+          let best = null;
+          for (let i = 0; i < plist.length; i++) {
+            const p = plist[i];
+            if (!p || !String(p.MainPlayUrl || '').startsWith('http')) continue;
+            if (!best || (Number(p.Bitrate) || 0) > (Number(best.Bitrate) || 0)) best = p;
+          }
+          if (!best) return null;
+          const br = Number(best.Bitrate || 128000) || 128000;
+          const vodDurS = Number(best.Duration || 0) || 0;
+          const songDur = Number(song.durationMs || 0) || 0;
+          const isTrial = vodDurS > 0 && vodDurS <= 45 && songDur > 90000;
+          return { url: best.MainPlayUrl, quality: br >= 250000 ? 'higher' : 'standard', bitrate: br, isTrial, resolvedBy: '汽水音乐' };
+        },
+      },
+      'lyrics@1': {
+        async getLyrics(song) {
+          const id = song && song.id ? String(song.id) : '';
+          if (!id) return null;
+          const seo = await fetchSeoTrack(id);
+          const content = String((seo && seo.lyric && seo.lyric.content) || '');
+          if (!content.trim()) return null;
+          if (content.indexOf('<') >= 0 && content.indexOf('[') >= 0) {
+            return { yrc: content, lrc: content, provider: '汽水音乐' };
+          }
+          return { lrc: content, provider: '汽水音乐' };
+        },
+      },
+      'coda.comments@1': {
+        async getComments(song, _sort, _offset, limit) {
+          const id = song && song.id ? String(song.id) : '';
+          if (!id) return { items: [], total: 0, hasMore: false };
+          const seo = await fetchSeoTrack(id).catch(() => null);
+          const arr = (seo && seo.comments && seo.comments.comments) || [];
+          const total = Number((seo && seo.seo_track && seo.seo_track.track && seo.seo_track.track.stats && seo.seo_track.track.stats.count_comment) || arr.length) || 0;
+          const lim = Math.min(Math.max(Number(limit) || 20, 1), 30);
+          const items = arr.slice(0, lim).map((c) => {
+            const content = String((c && c.content) || '').trim();
+            if (!content) return null;
+            const u = c.user || {};
+            return {
+              id: String(c.id || ''),
+              content,
+              likedCount: Number(c.count_digged || 0) || 0,
+              time: (Number(c.time_created || 0) || 0) * 1000,
+              user: { nickname: String(u.nickname || '汽水听友'), avatarUrl: buildImg(u.medium_avatar_url) },
+            };
+          }).filter(Boolean);
+          const effTotal = Math.max(total, items.length);
+          return { items, total: effTotal, hasMore: effTotal > items.length };
+        },
+      },
+      'auth@1': {
+        webLoginUrl: 'https://music.douyin.com/',
+        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
+        getProfile(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          return ck ? { nickname: '汽水听友' } : null;
+        },
+        getMembership() { return null; },
+        logout() { savedCookie = ''; },
+      },
+    },
+  });
+}
+
+module.exports = { activate };

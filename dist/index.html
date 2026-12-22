@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>社区音乐平台扩展集</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; padding: 32px 20px 64px; background: #0f1115; color: #f3f5f8; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 28px; margin: 0 0 8px; }
+    .sub { color: #9aa3b2; margin: 0 0 24px; line-height: 1.6; }
+    .hero { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 28px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+    .card { background: #171a21; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+    .head { display: flex; align-items: center; gap: 12px; }
+    .icon { width: 42px; height: 42px; border-radius: 11px; object-fit: cover; background: #232732; }
+    .card h3 { margin: 0; font-size: 16px; }
+    .ver { font-size: 12px; color: #8d96a6; }
+    .desc { margin: 0; font-size: 13px; color: #b7c0ce; line-height: 1.5; flex: 1; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; padding: 9px 16px; border-radius: 999px; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid rgba(255,255,255,0.12); color: #f3f5f8; background: #222733; }
+    .btn.primary { background: #fa233b; border-color: #fa233b; color: #fff; }
+    .note { margin-top: 28px; font-size: 12px; color: #8d96a6; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>社区音乐平台扩展集</h1>
+    <p class="sub">第三方社区维护的开放 <code>.codaplugin</code> 格式音频扩展集合。所有扩展均在用户本地沙盒中运行，本页面仅提供静态包分发，不代理任何音频流，也不接触用户账号凭据。</p>
+    <div class="hero">
+      <a id="openApp" class="btn primary" href="#">一键导入到客户端</a>
+      <button id="copyUrl" class="btn" type="button">复制目录链接 (catalog.json)</button>
+    </div>
+    <section class="grid">
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/netease.png" alt="网易云音乐" />
+          <div>
+            <h3>网易云音乐</h3>
+            <span class="ver">v1.0.0 · 23.2 KB</span>
+          </div>
+        </div>
+        <p class="desc">热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/netease.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/qqmusic.png" alt="QQ 音乐" />
+          <div>
+            <h3>QQ 音乐</h3>
+            <span class="ver">v1.0.0 · 25.3 KB</span>
+          </div>
+        </div>
+        <p class="desc">流行热榜、海量曲库搜索与同步歌词；支持本机 QQ 快捷登录、QQ / 微信扫码登录</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/qqmusic.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/kugou.png" alt="酷狗音乐" />
+          <div>
+            <h3>酷狗音乐</h3>
+            <span class="ver">v1.0.0 · 16.6 KB</span>
+          </div>
+        </div>
+        <p class="desc">酷狗 TOP500 榜单、全网曲库检索与标准同步歌词；支持官方扫码与手机验证码登录</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/kugou.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/kuwo.png" alt="酷我音乐" />
+          <div>
+            <h3>酷我音乐</h3>
+            <span class="ver">v1.0.0 · 31.1 KB</span>
+          </div>
+        </div>
+        <p class="desc">酷我飙升热榜、精选歌单、高码公开流与同步歌词；支持官方网页登录与 Cookie 导入</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/kuwo.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/qishui.png" alt="汽水音乐" />
+          <div>
+            <h3>汽水音乐</h3>
+            <span class="ver">v1.0.0 · 22.8 KB</span>
+          </div>
+        </div>
+        <p class="desc">汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/qishui.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/itunes.png" alt="Apple Music" />
+          <div>
+            <h3>Apple Music</h3>
+            <span class="ver">v1.0.0 · 15.9 KB</span>
+          </div>
+        </div>
+        <p class="desc">Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/itunes.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/bilibili.png" alt="哔哩哔哩音乐" />
+          <div>
+            <h3>哔哩哔哩音乐</h3>
+            <span class="ver">v1.0.0 · 16.6 KB</span>
+          </div>
+        </div>
+        <p class="desc">B 站音乐区排行榜、高清音频流直连；支持 B 站官方扫码与收藏夹同步</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/bilibili.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article></section>
+    <p class="note">免责声明：本仓库扩展仅用于学习与技术研究，请遵守各平台用户协议与版权规范。</p>
+  </div>
+  <script>
+    const catalogUrl = new URL('catalog.json', window.location.href).href;
+    document.getElementById('openApp').href = 'codaomni://hub?url=' + encodeURIComponent(catalogUrl);
+    document.getElementById('copyUrl').addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(catalogUrl); alert('已复制：' + catalogUrl); }
+      catch { prompt('请复制以下链接：', catalogUrl); }
+    });
+  </script>
+</body>
+</html>

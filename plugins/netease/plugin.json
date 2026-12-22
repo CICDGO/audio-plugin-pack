@@ -1,0 +1,53 @@
+{
+  "coda": 1,
+  "id": "netease",
+  "name": {
+    "zh-Hans": "网易云音乐",
+    "en": "NetEase Cloud Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
+  "brandColor": "#E60026",
+  "order": 10,
+  "overseas": false,
+  "authBadges": ["扫码", "手机验证码", "密码", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "music.163.com",
+    "interface.music.163.com",
+    "*.music.126.net",
+    "cdn.jsdelivr.net"
+  ],
+  "sources": [
+    {
+      "id": "netease",
+      "name": {
+        "zh-Hans": "网易云音乐",
+        "en": "NetEase Cloud Music"
+      },
+      "shortName": {
+        "zh-Hans": "网易云",
+        "en": "NetEase"
+      },
+      "mark": {
+        "glyph": "N",
+        "image": "assets/icon.png",
+        "palette": ["#E60026", "#FF3B5C", "#3A0B14", "#1A0A0D"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "coda.comments@1",
+        "auth@1",
+        "library@1"
+      ]
+    }
+  ]
+}

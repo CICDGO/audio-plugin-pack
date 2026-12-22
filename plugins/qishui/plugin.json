@@ -1,0 +1,47 @@
+{
+  "coda": 1,
+  "id": "qishui",
+  "name": {
+    "zh-Hans": "汽水音乐",
+    "en": "Soda Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页",
+  "brandColor": "#10B981",
+  "order": 50,
+  "overseas": false,
+  "authBadges": ["官方网页", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": ["*"],
+  "sources": [
+    {
+      "id": "qishui",
+      "name": {
+        "zh-Hans": "汽水音乐",
+        "en": "Soda Music"
+      },
+      "shortName": {
+        "zh-Hans": "汽水",
+        "en": "Soda"
+      },
+      "mark": {
+        "glyph": "S",
+        "image": "assets/icon.png",
+        "palette": ["#10B981", "#2DD4BF", "#072E24", "#041A14"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "coda.comments@1",
+        "auth@1"
+      ]
+    }
+  ]
+}

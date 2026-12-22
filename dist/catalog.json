@@ -1,0 +1,269 @@
+{
+  "name": "社区音乐平台扩展集",
+  "version": "1.0.0",
+  "updatedAt": 1797941063092,
+  "plugins": [
+    {
+      "id": "netease",
+      "sourceId": "netease",
+      "name": "网易云音乐",
+      "shortName": "网易云",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
+      "brandColor": "#E60026",
+      "palette": [
+        "#E60026",
+        "#FF3B5C",
+        "#3A0B14",
+        "#1A0A0D"
+      ],
+      "glyph": "N",
+      "order": 10,
+      "overseas": false,
+      "authBadges": [
+        "扫码",
+        "手机验证码",
+        "密码",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "coda.comments@1",
+        "auth@1",
+        "library@1"
+      ],
+      "iconUrl": "icons/netease.png",
+      "url": "packages/netease.codaplugin",
+      "sha256": "372f258827939a9860a5bd12adc9a07056c39b7406f258e4d0c5a6e34dc4dffa",
+      "sizeBytes": 23749
+    },
+    {
+      "id": "qqmusic",
+      "sourceId": "qqmusic",
+      "name": "QQ 音乐",
+      "shortName": "QQ音乐",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "流行热榜、海量曲库搜索与同步歌词；支持本机 QQ 快捷登录、QQ / 微信扫码登录",
+      "brandColor": "#22C55E",
+      "palette": [
+        "#22C55E",
+        "#10B981",
+        "#0C2D1B",
+        "#081A10"
+      ],
+      "glyph": "Q",
+      "order": 20,
+      "overseas": false,
+      "authBadges": [
+        "本机 QQ 快捷",
+        "QQ / 微信扫码",
+        "官方网页",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ],
+      "iconUrl": "icons/qqmusic.png",
+      "url": "packages/qqmusic.codaplugin",
+      "sha256": "ab86443b7aa1be8a9eded563c879324eaa6a0c6058a823cc18e579bb42a3e91f",
+      "sizeBytes": 25914
+    },
+    {
+      "id": "kugou",
+      "sourceId": "kugou",
+      "name": "酷狗音乐",
+      "shortName": "酷狗",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "酷狗 TOP500 榜单、全网曲库检索与标准同步歌词；支持官方扫码与手机验证码登录",
+      "brandColor": "#0088FF",
+      "palette": [
+        "#0088FF",
+        "#38BDF8",
+        "#0A2340",
+        "#071426"
+      ],
+      "glyph": "K",
+      "order": 30,
+      "overseas": false,
+      "authBadges": [
+        "扫码",
+        "手机验证码",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "explore@1",
+        "auth@1"
+      ],
+      "iconUrl": "icons/kugou.png",
+      "url": "packages/kugou.codaplugin",
+      "sha256": "204e54f76c6a06274eac5ff8bbaf8e3a15de3f856b9d21078830ed1032f9257f",
+      "sizeBytes": 17042
+    },
+    {
+      "id": "kuwo",
+      "sourceId": "kuwo",
+      "name": "酷我音乐",
+      "shortName": "酷我",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "酷我飙升热榜、精选歌单、高码公开流与同步歌词；支持官方网页登录与 Cookie 导入",
+      "brandColor": "#F59E0B",
+      "palette": [
+        "#F59E0B",
+        "#FBBF24",
+        "#3B2406",
+        "#1C1204"
+      ],
+      "glyph": "W",
+      "order": 40,
+      "overseas": false,
+      "authBadges": [
+        "官方网页",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1"
+      ],
+      "iconUrl": "icons/kuwo.png",
+      "url": "packages/kuwo.codaplugin",
+      "sha256": "bc51d08e437ae9da0e86af9122bdfd495548f5dea7ffd19292a6f42059209354",
+      "sizeBytes": 31815
+    },
+    {
+      "id": "qishui",
+      "sourceId": "qishui",
+      "name": "汽水音乐",
+      "shortName": "汽水",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页",
+      "brandColor": "#10B981",
+      "palette": [
+        "#10B981",
+        "#2DD4BF",
+        "#072E24",
+        "#041A14"
+      ],
+      "glyph": "S",
+      "order": 50,
+      "overseas": false,
+      "authBadges": [
+        "官方网页",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "coda.comments@1",
+        "auth@1"
+      ],
+      "iconUrl": "icons/qishui.png",
+      "url": "packages/qishui.codaplugin",
+      "sha256": "bd651b7d3c1bad2e09f3531912a7667a9e1ff623cd9ad1967e4029c21fe43c5f",
+      "sizeBytes": 23352
+    },
+    {
+      "id": "itunes",
+      "sourceId": "itunes",
+      "name": "Apple Music",
+      "shortName": "Apple",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
+      "brandColor": "#FA2D48",
+      "palette": [
+        "#FA2D48",
+        "#FF5C77",
+        "#360E18",
+        "#1A080D"
+      ],
+      "glyph": "A",
+      "order": 60,
+      "overseas": true,
+      "authBadges": [
+        "Apple 官方登录",
+        "iCloud 资料库"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ],
+      "iconUrl": "icons/itunes.png",
+      "url": "packages/itunes.codaplugin",
+      "sha256": "692a587c87a372f3125ee56aac0048fc8de69d9dae6efdca463dd82ec410d446",
+      "sizeBytes": 16327
+    },
+    {
+      "id": "bilibili",
+      "sourceId": "bilibili",
+      "name": "哔哩哔哩音乐",
+      "shortName": "B站音乐",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "B 站音乐区排行榜、高清音频流直连；支持 B 站官方扫码与收藏夹同步",
+      "brandColor": "#FB7299",
+      "palette": [
+        "#FB7299",
+        "#FF8FB1",
+        "#381222",
+        "#1C0A12"
+      ],
+      "glyph": "B",
+      "order": 70,
+      "overseas": false,
+      "authBadges": [
+        "扫码",
+        "官方网页",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ],
+      "iconUrl": "icons/bilibili.png",
+      "url": "packages/bilibili.codaplugin",
+      "sha256": "9d08c5fd82bd7fbc9ba82484bf4b450aefee60cea711fdfe2b94683ef2edcdb7",
+      "sizeBytes": 16974
+    }
+  ]
+}

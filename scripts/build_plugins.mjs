@@ -1,0 +1,294 @@
+// 零外部依赖构建器：将 plugins/* 打包为标准 .codaplugin ZIP 归档、计算 SHA-256 并生成 dist/catalog.json。
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const PLUGINS_DIR = path.join(ROOT, 'plugins');
+const DIST_DIR = path.join(ROOT, 'dist');
+const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
+const ICONS_DIR = path.join(DIST_DIR, 'icons');
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) >>> 0 : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 构造标准无压缩/Deflate ZIP 二进制（完全兼容 Rust zip crate、Java ZipInputStream 与 Swift Compression）。 */
+function buildZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name.replace(/\\/g, '/'), 'utf8');
+    const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    const deflated = zlib.deflateRawSync(rawBuf, { level: 9 });
+    const useDeflate = deflated.length < rawBuf.length;
+    const compBuf = useDeflate ? deflated : rawBuf;
+    const method = useDeflate ? 8 : 0;
+    const crc = crc32(rawBuf);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0x5421, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compBuf.length, 18);
+    local.writeUInt32LE(rawBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    localParts.push(local, compBuf);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0x5421, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compBuf.length, 20);
+    central.writeUInt32LE(rawBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    centralParts.push(central);
+    offset += local.length + compBuf.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function walkFiles(baseDir, relPrefix = '') {
+  const results = [];
+  for (const item of fs.readdirSync(baseDir, { withFileTypes: true })) {
+    if (item.name.startsWith('.')) continue;
+    const abs = path.join(baseDir, item.name);
+    const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+    if (item.isDirectory()) {
+      results.push(...walkFiles(abs, rel));
+    } else if (item.isFile()) {
+      results.push({ name: rel, data: fs.readFileSync(abs) });
+    }
+  }
+  return results.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function resolveText(raw, fallback = '') {
+  if (typeof raw === 'string') return raw;
+  if (raw && typeof raw === 'object') {
+    return raw['zh-Hans'] || raw.zh || raw.en || Object.values(raw)[0] || fallback;
+  }
+  return fallback;
+}
+
+function parseBaseUrlArg() {
+  const idx = process.argv.indexOf('--base-url');
+  if (idx >= 0 && process.argv[idx + 1]) {
+    return process.argv[idx + 1].trim().replace(/\/+$/, '');
+  }
+  return (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+}
+
+export function buildAllPlugins(baseUrlOverride = '') {
+  const baseUrl = (baseUrlOverride || parseBaseUrlArg()).replace(/\/+$/, '');
+  fs.mkdirSync(PACKAGES_DIR, { recursive: true });
+  fs.mkdirSync(ICONS_DIR, { recursive: true });
+
+  const dirs = fs
+    .readdirSync(PLUGINS_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+
+  const catalogItems = [];
+
+  for (const folder of dirs) {
+    const pluginDir = path.join(PLUGINS_DIR, folder);
+    const manifestPath = path.join(pluginDir, 'plugin.json');
+    if (!fs.existsSync(manifestPath)) continue;
+
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const id = String(manifest.id || folder);
+    const files = walkFiles(pluginDir);
+    const zipBuf = buildZipBuffer(files);
+    const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
+
+    const pkgName = `${id}.codaplugin`;
+    fs.writeFileSync(path.join(PACKAGES_DIR, pkgName), zipBuf);
+
+    const iconSrc = path.join(pluginDir, 'assets', 'icon.png');
+    const hasIcon = fs.existsSync(iconSrc);
+    if (hasIcon) {
+      fs.copyFileSync(iconSrc, path.join(ICONS_DIR, `${id}.png`));
+    }
+
+    const firstSource = Array.isArray(manifest.sources) ? manifest.sources[0] : {};
+    const palette = Array.isArray(firstSource?.mark?.palette) ? firstSource.mark.palette : ['#5E9EFF', '#7AB4FF', '#122238', '#0A1320'];
+    const relPkgUrl = `packages/${pkgName}`;
+    const relIconUrl = hasIcon ? `icons/${id}.png` : '';
+
+    catalogItems.push({
+      id,
+      sourceId: String(firstSource?.id || id),
+      name: resolveText(manifest.name, id),
+      shortName: resolveText(firstSource?.shortName, resolveText(manifest.name, id)),
+      version: String(manifest.version || '1.0.0'),
+      author: String(manifest.author || 'Community Contributors'),
+      description: resolveText(manifest.description, ''),
+      brandColor: String(manifest.brandColor || palette[0] || '#5E9EFF'),
+      palette,
+      glyph: String(firstSource?.mark?.glyph || id.slice(0, 1).toUpperCase()),
+      order: Number.isFinite(Number(manifest.order)) ? Number(manifest.order) : 100,
+      overseas: Boolean(manifest.overseas),
+      authBadges: Array.isArray(manifest.authBadges) ? manifest.authBadges : [],
+      capabilities: Array.isArray(firstSource?.requires) ? firstSource.requires : [],
+      iconUrl: relIconUrl ? (baseUrl ? `${baseUrl}/${relIconUrl}` : relIconUrl) : '',
+      url: baseUrl ? `${baseUrl}/${relPkgUrl}` : relPkgUrl,
+      sha256,
+      sizeBytes: zipBuf.length,
+    });
+  }
+
+  catalogItems.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+
+  const catalog = {
+    name: '社区音乐平台扩展集',
+    version: '1.0.0',
+    updatedAt: Date.now(),
+    plugins: catalogItems,
+  };
+
+  fs.writeFileSync(path.join(DIST_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(path.join(DIST_DIR, 'index.html'), renderLandingHtml(catalog), 'utf8');
+  return catalog;
+}
+
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderLandingHtml(catalog) {
+  const cards = catalog.plugins
+    .map(
+      (p) => `
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="${escapeHtml(p.iconUrl)}" alt="${escapeHtml(p.name)}" />
+          <div>
+            <h3>${escapeHtml(p.name)}</h3>
+            <span class="ver">v${escapeHtml(p.version)} · ${(p.sizeBytes / 1024).toFixed(1)} KB</span>
+          </div>
+        </div>
+        <p class="desc">${escapeHtml(p.description)}</p>
+        <div class="actions">
+          <a class="btn primary" href="${escapeHtml(p.url)}" download>下载 .codaplugin</a>
+        </div>
+      </article>`
+    )
+    .join('\n');
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(catalog.name)}</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; padding: 32px 20px 64px; background: #0f1115; color: #f3f5f8; }
+    .wrap { max-width: 960px; margin: 0 auto; }
+    h1 { font-size: 28px; margin: 0 0 8px; }
+    .sub { color: #9aa3b2; margin: 0 0 24px; line-height: 1.6; }
+    .hero { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 28px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+    .card { background: #171a21; border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+    .head { display: flex; align-items: center; gap: 12px; }
+    .icon { width: 42px; height: 42px; border-radius: 11px; object-fit: cover; background: #232732; }
+    .card h3 { margin: 0; font-size: 16px; }
+    .ver { font-size: 12px; color: #8d96a6; }
+    .desc { margin: 0; font-size: 13px; color: #b7c0ce; line-height: 1.5; flex: 1; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; padding: 9px 16px; border-radius: 999px; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; border: 1px solid rgba(255,255,255,0.12); color: #f3f5f8; background: #222733; }
+    .btn.primary { background: #fa233b; border-color: #fa233b; color: #fff; }
+    .note { margin-top: 28px; font-size: 12px; color: #8d96a6; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>${escapeHtml(catalog.name)}</h1>
+    <p class="sub">第三方社区维护的开放 <code>.codaplugin</code> 格式音频扩展集合。所有扩展均在用户本地沙盒中运行，本页面仅提供静态包分发，不代理任何音频流，也不接触用户账号凭据。</p>
+    <div class="hero">
+      <a id="openApp" class="btn primary" href="#">一键导入到客户端</a>
+      <button id="copyUrl" class="btn" type="button">复制目录链接 (catalog.json)</button>
+    </div>
+    <section class="grid">${cards}</section>
+    <p class="note">免责声明：本仓库扩展仅用于学习与技术研究，请遵守各平台用户协议与版权规范。</p>
+  </div>
+  <script>
+    const catalogUrl = new URL('catalog.json', window.location.href).href;
+    document.getElementById('openApp').href = 'codaomni://hub?url=' + encodeURIComponent(catalogUrl);
+    document.getElementById('copyUrl').addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(catalogUrl); alert('已复制：' + catalogUrl); }
+      catch { prompt('请复制以下链接：', catalogUrl); }
+    });
+  </script>
+</body>
+</html>
+`;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  const catalog = buildAllPlugins();
+  console.log(`[OK] 已构建 ${catalog.plugins.length} 个 .codaplugin 扩展包至 ${DIST_DIR}`);
+  for (const p of catalog.plugins) {
+    console.log(`  - ${p.id} (${p.name}) v${p.version} | ${(p.sizeBytes / 1024).toFixed(1)} KB | sha256=${p.sha256.slice(0, 12)}...`);
+  }
+}

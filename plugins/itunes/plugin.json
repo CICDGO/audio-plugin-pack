@@ -1,0 +1,53 @@
+{
+  "coda": 1,
+  "id": "itunes",
+  "name": {
+    "zh-Hans": "Apple Music",
+    "en": "Apple Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
+  "brandColor": "#FA2D48",
+  "order": 60,
+  "overseas": true,
+  "authBadges": ["Apple 官方登录", "iCloud 资料库"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "music.apple.com",
+    "amp-api.music.apple.com",
+    "itunes.apple.com",
+    "rss.applemarketingtools.com",
+    "cdn.jsdelivr.net"
+  ],
+  "sources": [
+    {
+      "id": "itunes",
+      "name": {
+        "zh-Hans": "Apple Music",
+        "en": "Apple Music"
+      },
+      "shortName": {
+        "zh-Hans": "Apple",
+        "en": "Apple"
+      },
+      "mark": {
+        "glyph": "A",
+        "image": "assets/icon.png",
+        "palette": ["#FA2D48", "#FF5C77", "#360E18", "#1A080D"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ]
+    }
+  ]
+}
