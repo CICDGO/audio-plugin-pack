@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1797959478238,
+  "updatedAt": 1797960025370,
   "plugins": [
     {
       "id": "netease",
@@ -48,7 +48,7 @@
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -80,8 +80,8 @@
       ],
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "4c412627cfa1b483d7e2233ffef9686ebf123043bbd4f8a2f986f21ab3cd117e",
-      "sizeBytes": 29181
+      "sha256": "b8cd9da09477344d07ff7258d8e1446345b62d38bc210c08782e739513002527",
+      "sizeBytes": 29775
     },
     {
       "id": "kugou",
