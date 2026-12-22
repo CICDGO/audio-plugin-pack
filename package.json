@@ -6,6 +6,8 @@
   "description": "Coda-Omni 独立音乐平台扩展分发后端组件与全能力 .codaplugin 插件包构建器（零外部依赖）",
   "scripts": {
     "build": "node scripts/build_plugins.mjs",
+    "verify": "node scripts/verify_plugins.mjs",
+    "verify:live": "node scripts/verify_plugins.mjs --live",
     "start": "node server/hub_server.mjs",
     "dev": "node scripts/build_plugins.mjs && node server/hub_server.mjs"
   }

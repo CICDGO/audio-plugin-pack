@@ -5,9 +5,9 @@
     "zh-Hans": "QQ 音乐",
     "en": "QQ Music"
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Community Contributors",
-  "description": "流行热榜、海量曲库搜索与同步歌词；支持本机 QQ 快捷登录、QQ / 微信扫码登录",
+  "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
   "brandColor": "#22C55E",
   "order": 20,
   "overseas": false,
@@ -19,12 +19,14 @@
     "u.y.qq.com",
     "c.y.qq.com",
     "y.qq.com",
-    "xui.ptlogin2.qq.com",
-    "ssl.ptlogin2.qq.com",
-    "localhost.ptlogin2.qq.com",
+    "*.ptlogin2.qq.com",
+    "ptlogin2.graph.qq.com",
+    "ptlogin2.y.qq.com",
     "graph.qq.com",
     "open.weixin.qq.com",
     "lp.open.weixin.qq.com",
+    "y.gtimg.cn",
+    "q1.qlogo.cn",
     "cdn.jsdelivr.net"
   ],
   "sources": [
@@ -50,6 +52,7 @@
         "lyrics@1",
         "catalog@1",
         "explore@1",
+        "coda.comments@1",
         "auth@1",
         "library@1"
       ]

@@ -702,12 +702,24 @@ function activate(coda) {
             }
           } catch (_e) {}
           const data = await apiGetJson('https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=1&tv=1&yv=1&rv=1', undefined, 8000);
+          const yrc = String((data && data.yrc && data.yrc.lyric) || '');
           const lrc = String((data && data.lrc && data.lrc.lyric) || '');
-          if (!lrc.trim()) return null;
+          if (!yrc.trim() && !lrc.trim()) return null;
+          const translation = (data && data.ytlrc && data.ytlrc.lyric) || (data && data.tlyric && data.tlyric.lyric) || null;
+          const romanization = (data && data.yromalrc && data.yromalrc.lyric) || (data && data.romalrc && data.romalrc.lyric) || null;
+          if (yrc.trim()) {
+            return {
+              main: { format: 'yrc', text: yrc },
+              lrc: lrc.trim() || yrc,
+              translation,
+              romanization,
+              provider: '网易云音乐',
+            };
+          }
           return {
             lrc,
-            translation: (data && data.tlyric && data.tlyric.lyric) || null,
-            romanization: (data && data.romalrc && data.romalrc.lyric) || null,
+            translation,
+            romanization,
             provider: '网易云音乐',
           };
         },

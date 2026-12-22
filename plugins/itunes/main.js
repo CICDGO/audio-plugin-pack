@@ -265,6 +265,18 @@ function activate(coda) {
           const items = (((await res.json()).results) || []).map(parseItunesItem).filter(Boolean);
           return { items, total: items.length, hasMore: false };
         },
+        async searchArtists(keyword, limit) {
+          const lim = Math.min(Math.max(Number(limit) || 12, 1), 20);
+          const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(String(keyword || '')) + '&country=HK&lang=zh_cn&media=music&entity=musicArtist&limit=' + lim, { cookies: false, timeout: 9000 });
+          const items = (((await res.json()).results) || []).map((row) => {
+            if (!row.artistId || !row.artistName) return null;
+            return {
+              id: String(row.artistId), sourceId: 'itunes', sourceName: 'Apple Music',
+              name: String(row.artistName).trim(), avatarUrl: '', coverUrl: '',
+            };
+          }).filter(Boolean);
+          return { items, total: items.length, hasMore: false };
+        },
         async searchAlbums(keyword, limit) {
           const lim = Math.min(Math.max(Number(limit) || 15, 1), 20);
           const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(String(keyword || '')) + '&country=HK&lang=zh_cn&media=music&entity=album&limit=' + lim, { cookies: false, timeout: 9000 });
@@ -302,6 +314,42 @@ function activate(coda) {
             coverUrl: formatAmpArtwork(attr),
             description: String((attr.description && (attr.description.standard || attr.description.short)) || ''),
             trackCount: tracks.length, tracks, songs: tracks,
+          };
+        },
+        async getArtistDetail(entity) {
+          let artistId = String((entity && entity.id) || '').trim();
+          const fallbackName = String((entity && entity.name) || '').trim();
+          if (!/^\d+$/.test(artistId)) {
+            const q = fallbackName || artistId;
+            if (!q) return null;
+            const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&country=HK&lang=zh_cn&media=music&entity=musicArtist&limit=5', { cookies: false, timeout: 9000 });
+            const first = (((await res.json()).results) || [])[0];
+            if (!first || !first.artistId) return null;
+            artistId = String(first.artistId);
+          }
+          const [alRes, songRes] = await Promise.all([
+            coda.net.fetch('https://itunes.apple.com/lookup?id=' + artistId + '&entity=album&country=HK&lang=zh_cn&limit=20', { cookies: false, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+            coda.net.fetch('https://itunes.apple.com/lookup?id=' + artistId + '&entity=song&country=HK&lang=zh_cn&limit=30', { cookies: false, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+          ]);
+          const arRow = ((alRes && alRes.results) || []).find((r) => r.wrapperType === 'artist') || {};
+          const name = String(arRow.artistName || fallbackName || '').trim();
+          if (!name) return null;
+          const albums = ((alRes && alRes.results) || []).filter((r) => r.wrapperType === 'collection' && r.collectionId).map((row) => ({
+            id: String(row.collectionId), sourceId: 'itunes', sourceName: 'Apple Music',
+            title: String(row.collectionName || '').trim(), name: String(row.collectionName || '').trim(),
+            artistId, artistName: name, artists: [name],
+            coverUrl: upgradeArtwork(row.artworkUrl100 || ''),
+            publishDate: String(row.releaseDate || '').slice(0, 10),
+            trackCount: Number(row.trackCount || 0) || 0,
+          }));
+          const hotSongs = ((songRes && songRes.results) || []).filter((r) => r.wrapperType === 'track').map(parseItunesItem).filter(Boolean);
+          const cover = (albums[0] && albums[0].coverUrl) || (hotSongs[0] && hotSongs[0].coverUrl) || '';
+          return {
+            id: artistId, sourceId: 'itunes', sourceName: 'Apple Music', name, aliases: [],
+            avatarUrl: cover, coverUrl: cover, musicSize: hotSongs.length, albumSize: albums.length,
+            briefDesc: String(arRow.primaryGenreName || ''),
+            artist: { id: artistId, name, coverUrl: cover, description: String(arRow.primaryGenreName || '') },
+            hotSongs, songs: hotSongs, albums,
           };
         },
         async getAlbumDetail(entity) {

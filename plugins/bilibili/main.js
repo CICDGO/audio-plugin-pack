@@ -1,4 +1,4 @@
-// 哔哩哔哩音乐区全能力 .codaplugin 扩展：支持音乐区排行、搜索、DASH 高清音频流、官方扫码登录与自建/订阅收藏夹分组。
+// 哔哩哔哩音乐区全能力 .codaplugin 扩展：支持音乐区排行、视频与 UP 主搜索、DASH 高清音频流、视频热评、官方扫码登录与自建/订阅收藏夹分组。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 const BILI_REFERER = 'https://www.bilibili.com/';
@@ -28,6 +28,13 @@ function parseDurText(text) {
   if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
   if (parts.length === 1) return parts[0] * 1000;
   return 0;
+}
+
+function formatCnDate(sec) {
+  const n = Number(sec || 0) || 0;
+  if (n <= 0) return '';
+  const d = new Date(n * 1000 + 8 * 3600 * 1000);
+  return d.getUTCFullYear() + '年' + (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日';
 }
 
 function collectSetCookies(res) {
@@ -99,16 +106,34 @@ function activate(coda) {
       if (!bvid || !title) return null;
       return {
         id: bvid, sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', title,
+        artistId: it.mid ? String(it.mid) : '',
         artists: [String(it.author || 'UP 主')],
         album: { name: String(it.typename || 'B站音乐') },
         albumName: String(it.typename || 'B站音乐'),
         durationMs: parseDurText(it.duration),
         coverUrl: normalizeUrl(it.pic || ''),
         coverReferer: BILI_REFERER,
-        data: { bvid },
+        data: { bvid, aid: Number(it.aid || 0) || 0 },
       };
     }).filter(Boolean);
     return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchArtists(keyword, limit) {
+    const ck = await ensureGuestCookie();
+    const lim = Math.min(Math.max(Number(limit) || 12, 1), 20);
+    try {
+      const { data } = await apiGet('https://api.bilibili.com/x/web-interface/search/type?search_type=bili_user&keyword=' + encodeURIComponent(String(keyword || '')) + '&page_size=' + lim, ck, 9000);
+      const arr = (data && data.data && data.data.result) || [];
+      const items = arr.map((u) => {
+        const mid = String(u.mid || '').trim();
+        const name = stripTags(u.uname || '');
+        if (!mid || !name) return null;
+        const pic = normalizeUrl(u.upic || '');
+        return { id: mid, sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', name, avatarUrl: pic, coverUrl: pic, musicSize: Number(u.videos || 0) || 0 };
+      }).filter(Boolean);
+      return { items, total: items.length, hasMore: false };
+    } catch (_e) { return { items: [], total: 0, hasMore: false }; }
   }
 
   coda.sources.register({
@@ -127,13 +152,14 @@ function activate(coda) {
               if (!bvid || !title) return null;
               return {
                 id: bvid, sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', title,
+                artistId: String((it.owner && it.owner.mid) || ''),
                 artists: [String((it.owner && it.owner.name) || 'UP 主')],
                 album: { name: String(it.tname || 'B站音乐区') },
                 albumName: String(it.tname || 'B站音乐区'),
                 durationMs: (Number(it.duration || 0) || 0) * 1000,
                 coverUrl: normalizeUrl(it.pic || ''),
                 coverReferer: BILI_REFERER,
-                data: { bvid, cid: Number(it.cid || 0) || 0 },
+                data: { bvid, aid: Number(it.aid || 0) || 0, cid: Number(it.cid || 0) || 0 },
               };
             }).filter(Boolean);
           } catch (_e) {}
@@ -159,7 +185,7 @@ function activate(coda) {
           } catch (_e) { return []; }
         },
       },
-      'search@1': { searchSongs },
+      'search@1': { searchSongs, searchArtists },
       'catalog@1': {
         async getPlaylistDetail(entity) {
           const mid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
@@ -175,11 +201,12 @@ function activate(coda) {
             if (!bvid || !name || name === '已失效视频') return null;
             return {
               id: bvid, sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', title: name,
+              artistId: String((m.upper && m.upper.mid) || ''),
               artists: [String((m.upper && m.upper.name) || 'UP主')],
               album: { name: title }, albumName: title,
               durationMs: (Number(m.duration || 0) || 0) * 1000,
               coverUrl: normalizeUrl(m.cover || ''), coverReferer: BILI_REFERER,
-              data: { bvid },
+              data: { bvid, aid: Number(m.id || 0) || 0 },
             };
           }).filter(Boolean);
           return {
@@ -187,6 +214,53 @@ function activate(coda) {
             coverUrl: normalizeUrl(info.cover || ''), coverReferer: BILI_REFERER,
             trackCount: tracks.length, tracks, songs: tracks,
           };
+        },
+        async getArtistDetail(entity) {
+          const name = String((entity && entity.name) || (entity && entity.id) || '').trim();
+          if (!name) return null;
+          const res = await searchSongs(name, 20).catch(() => ({ items: [] }));
+          const hotSongs = res.items || [];
+          const cover = (hotSongs[0] && hotSongs[0].coverUrl) || '';
+          return {
+            id: String((entity && entity.id) || name), sourceId: 'bilibili', sourceName: '哔哩哔哩音乐',
+            name, aliases: [], avatarUrl: cover, coverUrl: cover,
+            musicSize: hotSongs.length, albumSize: 0, briefDesc: '',
+            artist: { id: String((entity && entity.id) || name), name, coverUrl: cover, description: '' },
+            hotSongs, songs: hotSongs, albums: [],
+          };
+        },
+      },
+      'coda.comments@1': {
+        async getComments(song, sort, offset, limit) {
+          const bvid = song && song.id ? String(song.id).trim() : '';
+          if (!bvid) return { items: [], total: 0, hasMore: false };
+          let aid = Number((song.data && song.data.aid) || 0) || 0;
+          if (aid <= 0) {
+            const { data } = await apiGet('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), undefined, 8000).catch(() => ({ data: null }));
+            aid = Number((data && data.data && data.data.aid) || 0) || 0;
+          }
+          if (aid <= 0) return { items: [], total: 0, hasMore: false };
+          const lim = Math.min(Math.max(Number(limit) || 20, 1), 30);
+          const pn = Math.floor(Math.max(Number(offset) || 0, 0) / lim) + 1;
+          const sortMode = String(sort || '').toLowerCase() === 'latest' ? 0 : 2;
+          const { data } = await apiGet('https://api.bilibili.com/x/v2/reply?type=1&oid=' + aid + '&sort=' + sortMode + '&ps=' + lim + '&pn=' + pn, undefined, 8000);
+          const replies = (data && data.data && data.data.replies) || [];
+          const total = Number((data && data.data && data.data.page && data.data.page.count) || replies.length) || replies.length;
+          const items = replies.slice(0, lim).map((r) => {
+            const content = String((r.content && r.content.message) || '').trim();
+            if (!content) return null;
+            const m = r.member || {};
+            const ctime = Number(r.ctime || 0) || 0;
+            return {
+              id: String(r.rpid || ''),
+              content,
+              likedCount: Number(r.like || 0) || 0,
+              time: ctime * 1000,
+              timeStr: formatCnDate(ctime),
+              user: { nickname: String(m.uname || 'B站听友'), avatarUrl: normalizeUrl(m.avatar || '') },
+            };
+          }).filter(Boolean);
+          return { items, total: Math.max(total, items.length), hasMore: total > offset + items.length };
         },
       },
       'playback.audio@1': {

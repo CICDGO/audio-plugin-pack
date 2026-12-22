@@ -1,4 +1,4 @@
-// 酷狗音乐全能力 .codaplugin 扩展：支持 TOP500 榜单、搜索、公开音频流、歌词、官方 Web 签名扫码与手机验证码登录。
+// 酷狗音乐全能力 .codaplugin 扩展：支持 TOP500 榜单、精选歌单、四类全搜索、歌手/专辑/歌单详情、公开音频流、歌词、官方扫码/短信登录与云端歌单同步。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 const WEB_SIGN_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
@@ -15,6 +15,10 @@ function normalizeUrl(raw) {
   if (s.startsWith('//')) return 'https:' + s;
   if (s.startsWith('http://')) return 'https://' + s.slice(7);
   return s;
+}
+
+function formatKugouImg(raw, size) {
+  return normalizeUrl(String(raw || '').replace(/\{size\}/g, String(size || 400)));
 }
 
 function stripDataUrl(raw) {
@@ -44,27 +48,45 @@ function getCookieVal(cookie, key) {
 
 function parseKugouRow(item) {
   if (!item || !item.hash) return null;
-  const filename = String(item.filename || '');
+  const filename = String(item.filename || item.name || '');
   const splitIdx = filename.indexOf(' - ');
   const fbArtist = splitIdx > 0 ? filename.slice(0, splitIdx).trim() : '未知歌手';
   const fbTitle = splitIdx > 0 ? filename.slice(splitIdx + 3).trim() : filename.trim();
   const title = String(item.songname || '').trim() || fbTitle;
   if (!title) return null;
-  const artist = String(item.singername || '').trim() || fbArtist;
-  const album = String(item.album_name || '');
-  const dur = Number(item.duration || 0) || 0;
-  const rawCover = String(item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '').replace('{size}', '400');
+  const singerInfo = Array.isArray(item.singerinfo) ? item.singerinfo : [];
+  const artist = String(item.singername || '').trim() || singerInfo.map((x) => x && x.name).filter(Boolean).join(' / ') || fbArtist;
+  const artistId = String((singerInfo[0] && singerInfo[0].id) || item.singerid || '');
+  const album = String(item.album_name || (item.albuminfo && item.albuminfo.name) || '');
+  const albumId = String(item.album_id || (item.albuminfo && item.albuminfo.id) || '');
+  const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.duration || 0) || 0) * 1000;
+  const rawCover = String(item.cover || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
   return {
     id: String(item.hash),
     sourceId: 'kugou',
     sourceName: '酷狗音乐',
     title,
+    artistId,
     artists: [artist],
-    album: { name: album },
+    album: { id: albumId, name: album },
+    albumId,
     albumName: album,
-    durationMs: dur * 1000,
-    coverUrl: normalizeUrl(rawCover),
+    durationMs: durMs,
+    coverUrl: formatKugouImg(rawCover, 400),
   };
+}
+
+function summarizeGroups(playlists) {
+  const map = {};
+  for (let i = 0; i < playlists.length; i++) {
+    const pl = playlists[i];
+    const gid = pl.groupId || 'kugou:created';
+    if (!map[gid]) {
+      map[gid] = { id: gid, name: pl.groupName || '个人歌单', sourceId: 'kugou', sourceName: '酷狗音乐', order: Number(pl.groupOrder || 10), count: 0 };
+    }
+    map[gid].count += 1;
+  }
+  return Object.values(map).sort((a, b) => a.order - b.order);
 }
 
 function activate(coda) {
@@ -76,11 +98,231 @@ function activate(coda) {
     const salt = isAndroid ? ANDROID_SIGN_SALT : WEB_SIGN_SALT;
     let raw = salt;
     for (let i = 0; i < keys.length; i++) raw += keys[i] + '=' + params[keys[i]];
-    if (isAndroid && bodyStr) raw += bodyStr;
+    if (bodyStr) raw += bodyStr;
     raw += salt;
     const sig = String(coda.crypto.md5(raw, 'hex'));
     const finalSig = isAndroid ? sig.toLowerCase() : sig.toUpperCase();
     return keys.map((k) => k + '=' + encodeURIComponent(params[k])).concat(['signature=' + finalSig]).join('&');
+  }
+
+  function getAuthPair() {
+    const uid = getCookieVal(savedCookie, 'userid') || getCookieVal(savedCookie, 'KugooID');
+    const token = getCookieVal(savedCookie, 'token') || getCookieVal(savedCookie, 't');
+    return { uid, token };
+  }
+
+  function makeDeviceMid(seed) {
+    return String(coda.crypto.md5('coda_kg_' + (seed || 'guest'), 'hex')).toLowerCase();
+  }
+
+  async function searchSongs(keyword, limit, offset) {
+    const lim = Math.min(Math.max(Number(limit) || 20, 1), 25);
+    const page = Math.floor((Number(offset) || 0) / lim) + 1;
+    const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=' + page + '&pagesize=' + lim, {
+      cookies: false, headers: { 'User-Agent': UA }, timeout: 9000,
+    });
+    const data = await res.json();
+    const items = (((data && data.data && data.data.info) || [])).map(parseKugouRow).filter(Boolean);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchAlbums(keyword, limit, offset) {
+    const lim = Math.min(Math.max(Number(limit) || 15, 1), 25);
+    const page = Math.floor((Number(offset) || 0) / lim) + 1;
+    const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/album?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=' + page + '&pagesize=' + lim, {
+      cookies: false, headers: { 'User-Agent': UA }, timeout: 9000,
+    });
+    const data = await res.json();
+    const items = (((data && data.data && data.data.info) || [])).map((al) => {
+      const id = String(al.albumid || '').trim();
+      const name = String(al.albumname || '').trim();
+      if (!id || !name) return null;
+      const artist = String(al.singername || '未知歌手').trim();
+      return {
+        id, sourceId: 'kugou', sourceName: '酷狗音乐', title: name, name,
+        artistId: String(al.singerid || ''), artistName: artist, artists: [artist],
+        coverUrl: formatKugouImg(al.imgurl || '', 400),
+        publishDate: String(al.publishtime || '').slice(0, 10),
+        trackCount: Number(al.songcount || 0) || 0,
+      };
+    }).filter(Boolean);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchPlaylists(keyword, limit, offset) {
+    const lim = Math.min(Math.max(Number(limit) || 15, 1), 25);
+    const page = Math.floor((Number(offset) || 0) / lim) + 1;
+    const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/special?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=' + page + '&pagesize=' + lim, {
+      cookies: false, headers: { 'User-Agent': UA }, timeout: 9000,
+    });
+    const data = await res.json();
+    const items = (((data && data.data && data.data.info) || [])).map((pl) => {
+      const id = String(pl.specialid || '').trim();
+      const name = String(pl.specialname || '').trim();
+      if (!id || !name) return null;
+      return {
+        id, sourceId: 'kugou', sourceName: '酷狗音乐', name, title: name,
+        coverUrl: formatKugouImg(pl.imgurl || '', 400),
+        creatorName: String(pl.nickname || ''),
+        trackCount: Number(pl.songcount || 0) || 0,
+        playCount: Number(pl.playcount || 0) || 0,
+      };
+    }).filter(Boolean);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchArtists(keyword, limit) {
+    const lim = Math.min(Math.max(Number(limit) || 12, 1), 20);
+    const seen = {};
+    const items = [];
+    try {
+      const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=1&pagesize=20', {
+        cookies: false, headers: { 'User-Agent': UA }, timeout: 8000,
+      });
+      const data = await res.json();
+      const arr = (data && data.data && data.data.info) || [];
+      for (let i = 0; i < arr.length && items.length < lim; i++) {
+        const sName = String(arr[i].singername || '').split('、')[0].trim();
+        if (!sName || seen[sName]) continue;
+        seen[sName] = true;
+        items.push({ id: sName, sourceId: 'kugou', sourceName: '酷狗音乐', name: sName, avatarUrl: formatKugouImg(arr[i].album_sizable_cover || '', 400) });
+      }
+    } catch (_e) {}
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function getCloudPlaylistTracks(globalCollectionId) {
+    const { uid, token } = getAuthPair();
+    if (!uid || !token) return [];
+    const mid = makeDeviceMid(uid);
+    const q = buildSignedQuery({
+      appid: KUGOU_APPID, clienttime: String(Date.now()), clientver: KUGOU_CLIENT_VER,
+      dfid: '-', mid, uuid: mid, platid: '4', srcappid: KUGOU_SRC_APPID,
+      token, userid: uid, global_collection_id: globalCollectionId,
+      page: '1', pagesize: '100', type: '0', area_code: '1', begin_idx: '0', need_sort: '1', module: 'CloudMusic',
+    }, false);
+    const res = await coda.net.fetch('https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt?' + q, {
+      cookies: false, headers: { 'User-Agent': UA }, timeout: 10000,
+    });
+    const data = await res.json();
+    const rows = (data && data.data && data.data.songs) || [];
+    return rows.map(parseKugouRow).filter(Boolean);
+  }
+
+  async function getPlaylistDetail(entity) {
+    const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
+    if (!pid) return null;
+    if (pid.startsWith('collection_')) {
+      const tracks = await getCloudPlaylistTracks(pid).catch(() => []);
+      const name = (entity && entity.name) || '酷狗云端歌单';
+      return {
+        id: pid, sourceId: 'kugou', sourceName: '酷狗音乐', name, title: name,
+        coverUrl: (tracks[0] && tracks[0].coverUrl) || '',
+        description: '', trackCount: tracks.length, tracks, songs: tracks,
+      };
+    }
+    try {
+      const [infoRes, songRes] = await Promise.all([
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/special/info?specialid=' + encodeURIComponent(pid), { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/special/song?specialid=' + encodeURIComponent(pid) + '&page=1&pagesize=80', { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+      ]);
+      const info = (infoRes && infoRes.data) || {};
+      const tracks = (((songRes && songRes.data && songRes.data.info) || [])).map(parseKugouRow).filter(Boolean);
+      const name = String(info.specialname || (entity && entity.name) || '酷狗精选歌单').trim();
+      return {
+        id: pid, sourceId: 'kugou', sourceName: '酷狗音乐', name, title: name,
+        coverUrl: formatKugouImg(info.imgurl || '', 400),
+        description: String(info.intro || ''),
+        trackCount: tracks.length, tracks, songs: tracks,
+      };
+    } catch (_e) { return null; }
+  }
+
+  async function getArtistDetail(entity) {
+    const rawId = String((entity && entity.id) || '').trim();
+    const fallbackName = String((entity && entity.name) || '').trim();
+    if (/^\d+$/.test(rawId) && rawId !== '0') {
+      const [infoRes, songsRes, alRes] = await Promise.all([
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/info?singerid=' + rawId, { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/song?singerid=' + rawId + '&page=1&pagesize=30&sorttype=2', { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/album?singerid=' + rawId + '&page=1&pagesize=20', { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+      ]);
+      const info = (infoRes && infoRes.data) || {};
+      const name = String(info.singername || fallbackName || '').trim();
+      if (name) {
+        const avatarUrl = formatKugouImg(info.imgurl || '', 400);
+        const hotSongs = (((songsRes && songsRes.data && songsRes.data.info) || [])).map(parseKugouRow).filter(Boolean);
+        const albums = (((alRes && alRes.data && alRes.data.info) || [])).map((al) => {
+          const aid = String(al.albumid || '').trim();
+          const aname = String(al.albumname || '').trim();
+          if (!aid || !aname) return null;
+          return {
+            id: aid, sourceId: 'kugou', sourceName: '酷狗音乐', title: aname, name: aname,
+            artistId: rawId, artistName: name, artists: [name],
+            coverUrl: formatKugouImg(al.imgurl || '', 400),
+            publishDate: String(al.publishtime || '').slice(0, 10),
+          };
+        }).filter(Boolean);
+        const briefDesc = String(info.intro || '').trim();
+        return {
+          id: rawId, sourceId: 'kugou', sourceName: '酷狗音乐', name, aliases: [],
+          avatarUrl, coverUrl: avatarUrl,
+          musicSize: Number(info.songcount || hotSongs.length) || hotSongs.length,
+          albumSize: Number(info.albumcount || albums.length) || albums.length,
+          briefDesc, artist: { id: rawId, name, coverUrl: avatarUrl, description: briefDesc },
+          hotSongs, songs: hotSongs, albums,
+        };
+      }
+    }
+    const query = fallbackName || rawId;
+    if (!query) return null;
+    const [songRes, alRes] = await Promise.all([
+      searchSongs(query, 24, 0).catch(() => ({ items: [] })),
+      searchAlbums(query, 16, 0).catch(() => ({ items: [] })),
+    ]);
+    const hotSongs = songRes.items || [];
+    const albums = alRes.items || [];
+    const cover = (hotSongs[0] && hotSongs[0].coverUrl) || (albums[0] && albums[0].coverUrl) || '';
+    return {
+      id: rawId || query, sourceId: 'kugou', sourceName: '酷狗音乐', name: query, aliases: [],
+      avatarUrl: cover, coverUrl: cover, musicSize: hotSongs.length, albumSize: albums.length,
+      briefDesc: '', artist: { id: rawId || query, name: query, coverUrl: cover, description: '' },
+      hotSongs, songs: hotSongs, albums,
+    };
+  }
+
+  async function getAlbumDetail(entity) {
+    let albumId = String((entity && entity.id) || '').trim();
+    const fallbackName = String((entity && entity.name) || '').trim();
+    if (!/^\d+$/.test(albumId) || albumId === '0') {
+      const q = fallbackName || albumId;
+      if (!q) return null;
+      const hits = (await searchAlbums(q, 5, 0)).items || [];
+      if (!hits[0]) return null;
+      albumId = hits[0].id;
+    }
+    const [infoRes, songRes] = await Promise.all([
+      coda.net.fetch('http://mobilecdn.kugou.com/api/v3/album/info?albumid=' + albumId, { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+      coda.net.fetch('http://mobilecdn.kugou.com/api/v3/album/song?albumid=' + albumId + '&page=1&pagesize=60', { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+    ]);
+    const info = (infoRes && infoRes.data) || {};
+    const title = String(info.albumname || fallbackName || '').trim();
+    if (!title) return null;
+    const coverUrl = formatKugouImg(info.imgurl || '', 400);
+    const artistName = String(info.singername || '未知歌手').trim();
+    const songs = (((songRes && songRes.data && songRes.data.info) || [])).map((row) => {
+      const s = parseKugouRow(row);
+      if (s && !s.coverUrl) s.coverUrl = coverUrl;
+      return s;
+    }).filter(Boolean);
+    const description = String(info.intro || '').trim();
+    return {
+      id: albumId, sourceId: 'kugou', sourceName: '酷狗音乐', title, name: title, coverUrl,
+      artistId: String(info.singerid || ''), artistName, artists: [artistName],
+      publishDate: String(info.publishtime || '').slice(0, 10), company: String(info.publishcompany || ''),
+      description, trackCount: songs.length,
+      album: { id: albumId, title, coverUrl, description }, songs, tracks: songs,
+    };
   }
 
   coda.sources.register({
@@ -88,12 +330,29 @@ function activate(coda) {
     capabilities: {
       'recommendations@1': {
         async getRecommendations() {
-          const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/rank/song?rankid=8888&page=1&pagesize=16&json=true', {
-            cookies: false, headers: { 'User-Agent': UA }, timeout: 8000,
-          });
-          const data = await res.json();
-          const songs = (((data && data.data && data.data.info) || [])).map(parseKugouRow).filter(Boolean);
-          return { songs, playlists: [], albums: [] };
+          const [rankRes, plRes] = await Promise.all([
+            coda.net.fetch('http://mobilecdn.kugou.com/api/v3/rank/song?rankid=8888&page=1&pagesize=18&json=true', {
+              cookies: false, headers: { 'User-Agent': UA }, timeout: 8000,
+            }).then((r) => r.json()).catch(() => null),
+            coda.net.fetch('http://m.kugou.com/plist/index&json=true', {
+              cookies: false, headers: { 'User-Agent': UA }, timeout: 8000,
+            }).then((r) => r.json()).catch(() => null),
+          ]);
+          const songs = (((rankRes && rankRes.data && rankRes.data.info) || [])).map(parseKugouRow).filter(Boolean);
+          const playlists = (((plRes && plRes.plist && plRes.plist.list && plRes.plist.list.info) || [])).slice(0, 14).map((it) => {
+            const id = String(it.specialid || '').trim();
+            const name = String(it.specialname || '').trim();
+            if (!id || !name) return null;
+            return {
+              id, sourceId: 'kugou', sourceName: '酷狗音乐', name, title: name,
+              coverUrl: formatKugouImg(it.imgurl || '', 400),
+              copywriter: String(it.username || '酷狗精选'),
+              playCount: Number(it.playcount || 0) || 0,
+              trackCount: Number(it.songcount || 0) || 0,
+              isPersonalized: false,
+            };
+          }).filter(Boolean);
+          return { songs, playlists, albums: [] };
         },
       },
       'explore@1': {
@@ -107,23 +366,16 @@ function activate(coda) {
           } catch (_e) { return []; }
         },
       },
-      'search@1': {
-        async searchSongs(keyword, limit) {
-          const lim = Math.min(Math.max(Number(limit) || 20, 1), 25);
-          const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=1&pagesize=' + lim, {
-            cookies: false, headers: { 'User-Agent': UA }, timeout: 9000,
-          });
-          const data = await res.json();
-          const items = (((data && data.data && data.data.info) || [])).map(parseKugouRow).filter(Boolean);
-          return { items, total: items.length, hasMore: false };
-        },
-      },
+      'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
+      'catalog@1': { getPlaylistDetail, getArtistDetail, getAlbumDetail },
       'playback.audio@1': {
         async getAudioSource(song) {
           const hash = song && song.id ? String(song.id) : '';
           if (!hash) return null;
+          const headers = { 'User-Agent': UA };
+          if (savedCookie) headers.Cookie = savedCookie;
           const res = await coda.net.fetch('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + encodeURIComponent(hash), {
-            cookies: false, headers: { 'User-Agent': UA }, timeout: 8000,
+            cookies: false, headers, timeout: 8000,
           });
           const data = await res.json();
           const url = String(data.url || (Array.isArray(data.backup_url) ? data.backup_url[0] : '') || '');
@@ -132,7 +384,7 @@ function activate(coda) {
           const timeLenS = Number(data.timeLength || 0) || 0;
           const songDur = Number(song.durationMs || 0) || 0;
           const isTrial = Number(data.is_free_part || 0) === 1 || (timeLenS > 0 && timeLenS <= 65 && songDur > 90000);
-          return { url, quality: 'standard', bitrate: br, isTrial, resolvedBy: '酷狗音乐' };
+          return { url, quality: br >= 300000 ? 'exhigh' : 'standard', bitrate: br, isTrial, resolvedBy: '酷狗音乐' };
         },
       },
       'lyrics@1': {
@@ -278,6 +530,56 @@ function activate(coda) {
         },
         getMembership() { return null; },
         logout() { savedCookie = ''; },
+      },
+      'library@1': {
+        async getUserLibrary() {
+          const { uid, token } = getAuthPair();
+          if (!uid || !token) {
+            return { sourceId: 'kugou', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
+          }
+          const playlists = [];
+          let likedGid = '';
+          try {
+            const mid = makeDeviceMid(uid);
+            const bodyStr = JSON.stringify({ userid: uid, token, total_ver: 979, type: 2, page: 1, pagesize: 80 });
+            const q = buildSignedQuery({
+              appid: KUGOU_APPID, clienttime: String(Date.now()), clientver: KUGOU_CLIENT_VER,
+              dfid: '-', mid, uuid: mid, platid: '4', srcappid: KUGOU_SRC_APPID, token, userid: uid,
+            }, false, bodyStr);
+            const res = await coda.net.fetch('https://gateway.kugou.com/v7/get_all_list?' + q, {
+              method: 'POST', cookies: false, body: bodyStr, timeout: 10000,
+              headers: { 'User-Agent': UA, 'Content-Type': 'application/json', 'x-router': 'cloudlist.service.kugou.com', 'kg-tid': '36' },
+            });
+            const data = await res.json();
+            const list = (data && data.data && data.data.info) || [];
+            list.forEach((it) => {
+              const gid = String(it.global_collection_id || '').trim();
+              const name = String(it.name || '').trim();
+              const count = Number(it.count || 0) || 0;
+              if (!gid || !name) return;
+              if (count === 0 && name === '默认收藏') return;
+              const isSubscribed = Number(it.source || 1) === 2;
+              if (!likedGid && (name === '我喜欢' || name.indexOf('喜欢') >= 0)) likedGid = gid;
+              playlists.push({
+                id: gid, sourceId: 'kugou', sourceName: '酷狗音乐', name,
+                coverUrl: formatKugouImg(it.pic || '', 400),
+                trackCount: count,
+                creatorName: String(it.list_create_username || ''),
+                groupId: isSubscribed ? 'kugou:subscribed' : 'kugou:created',
+                groupName: isSubscribed ? '收藏的歌单' : '创建的歌单',
+                groupOrder: isSubscribed ? 20 : 10,
+                isSubscribed,
+              });
+            });
+          } catch (_e) {}
+          let likedSongs = [];
+          if (likedGid) {
+            likedSongs = (await getCloudPlaylistTracks(likedGid).catch(() => [])).slice(0, 100);
+          }
+          return { sourceId: 'kugou', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
+        },
+        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
+        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
       },
     },
   });

@@ -202,7 +202,42 @@ function activate(coda) {
         searchAlbums: (kw, limit) => searchTyped(kw, 'albums', limit),
         searchPlaylists: (kw, limit) => searchTyped(kw, 'playlists', limit),
       },
-      'catalog@1': { getPlaylistDetail },
+      'catalog@1': {
+        getPlaylistDetail,
+        async getArtistDetail(entity) {
+          const name = String((entity && entity.name) || (entity && entity.id) || '').trim();
+          if (!name) return null;
+          const [songsRes, albumsRes] = await Promise.all([
+            searchSongs(name, 20).catch(() => ({ items: [] })),
+            searchTyped(name, 'albums', 15).catch(() => ({ items: [] })),
+          ]);
+          const hotSongs = songsRes.items || [];
+          const albums = albumsRes.items || [];
+          const cover = (albums[0] && albums[0].coverUrl) || (hotSongs[0] && hotSongs[0].coverUrl) || '';
+          return {
+            id: String((entity && entity.id) || name), sourceId: 'qishui', sourceName: '汽水音乐',
+            name, aliases: [], avatarUrl: cover, coverUrl: cover,
+            musicSize: hotSongs.length, albumSize: albums.length, briefDesc: '',
+            artist: { id: String((entity && entity.id) || name), name, coverUrl: cover, description: '' },
+            hotSongs, songs: hotSongs, albums,
+          };
+        },
+        async getAlbumDetail(entity) {
+          const title = String((entity && entity.name) || (entity && entity.id) || '').trim();
+          if (!title) return null;
+          const artist = String((entity && entity.artist) || '').trim();
+          const songsRes = await searchSongs(artist ? title + ' ' + artist : title, 18).catch(() => ({ items: [] }));
+          const songs = songsRes.items || [];
+          const cover = (songs[0] && songs[0].coverUrl) || '';
+          return {
+            id: String((entity && entity.id) || title), sourceId: 'qishui', sourceName: '汽水音乐',
+            title, name: title, coverUrl: cover, artistName: artist || ((songs[0] && songs[0].artists && songs[0].artists[0]) || '汽水音乐'),
+            artists: [artist || '汽水音乐'], publishDate: '', company: '', description: '',
+            trackCount: songs.length, album: { id: String((entity && entity.id) || title), title, coverUrl: cover, description: '' },
+            songs, tracks: songs,
+          };
+        },
+      },
       'playback.audio@1': {
         async getAudioSource(song) {
           const id = song && song.id ? String(song.id) : '';

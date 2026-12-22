@@ -1,0 +1,60 @@
+name: Verify Community Audio Plugins
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+jobs:
+  contract-and-build:
+    name: 插件清单、白名单与能力契约校验
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build all .codaplugin packages
+        run: npm run build
+
+      - name: Verify plugin manifests, host whitelists, sandbox contracts and dist sync
+        run: npm run verify
+
+      - name: Ensure built dist artifacts are committed and up to date
+        run: |
+          git diff --exit-code plugins/
+          if [ -n "$(git status --porcelain dist/packages/ dist/icons/)" ]; then
+            echo "dist/ 产物与 plugins/ 源码不一致，请先在本地运行 npm run build 并提交更新。"
+            git status --short dist/
+            exit 1
+          fi
+
+  live-smoke:
+    name: 全平台实网接口与登录态冒烟测试
+    runs-on: ubuntu-latest
+    needs: contract-and-build
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run live network smoke test for all 7 music platforms
+        env:
+          CODA_TEST_COOKIE_NETEASE: ${{ secrets.CODA_TEST_COOKIE_NETEASE }}
+          CODA_TEST_COOKIE_QQMUSIC: ${{ secrets.CODA_TEST_COOKIE_QQMUSIC }}
+          CODA_TEST_COOKIE_KUGOU: ${{ secrets.CODA_TEST_COOKIE_KUGOU }}
+          CODA_TEST_COOKIE_BILIBILI: ${{ secrets.CODA_TEST_COOKIE_BILIBILI }}
+          CODA_TEST_COOKIE_ITUNES: ${{ secrets.CODA_TEST_COOKIE_ITUNES }}
+        run: node scripts/verify_plugins.mjs --live --allow-overseas-soft-fail

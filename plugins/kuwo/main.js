@@ -1,4 +1,4 @@
-// 酷我音乐全能力 .codaplugin 扩展：支持飙升/热歌榜、精选歌单、单曲/歌手/专辑搜索、公开流、官方歌词与实时热搜词。
+// 酷我音乐全能力 .codaplugin 扩展：支持飙升/热歌榜、精选歌单、四类搜索、歌手/专辑/歌单详情、公开流、官方歌词、热评与实时热搜词。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 
@@ -32,9 +32,31 @@ function cleanEntities(raw) {
     .trim();
 }
 
+function getCookieVal(cookie, key) {
+  const target = key.toLowerCase();
+  const parts = String(cookie || '').split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq > 0 && parts[i].slice(0, eq).trim().toLowerCase() === target) {
+      return parts[i].slice(eq + 1).trim();
+    }
+  }
+  return '';
+}
+
+function parseLooseJson(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  try { return JSON.parse(txt); } catch (_e) {}
+  try {
+    const normalized = txt.replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_m, inner) => '"' + inner.replace(/"/g, '\\"') + '"');
+    return JSON.parse(normalized);
+  } catch (_e) { return null; }
+}
+
 function parseSong(item) {
   if (!item || typeof item !== 'object') return null;
-  const rawId = String(item.MUSICRID || item.DC_TARGETID || item.id || '');
+  const rawId = String(item.MUSICRID || item.DC_TARGETID || item.musicrid || item.id || '');
   const id = rawId.replace(/^MUSIC_/, '').trim();
   const title = cleanEntities(item.SONGNAME || item.NAME || item.name || '');
   if (!id || !title) return null;
@@ -66,7 +88,58 @@ function activate(coda) {
     const headers = { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' };
     if (savedCookie) headers.Cookie = savedCookie;
     const res = await coda.net.fetch(url, { cookies: false, headers, timeout: timeout || 8500 });
-    return res.json();
+    return parseLooseJson(await res.text());
+  }
+
+  async function searchArtists(keyword, limit) {
+    const rn = Math.min(Math.max(Number(limit) || 12, 1), 15);
+    const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=artist&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
+    const basePic = String((data && data.BASEPICPATH) || 'https://img1.kuwo.cn/star/starheads/');
+    const items = ((data && data.abslist) || []).map((row) => {
+      const id = String(row.ARTISTID || '');
+      const name = cleanEntities(row.ARTIST || '');
+      if (!id || !name) return null;
+      const rel = String(row.hts_PICPATH || row.PICPATH || '');
+      const av = rel.startsWith('http') ? normalizeUrl(rel) : (rel ? normalizeUrl(basePic + rel) : '');
+      return { id, sourceId: 'kuwo', sourceName: '酷我音乐', name, avatarUrl: av, coverUrl: av };
+    }).filter(Boolean);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchAlbums(keyword, limit) {
+    const rn = Math.min(Math.max(Number(limit) || 12, 1), 15);
+    const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=album&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
+    const items = ((data && data.albumlist) || []).map((row) => {
+      const id = String(row.albumid || row.DC_TARGETID || '');
+      const title = cleanEntities(row.name || '');
+      if (!id || !title) return null;
+      const artist = cleanEntities(row.artist || '酷我音乐');
+      return {
+        id, sourceId: 'kuwo', sourceName: '酷我音乐', title, name: title,
+        artistId: String(row.artistid || ''), artistName: artist, artists: [artist],
+        coverUrl: upgradeKuwoCover(row.pic, ''),
+        publishDate: String(row.pub || ''),
+      };
+    }).filter(Boolean);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchPlaylists(keyword, limit) {
+    const rn = Math.min(Math.max(Number(limit) || 15, 1), 20);
+    const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=playlist&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
+    const items = ((data && data.abslist) || []).map((row) => {
+      const id = String(row.playlistid || row.id || '');
+      const name = cleanEntities(row.name || '');
+      if (!id || !name) return null;
+      return {
+        id, sourceId: 'kuwo', sourceName: '酷我音乐', name, title: name,
+        coverUrl: normalizeUrl(row.pic || ''),
+        creatorName: cleanEntities(row.nickname || ''),
+        trackCount: Number(row.songnum || 0) || 0,
+        playCount: Number(row.playcnt || 0) || 0,
+      };
+    }).filter(Boolean);
+    return { items, total: items.length, hasMore: false };
   }
 
   coda.sources.register({
@@ -123,43 +196,16 @@ function activate(coda) {
           const items = ((data && data.abslist) || []).map(parseSong).filter(Boolean);
           return { items, total: items.length, hasMore: false };
         },
-        async searchArtists(keyword, limit) {
-          const rn = Math.min(Math.max(Number(limit) || 12, 1), 15);
-          const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=artist&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
-          const basePic = String((data && data.BASEPICPATH) || 'https://img1.kuwo.cn/star/starheads/');
-          const items = ((data && data.abslist) || []).map((row) => {
-            const id = String(row.ARTISTID || '');
-            const name = cleanEntities(row.ARTIST || '');
-            if (!id || !name) return null;
-            const rel = String(row.hts_PICPATH || row.PICPATH || '');
-            const av = rel.startsWith('http') ? normalizeUrl(rel) : (rel ? normalizeUrl(basePic + rel) : '');
-            return { id, sourceId: 'kuwo', sourceName: '酷我音乐', name, avatarUrl: av };
-          }).filter(Boolean);
-          return { items, total: items.length, hasMore: false };
-        },
-        async searchAlbums(keyword, limit) {
-          const rn = Math.min(Math.max(Number(limit) || 12, 1), 15);
-          const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=album&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
-          const items = ((data && data.albumlist) || []).map((row) => {
-            const id = String(row.albumid || row.DC_TARGETID || '');
-            const title = cleanEntities(row.name || '');
-            if (!id || !title) return null;
-            const artist = cleanEntities(row.artist || '酷我音乐');
-            return {
-              id, sourceId: 'kuwo', sourceName: '酷我音乐', title, name: title,
-              artistName: artist, artists: [artist],
-              coverUrl: upgradeKuwoCover(row.pic, ''),
-              publishDate: String(row.pub || ''),
-            };
-          }).filter(Boolean);
-          return { items, total: items.length, hasMore: false };
-        },
+        searchArtists,
+        searchAlbums,
+        searchPlaylists,
       },
       'catalog@1': {
         async getPlaylistDetail(entity) {
           const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
           if (!pid) return null;
           const data = await getJson('http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=' + encodeURIComponent(pid) + '&pn=0&rn=60&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1', 9000);
+          if (!data) return null;
           const title = cleanEntities(data.title || '酷我歌单');
           const tracks = ((data && data.musiclist) || []).map(parseSong).filter(Boolean);
           return {
@@ -167,6 +213,77 @@ function activate(coda) {
             coverUrl: normalizeUrl(data.pic || ''),
             description: cleanEntities(data.info || ''),
             trackCount: tracks.length, tracks, songs: tracks,
+          };
+        },
+        async getArtistDetail(entity) {
+          let artistId = String((entity && entity.id) || '').trim();
+          const fallbackName = String((entity && entity.name) || '').trim();
+          if (!/^\d+$/.test(artistId)) {
+            const q = fallbackName || artistId;
+            if (!q) return null;
+            const hits = (await searchArtists(q, 5)).items || [];
+            if (!hits[0]) return null;
+            artistId = hits[0].id;
+          }
+          const [info, songsData, alData] = await Promise.all([
+            getJson('http://search.kuwo.cn/r.s?stype=artistinfo&artistid=' + artistId + '&encoding=utf8').catch(() => null),
+            getJson('http://search.kuwo.cn/r.s?stype=artist2music&artistid=' + artistId + '&pn=0&rn=30&encoding=utf8').catch(() => null),
+            getJson('http://search.kuwo.cn/r.s?stype=albumlist&artistid=' + artistId + '&pn=0&rn=20&encoding=utf8').catch(() => null),
+          ]);
+          const name = cleanEntities((info && info.name) || fallbackName || '');
+          if (!name) return null;
+          const rawPic = String((info && (info.hts_pic || info.pic)) || '');
+          const avatarUrl = rawPic.startsWith('http') ? normalizeUrl(rawPic) : (rawPic ? 'https://img1.kuwo.cn/star/starheads/' + rawPic : '');
+          const hotSongs = ((songsData && songsData.musiclist) || []).map(parseSong).filter(Boolean);
+          const albums = ((alData && alData.albumlist) || []).map((al) => {
+            const aid = String(al.albumid || '');
+            const aname = cleanEntities(al.name || '');
+            if (!aid || !aname) return null;
+            return {
+              id: aid, sourceId: 'kuwo', sourceName: '酷我音乐', title: aname, name: aname,
+              artistId, artistName: name, artists: [name],
+              coverUrl: upgradeKuwoCover(al.pic, ''), publishDate: String(al.pub || ''),
+            };
+          }).filter(Boolean);
+          const briefDesc = cleanEntities((info && info.info) || '');
+          return {
+            id: artistId, sourceId: 'kuwo', sourceName: '酷我音乐', name,
+            aliases: info && info.aartist ? [cleanEntities(info.aartist)] : [],
+            avatarUrl, coverUrl: avatarUrl,
+            musicSize: Number((info && info.musicnum) || hotSongs.length) || hotSongs.length,
+            albumSize: Number((info && info.albumnum) || albums.length) || albums.length,
+            briefDesc, artist: { id: artistId, name, coverUrl: avatarUrl, description: briefDesc },
+            hotSongs, songs: hotSongs, albums,
+          };
+        },
+        async getAlbumDetail(entity) {
+          let albumId = String((entity && entity.id) || '').trim();
+          const fallbackName = String((entity && entity.name) || '').trim();
+          if (!/^\d+$/.test(albumId)) {
+            const q = fallbackName || albumId;
+            if (!q) return null;
+            const hits = (await searchAlbums(q, 5)).items || [];
+            if (!hits[0]) return null;
+            albumId = hits[0].id;
+          }
+          const data = await getJson('http://search.kuwo.cn/r.s?stype=albuminfo&albumid=' + albumId + '&encoding=utf8', 9000);
+          if (!data) return null;
+          const title = cleanEntities(data.name || fallbackName || '');
+          if (!title) return null;
+          const coverUrl = upgradeKuwoCover(data.pic || data.img, '');
+          const artistName = cleanEntities(data.artist || '未知歌手');
+          const songs = ((data.musiclist) || []).map((row) => {
+            const s = parseSong(row);
+            if (s && !s.coverUrl) s.coverUrl = coverUrl;
+            return s;
+          }).filter(Boolean);
+          const description = cleanEntities(data.info || '');
+          return {
+            id: albumId, sourceId: 'kuwo', sourceName: '酷我音乐', title, name: title, coverUrl,
+            artistId: String(data.artistid || ''), artistName, artists: [artistName],
+            publishDate: String(data.pub || ''), company: cleanEntities(data.company || ''),
+            description, trackCount: songs.length,
+            album: { id: albumId, title, coverUrl, description }, songs, tracks: songs,
           };
         },
       },
@@ -196,12 +313,42 @@ function activate(coda) {
           return { lrc: lines.join('\n'), provider: '酷我音乐' };
         },
       },
+      'coda.comments@1': {
+        async getComments(song, sort, offset, limit) {
+          const id = String((song && song.id) || '').replace(/^MUSIC_/, '').trim();
+          if (!id) return { items: [], total: 0, hasMore: false };
+          const lim = Math.min(Math.max(Number(limit) || 20, 1), 30);
+          const page = Math.floor(Math.max(Number(offset) || 0, 0) / lim) + 1;
+          const type = String(sort || '').toLowerCase() === 'latest' ? 'get_comment' : 'get_rec_comment';
+          const data = await getJson('http://comment.kuwo.cn/com.s?type=' + type + '&f=web&page=' + page + '&rows=' + lim + '&digest=15&sid=' + encodeURIComponent(id) + '&uid=0&prod=newWeb', 8000);
+          const rows = (data && data.rows) || [];
+          const total = Number((data && data.total) || rows.length) || rows.length;
+          const items = rows.slice(0, lim).map((c) => {
+            const content = cleanEntities(c.msg || '');
+            if (!content) return null;
+            let nick = cleanEntities(c.u_name || '酷我听友');
+            try { nick = decodeURIComponent(nick); } catch (_e) {}
+            return {
+              id: String(c.id || ''),
+              content,
+              likedCount: Number(c.like_num || 0) || 0,
+              timeStr: String(c.time || ''),
+              user: { nickname: nick || '酷我听友', avatarUrl: normalizeUrl(c.u_pic || '') },
+            };
+          }).filter(Boolean);
+          return { items, total: Math.max(total, items.length), hasMore: total > offset + items.length };
+        },
+      },
       'auth@1': {
         webLoginUrl: 'https://www.kuwo.cn/',
         restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
         getProfile(creds) {
           const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          return ck ? { nickname: '酷我听友' } : null;
+          if (!ck) return null;
+          const uid = getCookieVal(ck, 'userid') || getCookieVal(ck, 'uid') || '';
+          let nick = getCookieVal(ck, 'uname') || getCookieVal(ck, 'nickname') || '';
+          try { nick = decodeURIComponent(nick); } catch (_e) {}
+          return { id: uid, nickname: nick || (uid ? '酷我用户 ' + uid : '酷我听友') };
         },
         getMembership() { return null; },
         logout() { savedCookie = ''; },
