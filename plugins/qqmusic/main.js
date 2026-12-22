@@ -290,18 +290,25 @@ function activate(coda) {
     const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
     const pn = Math.floor((Number(offset) || 0) / ps) + 1;
     let items = [];
-    try {
-      const url = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp?p=' + pn + '&n=' + ps + '&w=' + encodeURIComponent(String(keyword || '')) + '&format=json&cr=1&g_tk=5381&new_json=1';
-      const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
-      if (savedCookie) headers.Cookie = savedCookie;
-      const res = await coda.net.fetch(url, { cookies: false, headers, timeout: 9000 });
-      const data = await res.json();
-      items = (((data && data.data && data.data.song && data.data.song.list) || [])).map(parseMusicuSong).filter(Boolean);
-    } catch (_e) {}
+    const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
+    if (savedCookie) headers.Cookie = savedCookie;
+    const qs = '?p=' + pn + '&n=' + ps + '&w=' + encodeURIComponent(String(keyword || '')) + '&format=json&cr=1&g_tk=5381&new_json=1';
+    // 优先高速入口 shc.y.qq.com（实测 ~250ms，比 c.y.qq.com 快 10 倍），异常时回退 c.y.qq.com 与 smartbox
+    const endpoints = [
+      'https://shc.y.qq.com/soso/fcgi-bin/client_search_cp' + qs,
+      'https://c.y.qq.com/soso/fcgi-bin/client_search_cp' + qs,
+    ];
+    for (let i = 0; i < endpoints.length && items.length === 0; i++) {
+      try {
+        const res = await coda.net.fetch(endpoints[i], { cookies: false, headers, timeout: 4500 });
+        const data = await res.json();
+        items = (((data && data.data && data.data.song && data.data.song.list) || [])).map(parseMusicuSong).filter(Boolean);
+      } catch (_e) {}
+    }
     if (items.length === 0) {
       try {
         const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + encodeURIComponent(String(keyword || '')) + '&format=json', {
-          cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 8000,
+          cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 5000,
         });
         const sd = await res.json();
         const arr = (sd && sd.data && sd.data.song && sd.data.song.itemlist) || [];
@@ -321,7 +328,7 @@ function activate(coda) {
     const items = [];
     try {
       const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + encodeURIComponent(String(keyword || '')) + '&format=json', {
-        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 8000,
+        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 4500,
       });
       const sd = await res.json();
       const arr = (sd && sd.data && sd.data.singer && sd.data.singer.itemlist) || [];
@@ -330,13 +337,15 @@ function activate(coda) {
         const name = String(row.name || row.singer || '').trim();
         if (!mid || !name || seen[mid]) return;
         seen[mid] = true;
-        const pic = normalizeUrl(row.pic || '') || qqSingerAvatar(mid);
+        const rawPic = normalizeUrl(row.pic || '').replace('T001R150x150', 'T001R300x300');
+        const pic = rawPic || qqSingerAvatar(mid);
         items.push({ id: mid, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name, avatarUrl: pic, coverUrl: pic });
       });
     } catch (_e) {}
-    if (items.length < lim) {
+    // 仅当 smartbox 无歌手命中时才回退搜歌提取，避免无谓的二次串行网络请求
+    if (items.length === 0) {
       try {
-        const songsRes = await searchSongs(keyword, 20, 0);
+        const songsRes = await searchSongs(keyword, 15, 0);
         (songsRes.items || []).forEach((s) => {
           const mid = String(s.artistId || '').trim();
           const name = String((s.artists && s.artists[0]) || '').trim();
@@ -354,8 +363,8 @@ function activate(coda) {
     const ps = Math.min(Math.max(Number(limit) || 15, 1), 25);
     const pn = Math.floor((Number(offset) || 0) / ps) + 1;
     try {
-      const res = await coda.net.fetch('https://c.y.qq.com/soso/fcgi-bin/client_search_cp?t=8&p=' + pn + '&n=' + ps + '&w=' + encodeURIComponent(String(keyword || '')) + '&format=json&cr=1&g_tk=5381', {
-        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 9000,
+      const res = await coda.net.fetch('https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?t=8&p=' + pn + '&n=' + ps + '&w=' + encodeURIComponent(String(keyword || '')) + '&format=json&cr=1&g_tk=5381', {
+        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 4500,
       });
       const data = await res.json();
       const list = (data && data.data && data.data.album && data.data.album.list) || [];

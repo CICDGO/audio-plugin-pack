@@ -319,24 +319,35 @@ async function runLiveSmoke(id, manifest, caps, hostDeniedEvents, opts) {
   });
 
   await runStep('搜曲', async () => {
+    const t0 = Date.now();
     const res = await caps['search@1'].searchSongs('周杰伦', 5, 0);
+    const ms = Date.now() - t0;
     const items = res?.items || [];
     if (items.length === 0) throw new Error('搜索「周杰伦」返回 0 首歌曲');
     const first = items[0];
     if (!first.id || !first.title) throw new Error('首曲缺少 id/title');
+    if (!manifest.overseas && ms > 3000) {
+      throw new Error(`搜曲响应过慢（${ms}ms > 3000ms SLA 阈值），请检查上游接口是否降级或限速`);
+    }
     sampleSong = first;
     const hasCover = Boolean(first.coverUrl);
-    return `${items.length}首(封面:${hasCover ? '有' : '无'})`;
+    return `${items.length}首/${ms}ms(封面:${hasCover ? '有' : '无'})`;
   });
 
   if (typeof caps['search@1']?.searchArtists === 'function') {
     await runStep('搜歌手', async () => {
+      const t0 = Date.now();
       const res = await caps['search@1'].searchArtists('周杰伦', 5, 0);
+      const ms = Date.now() - t0;
       const items = res?.items || [];
       if (items.length === 0) throw new Error('返回 0 位歌手');
       sampleArtist = items[0];
-      return `${items.length}位`;
-    }, false);
+      const hasAvatar = Boolean(items[0].avatarUrl || items[0].coverUrl);
+      if (id !== 'itunes' && !hasAvatar) {
+        throw new Error(`首位歌手「${items[0].name}」缺少头像 URL`);
+      }
+      return `${items.length}位/${ms}ms(头像:${hasAvatar ? '有' : '无'})`;
+    }, id !== 'itunes');
   }
 
   if (typeof caps['search@1']?.searchAlbums === 'function') {

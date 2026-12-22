@@ -172,7 +172,8 @@ function activate(coda) {
       'explore@1': {
         async getHotKeywords() {
           try {
-            const { data } = await apiGet('https://api.bilibili.com/x/web-interface/ranking/v2?rid=3&type=all', '', 6000);
+            const ck = await ensureGuestCookie();
+            const { data } = await apiGet('https://api.bilibili.com/x/web-interface/ranking/v2?rid=3&type=all', ck, 6000);
             const arr = (data && data.data && data.data.list) || [];
             const words = [];
             arr.slice(0, 24).forEach((it) => {
@@ -181,8 +182,10 @@ function activate(coda) {
               const s = t.indexOf('《'), e = t.indexOf('》');
               if (s >= 0 && e > s + 1) words.push(t.slice(s + 1, e));
             });
-            return words;
-          } catch (_e) { return []; }
+            if (words.length > 0) return words;
+          } catch (_e) {}
+          const fallback = await searchSongs('热门歌曲', 12).catch(() => ({ items: [] }));
+          return (fallback.items || []).map((x) => String(x.artists && x.artists[0] || '')).filter(Boolean).slice(0, 12);
         },
       },
       'search@1': { searchSongs, searchArtists },

@@ -172,22 +172,59 @@ function activate(coda) {
   }
 
   async function searchArtists(keyword, limit) {
-    const lim = Math.min(Math.max(Number(limit) || 12, 1), 20);
-    const seen = {};
+    const lim = Math.min(Math.max(Number(limit) || 12, 1), 15);
     const items = [];
+    const seen = {};
     try {
-      const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=1&pagesize=20', {
-        cookies: false, headers: { 'User-Agent': UA }, timeout: 8000,
+      // 优先使用酷狗官方歌手检索接口 + 并发拉取真实歌手高清头像（避免旧版从单曲里拿空 album_sizable_cover 导致头像空白）
+      const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/singer?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=1&pagesize=' + lim, {
+        cookies: false, headers: { 'User-Agent': UA }, timeout: 4500,
       });
       const data = await res.json();
-      const arr = (data && data.data && data.data.info) || [];
-      for (let i = 0; i < arr.length && items.length < lim; i++) {
-        const sName = String(arr[i].singername || '').split('、')[0].trim();
-        if (!sName || seen[sName]) continue;
-        seen[sName] = true;
-        items.push({ id: sName, sourceId: 'kugou', sourceName: '酷狗音乐', name: sName, avatarUrl: formatKugouImg(arr[i].album_sizable_cover || '', 400) });
+      const rawList = Array.isArray(data && data.data) ? data.data : ((data && data.data && data.data.info) || []);
+      const candidates = rawList.filter((x) => x && x.singerid && x.singername).slice(0, Math.min(lim, 8));
+      const enriched = await Promise.all(candidates.map(async (row) => {
+        const sid = String(row.singerid);
+        const name = String(row.singername || '').trim();
+        let img = formatKugouImg(row.imgurl || '', 400);
+        let songCount = Number(row.songcount || 0) || 0;
+        let albumCount = Number(row.albumcount || 0) || 0;
+        if (!img) {
+          try {
+            const infoRes = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/info?singerid=' + sid, {
+              cookies: false, headers: { 'User-Agent': UA }, timeout: 2500,
+            });
+            const info = ((await infoRes.json()).data) || {};
+            img = formatKugouImg(info.imgurl || '', 400);
+            if (!songCount) songCount = Number(info.songcount || 0) || 0;
+            if (!albumCount) albumCount = Number(info.albumcount || 0) || 0;
+          } catch (_e) {}
+        }
+        return { id: sid, sourceId: 'kugou', sourceName: '酷狗音乐', name, avatarUrl: img, coverUrl: img, musicSize: songCount, albumSize: albumCount };
+      }));
+      for (let i = 0; i < enriched.length; i++) {
+        const a = enriched[i];
+        if (!a || !a.name || seen[a.id]) continue;
+        seen[a.id] = true;
+        items.push(a);
       }
     } catch (_e) {}
+    if (items.length === 0) {
+      try {
+        const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=1&pagesize=16', {
+          cookies: false, headers: { 'User-Agent': UA }, timeout: 4500,
+        });
+        const data = await res.json();
+        const arr = (data && data.data && data.data.info) || [];
+        for (let i = 0; i < arr.length && items.length < lim; i++) {
+          const sName = String(arr[i].singername || '').split('、')[0].trim();
+          if (!sName || seen[sName]) continue;
+          seen[sName] = true;
+          const img = formatKugouImg(arr[i].album_sizable_cover || (arr[i].trans_param && arr[i].trans_param.union_cover) || '', 400);
+          items.push({ id: sName, sourceId: 'kugou', sourceName: '酷狗音乐', name: sName, avatarUrl: img, coverUrl: img });
+        }
+      } catch (_e) {}
+    }
     return { items, total: items.length, hasMore: false };
   }
 

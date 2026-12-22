@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1797960025370,
+  "updatedAt": 1797960742141,
   "plugins": [
     {
       "id": "netease",
@@ -48,7 +48,7 @@
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -80,15 +80,15 @@
       ],
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "b8cd9da09477344d07ff7258d8e1446345b62d38bc210c08782e739513002527",
-      "sizeBytes": 29775
+      "sha256": "0fab92e3bd5f95f1e3278cada368621073182e7f74e0348360070f78794a78b6",
+      "sizeBytes": 30073
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词及云端个人歌单同步；支持官方扫码与手机验证码登录",
       "brandColor": "#0088FF",
@@ -118,15 +118,15 @@
       ],
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "747b1161a960814225539a75a5127c3fbe7927de9f2bf7eca18ce0185e1afd71",
-      "sizeBytes": 20233
+      "sha256": "58da80042306df40572ca98960d092551381dea60087930719aa353e0a935406",
+      "sizeBytes": 20698
     },
     {
       "id": "kuwo",
       "sourceId": "kuwo",
       "name": "酷我音乐",
       "shortName": "酷我",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Community Contributors",
       "description": "酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、高码公开流、同步歌词与听友热评；支持官方网页登录与 Cookie 导入",
       "brandColor": "#F59E0B",
@@ -155,8 +155,8 @@
       ],
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "a4b24a5bbed9f54dd97c3001be11055430cd9b2957867042ac8ac73c4118fd00",
-      "sizeBytes": 33469
+      "sha256": "b4c9149bfc9a72e1011c40c7c12e9500decafd1337ccad3d124a05b8e92106c3",
+      "sizeBytes": 33669
     },
     {
       "id": "qishui",
@@ -267,8 +267,8 @@
       ],
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "2ae0f7e9723c59b55d6487116298300aca10ad8e07c1904004f8e7b5d332882d",
-      "sizeBytes": 17875
+      "sha256": "984c2e5a7f7ea44ca089db9a7daa81bc98850573d18bfe95609c61cfd623e993",
+      "sizeBytes": 17920
     }
   ]
 }
