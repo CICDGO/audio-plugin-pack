@@ -58,3 +58,28 @@ jobs:
           CODA_TEST_COOKIE_BILIBILI: ${{ secrets.CODA_TEST_COOKIE_BILIBILI }}
           CODA_TEST_COOKIE_ITUNES: ${{ secrets.CODA_TEST_COOKIE_ITUNES }}
         run: node scripts/verify_plugins.mjs --live --allow-overseas-soft-fail
+
+  purge-cdn:
+    name: 自动刷新 jsDelivr CDN 全球缓存
+    runs-on: ubuntu-latest
+    needs: [contract-and-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Purge jsDelivr @main cache for catalog, packages and icons
+        run: |
+          set -euo pipefail
+          REPO="${GITHUB_REPOSITORY}"
+          purge_path() {
+            local rel="$1"
+            echo "Purging https://purge.jsdelivr.net/gh/${REPO}@main/${rel}"
+            curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${REPO}@main/${rel}" || true
+            echo ""
+          }
+          purge_path "dist/catalog.json"
+          purge_path "dist/index.html"
+          for f in dist/packages/*.codaplugin dist/icons/*.png; do
+            [ -f "$f" ] && purge_path "$f"
+          done
