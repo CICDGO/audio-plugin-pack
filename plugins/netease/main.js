@@ -626,7 +626,7 @@ function activate(coda) {
     };
   }
 
-  coda.sources.register({
+  const source = {
     id: 'netease',
     capabilities: {
       'recommendations@1': {
@@ -864,7 +864,7 @@ function activate(coda) {
           });
         },
         async getUserLibrary() {
-          const playlists = await this.getUserPlaylists();
+          const playlists = await library.getUserPlaylists().catch(() => []);
           let likedSongs = [];
           if (playlists[0] && playlists[0].id) {
             const firstDetail = await getPlaylistDetail(playlists[0].id).catch(() => null);
@@ -882,10 +882,13 @@ function activate(coda) {
             recentSongs: [],
           };
         },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
+        async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
       },
     },
-  });
+  };
+  // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
+  const library = source.capabilities['library@1'];
+  coda.sources.register(source);
 }
 
 module.exports = { activate };

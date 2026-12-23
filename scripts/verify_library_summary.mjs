@@ -41,7 +41,8 @@ export async function verifyLibrarySummary(id, runtime) {
   if (!Object.hasOwn(EXPECTED_CALLS, id)) return;
   const { coda, registered } = runtime;
   const caps = registered.get(id).capabilities;
-  const library = caps['library@1'];
+  // 旧 Node 宿主将函数取出后直接调用，不会自动传入 this。
+  const { getUserPlaylists, getUserLibrary, getLikedSongs } = caps['library@1'];
   const requests = [];
   coda.net.fetch = async (url, options = {}) => {
     const path = new URL(url).pathname;
@@ -53,7 +54,7 @@ export async function verifyLibrarySummary(id, runtime) {
   coda.storage.set('amp_dev_token_at', Date.now());
   const cookie = 'uin=1; userid=1; token=offline; media-user-token=offline-fixture-for-tests';
   await caps['auth@1'].restoreSession({ cookie });
-  const rows = await library.getUserPlaylists();
+  const rows = await getUserPlaylists();
   assert.equal(requests.length, EXPECTED_CALLS[id], '歌单摘要触发额外请求');
   assert.ok(rows.length > 0 && rows.every((row) => row.id && row.groupId && !row.tracks && !row.songs));
   if (id === 'qqmusic') {
@@ -62,10 +63,11 @@ export async function verifyLibrarySummary(id, runtime) {
     assert.equal(requests.find((r) => r.songCount)?.songCount, 1);
   }
   requests.length = 0;
-  const full = await library.getUserLibrary();
+  const full = await getUserLibrary();
   assert.deepEqual(full.playlists.map((row) => row.id), rows.map((row) => row.id));
   assert.equal(full.likedSongs.length, id === 'bilibili' ? 0 : 1);
   if (id === 'qqmusic') assert.equal(requests.find((r) => r.songCount)?.songCount, 120);
+  assert.equal((await getLikedSongs()).length, full.likedSongs.length);
   coda.net.fetch = async () => { throw new Error('模拟离线'); };
-  await assert.rejects(() => library.getUserPlaylists(), '服务不可用时应报告错误，避免清空已加载歌单');
+  await assert.rejects(() => getUserPlaylists(), '服务不可用时应报告错误，避免清空已加载歌单');
 }

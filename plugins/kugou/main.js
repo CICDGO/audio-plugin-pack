@@ -362,7 +362,7 @@ function activate(coda) {
     };
   }
 
-  coda.sources.register({
+  const source = {
     id: 'kugou',
     capabilities: {
       'recommendations@1': {
@@ -607,7 +607,7 @@ function activate(coda) {
           return playlists;
         },
         async getUserLibrary() {
-          const playlists = await this.getUserPlaylists();
+          const playlists = await library.getUserPlaylists().catch(() => []);
           const liked = playlists.find((pl) => pl.name.indexOf('喜欢') >= 0);
           let likedSongs = [];
           if (liked) {
@@ -615,10 +615,13 @@ function activate(coda) {
           }
           return { sourceId: 'kugou', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
         },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
+        async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
       },
     },
-  });
+  };
+  // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
+  const library = source.capabilities['library@1'];
+  coda.sources.register(source);
 }
 
 module.exports = { activate };

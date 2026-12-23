@@ -956,7 +956,10 @@ function activate(coda) {
           const { playlists, likedSongs } = await loadUserLibrary(false);
           return { sourceId: 'qqmusic', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
         },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
+        async getLikedSongs() {
+          const fav = await getPlaylistDetail('qqmusic:fav:201').catch(() => null);
+          return fav ? fav.tracks.slice(0, 100) : [];
+        },
       },
     },
   });

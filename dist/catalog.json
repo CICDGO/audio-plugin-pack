@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798011614083,
+  "updatedAt": 1798011714698,
   "plugins": [
     {
       "id": "itunes",
@@ -37,8 +37,8 @@
       ],
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "8d1f55535b27d7289311632509b6401250b1e61466d5ce716f7c2dd45d0a026b",
-      "sizeBytes": 17455
+      "sha256": "73af7157a366ed4d2edfe318c324f6b7f214b8fbfad25d2c452829472e8a11b6",
+      "sizeBytes": 17568
     },
     {
       "id": "netease",
@@ -77,8 +77,8 @@
       ],
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "c74c1b9da773d5fd2e28224f19bd62b27c4434eaccf3c37072144c1ce9e2b502",
-      "sizeBytes": 23874
+      "sha256": "678a056185cc24d946d5c2fb030659aad57ff5b68935d3eabb27e023f3b01090",
+      "sizeBytes": 24006
     },
     {
       "id": "qqmusic",
@@ -117,8 +117,8 @@
       ],
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "b573c5cd15df150c7ee7fe3a65c03aaf53189883cf4eadefd85c6dbb35020b7a",
-      "sizeBytes": 30104
+      "sha256": "0db680473b3225261756ba74dc2a78bfb7008d0f335284de2b1f87893eef61e8",
+      "sizeBytes": 30117
     },
     {
       "id": "kugou",
@@ -155,8 +155,8 @@
       ],
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "0ee0c306fe85d06ff107126459825b2949325b5f3c872b7d1fd1c7b9afcebf97",
-      "sizeBytes": 20672
+      "sha256": "9362c5f16a76f8e7f63caffec460773fcd12b48c9070f0e6be47b51224550456",
+      "sizeBytes": 20794
     },
     {
       "id": "kuwo",
@@ -267,8 +267,8 @@
       ],
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "f0b0e3eee5b3ce8f9ed175cc2222e98cd03ba598b63f94cda8af55039f18ae6c",
-      "sizeBytes": 18124
+      "sha256": "b6981171be476ed53e7e85ccd656f2fb296bbf8b8b1cb7fc5d3fc52fbc2ec8ca",
+      "sizeBytes": 18248
     }
   ]
 }

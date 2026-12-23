@@ -232,7 +232,7 @@ function activate(coda) {
     };
   }
 
-  coda.sources.register({
+  const source = {
     id: 'itunes',
     capabilities: {
       'recommendations@1': {
@@ -499,14 +499,17 @@ function activate(coda) {
         },
         async getUserLibrary() {
           const [playlists, likedSongs] = await Promise.all([
-            this.getUserPlaylists().catch(() => []),
-            this.getLikedSongs().catch(() => []),
+            library.getUserPlaylists().catch(() => []),
+            library.getLikedSongs().catch(() => []),
           ]);
           return { sourceId: 'itunes', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
         },
       },
     },
-  });
+  };
+  // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
+  const library = source.capabilities['library@1'];
+  coda.sources.register(source);
 }
 
 module.exports = { activate };
