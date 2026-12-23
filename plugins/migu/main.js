@@ -1,0 +1,597 @@
+// 咪咕音乐全能力 .codaplugin 扩展：支持尖叫热榜、精选歌单、四类全搜索、歌手/专辑/歌单详情、官方公开与登录态音频直链、同步歌词及官方网页/Cookie 登录。
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const MIGU_CHANNEL = '014000D';
+const MIGU_ASSET_ORIGIN = 'https://d.musicapp.migu.cn';
+
+function normalizeUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('//')) return 'https:' + s;
+  if (s.startsWith('/')) return MIGU_ASSET_ORIGIN + s;
+  if (s.startsWith('http://')) return 'https://' + s.slice(7);
+  return s;
+}
+
+function getCookieVal(cookie, key) {
+  const target = key.toLowerCase();
+  const parts = String(cookie || '').split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq > 0 && parts[i].slice(0, eq).trim().toLowerCase() === target) {
+      return parts[i].slice(eq + 1).trim();
+    }
+  }
+  return '';
+}
+
+function pickImgUrl(list) {
+  if (!Array.isArray(list) || list.length === 0) return '';
+  const preferred = list.find((x) => x && (x.imgSizeType === '02' || x.imgSizeType === '03') && (x.img || x.webpImg))
+    || list.find((x) => x && (x.img || x.webpImg));
+  return preferred ? normalizeUrl(preferred.img || preferred.webpImg) : '';
+}
+
+function parseDurationMs(item) {
+  if (!item || typeof item !== 'object') return 0;
+  const durNum = Number(item.duration || 0);
+  if (Number.isFinite(durNum) && durNum > 0) {
+    return durNum > 10000 ? durNum : durNum * 1000;
+  }
+  const lenStr = String(item.length || '').trim();
+  if (/^\d+:\d+(:\d+)?$/.test(lenStr)) {
+    const parts = lenStr.split(':').map((n) => Number(n) || 0);
+    if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+    if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
+  }
+  return 0;
+}
+
+function parsePlayCount(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  const num = parseFloat(s);
+  if (!Number.isFinite(num)) return 0;
+  if (s.indexOf('亿') >= 0) return Math.round(num * 100000000);
+  if (s.indexOf('万') >= 0) return Math.round(num * 10000);
+  return Math.round(num);
+}
+
+function parseMiguSong(raw) {
+  const item = raw && raw.objectInfo ? raw.objectInfo : raw;
+  if (!item || typeof item !== 'object') return null;
+  const copyrightId = String(item.copyrightId || item.ringCopyrightId || '').trim();
+  const contentId = String(item.contentId || '').trim();
+  const id = copyrightId || String(item.songId || item.id || '').trim();
+  const title = String(item.songName || item.name || '').trim();
+  if (!id || !title) return null;
+
+  const singersArr = Array.isArray(item.singers)
+    ? item.singers
+    : (Array.isArray(item.singerList) ? item.singerList : (Array.isArray(item.artists) ? item.artists : []));
+  const artists = singersArr.map((s) => String((s && s.name) || '').trim()).filter(Boolean);
+  if (artists.length === 0 && item.singer) {
+    String(item.singer).split(/[|/、]/).map((x) => x.trim()).filter(Boolean).forEach((n) => artists.push(n));
+  }
+  const artistId = String((singersArr[0] && singersArr[0].id) || item.singerId || '').trim();
+
+  const albumsArr = Array.isArray(item.albums) ? item.albums : [];
+  const albumId = String((albumsArr[0] && albumsArr[0].id) || item.albumId || '').trim();
+  const albumName = String((albumsArr[0] && albumsArr[0].name) || item.album || '').trim();
+
+  const coverUrl = pickImgUrl(item.imgItems)
+    || pickImgUrl(item.albumImgs)
+    || normalizeUrl(item.img2 || item.img1 || item.img3 || item.cover || '');
+  const lrcUrl = normalizeUrl(item.lyricUrl || item.lrcUrl || '');
+
+  const extraData = {};
+  if (contentId) extraData.contentId = contentId;
+  if (copyrightId) extraData.copyrightId = copyrightId;
+  if (lrcUrl) extraData.lrcUrl = lrcUrl;
+
+  return {
+    id,
+    sourceId: 'migu',
+    sourceName: '咪咕音乐',
+    title,
+    artistId,
+    artists: artists.length > 0 ? artists : ['未知歌手'],
+    album: { id: albumId, name: albumName },
+    albumId,
+    albumName,
+    durationMs: parseDurationMs(item),
+    coverUrl,
+    data: Object.keys(extraData).length > 0 ? extraData : undefined,
+  };
+}
+
+function activate(coda) {
+  let savedCookie = '';
+
+  function baseHeaders(extra) {
+    const headers = Object.assign({
+      'User-Agent': UA,
+      Referer: 'https://music.migu.cn/',
+    }, extra || {});
+    if (savedCookie && !headers.Cookie) headers.Cookie = savedCookie;
+    return headers;
+  }
+
+  async function fetchJson(url, opts) {
+    const o = opts || {};
+    const res = await coda.net.fetch(url, {
+      method: o.method || 'GET',
+      cookies: false,
+      headers: baseHeaders(o.headers),
+      timeout: o.timeout || 8000,
+    });
+    return await res.json();
+  }
+
+  function hasAuthSession(ck) {
+    const raw = String(ck !== undefined ? ck : savedCookie || '').trim();
+    if (!raw) return false;
+    return Boolean(
+      getCookieVal(raw, 'migu_music_status')
+      || getCookieVal(raw, 'migu_music_uid')
+      || getCookieVal(raw, 'migu_music_token')
+      || getCookieVal(raw, 'aversionid')
+      || getCookieVal(raw, 'token')
+      || raw.indexOf('=') > 0
+    );
+  }
+
+  function selectToneCandidates(requestedQuality, isLoggedIn) {
+    const req = String(requestedQuality || '').toLowerCase();
+    const SQ = { toneFlag: 'SQ', resourceType: 'E', quality: 'lossless', bitrate: 999000 };
+    const HQ = { toneFlag: 'HQ', resourceType: '2', quality: 'exhigh', bitrate: 320000 };
+    const PQ = { toneFlag: 'PQ', resourceType: '2', quality: 'standard', bitrate: 128000 };
+    if (!isLoggedIn) return [PQ];
+    if (req === 'jymaster' || req === 'hires' || req === 'lossless') return [SQ, HQ, PQ];
+    if (req === 'standard') return [PQ];
+    return [HQ, PQ];
+  }
+
+  async function fetchSongResource(copyrightId) {
+    const data = await fetchJson(
+      'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId='
+        + encodeURIComponent(copyrightId) + '&resourceType=2',
+      { timeout: 6000 }
+    );
+    return (data && Array.isArray(data.resource) && data.resource[0]) || null;
+  }
+
+  async function searchAll(keyword, switchObj, limit, offset) {
+    const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
+    const pn = Math.floor(Math.max(Number(offset) || 0, 0) / ps) + 1;
+    const url = 'https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text='
+      + encodeURIComponent(String(keyword || ''))
+      + '&pageNo=' + pn
+      + '&pageSize=' + ps
+      + '&searchSwitch=' + encodeURIComponent(JSON.stringify(switchObj));
+    return await fetchJson(url, { timeout: 6000 });
+  }
+
+  async function searchSongs(keyword, limit, offset) {
+    const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
+    const data = await searchAll(keyword, { song: 1 }, ps, offset);
+    const rows = (data && data.songResultData && data.songResultData.result) || [];
+    const items = rows.map(parseMiguSong).filter(Boolean).slice(0, ps);
+    return { items, total: Number((data && data.songResultData && data.songResultData.totalCount) || items.length) || items.length, hasMore: false };
+  }
+
+  async function searchArtists(keyword, limit) {
+    const lim = Math.min(Math.max(Number(limit) || 12, 1), 15);
+    const data = await searchAll(keyword, { singer: 1 }, lim, 0);
+    const rawList = (data && data.singerResultData && data.singerResultData.result) || [];
+    const candidates = rawList.filter((x) => x && x.id && x.name).slice(0, Math.min(lim, 6));
+    const enriched = await Promise.all(candidates.map(async (row) => {
+      const id = String(row.id).trim();
+      const name = String(row.name || '').trim();
+      let avatar = pickImgUrl(row.imgItems) || normalizeUrl(row.artistPicM || row.artistPicL || '');
+      if (!avatar) {
+        try {
+          const info = await fetchJson(
+            'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId='
+              + encodeURIComponent(id) + '&resourceType=2002',
+            { timeout: 2400 }
+          );
+          const r0 = (info && Array.isArray(info.resource) && info.resource[0]) || {};
+          avatar = pickImgUrl(r0.imgs) || pickImgUrl(r0.miguSingerPicItems) || '';
+        } catch (_e) {}
+      }
+      return {
+        id,
+        sourceId: 'migu',
+        sourceName: '咪咕音乐',
+        name,
+        avatarUrl: avatar,
+        coverUrl: avatar,
+      };
+    }));
+    const seen = {};
+    const items = [];
+    for (let i = 0; i < enriched.length; i++) {
+      const a = enriched[i];
+      if (!a || !a.id || !a.name || seen[a.id]) continue;
+      seen[a.id] = true;
+      items.push(a);
+    }
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchAlbums(keyword, limit, offset) {
+    const ps = Math.min(Math.max(Number(limit) || 15, 1), 25);
+    const data = await searchAll(keyword, { album: 1 }, ps, offset);
+    const rows = (data && data.albumResultData && data.albumResultData.result) || [];
+    const items = rows.map((al) => {
+      const id = String(al.id || '').trim();
+      const name = String(al.name || '').trim();
+      if (!id || !name) return null;
+      const singerList = Array.isArray(al.singers) ? al.singers : [];
+      const artistName = String(al.singer || singerList.map((s) => s && s.name).filter(Boolean).join(' / ') || '未知歌手').trim();
+      const artistId = String((singerList[0] && singerList[0].id) || '').trim();
+      const coverUrl = pickImgUrl(al.imgItems) || normalizeUrl(al.img || '');
+      return {
+        id,
+        sourceId: 'migu',
+        sourceName: '咪咕音乐',
+        title: name,
+        name,
+        artistId,
+        artistName,
+        artists: [artistName],
+        coverUrl,
+        publishDate: String(al.publishDate || '').slice(0, 10),
+        trackCount: Number(al.totalCount || 0) || 0,
+      };
+    }).filter(Boolean).slice(0, ps);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function searchPlaylists(keyword, limit, offset) {
+    const ps = Math.min(Math.max(Number(limit) || 15, 1), 25);
+    const data = await searchAll(keyword, { songlist: 1 }, ps, offset);
+    const rows = (data && data.songListResultData && data.songListResultData.result) || [];
+    const items = rows.map((pl) => {
+      const id = String(pl.id || '').trim();
+      const name = String(pl.name || '').trim();
+      if (!id || !name) return null;
+      return {
+        id,
+        sourceId: 'migu',
+        sourceName: '咪咕音乐',
+        name,
+        title: name,
+        coverUrl: normalizeUrl(pl.musicListPicUrl || ''),
+        creatorName: String(pl.userName || '咪咕精选'),
+        trackCount: Number(pl.musicNum || 0) || 0,
+        playCount: parsePlayCount(pl.playNum),
+      };
+    }).filter(Boolean).slice(0, ps);
+    return { items, total: items.length, hasMore: false };
+  }
+
+  async function getPlaylistDetail(entity) {
+    const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
+    if (!pid) return null;
+    const [infoRes, songRes] = await Promise.all([
+      fetchJson('https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=' + encodeURIComponent(pid) + '&resourceType=2021', { timeout: 7000 }).catch(() => null),
+      fetchJson('https://app.c.nf.migu.cn/MIGUM3.0/v1.0/user/queryMusicListSongs.do?musicListId=' + encodeURIComponent(pid) + '&pageNo=1&pageSize=80', { timeout: 8000 }).catch(() => null),
+    ]);
+    const meta = (infoRes && Array.isArray(infoRes.resource) && infoRes.resource[0]) || {};
+    let rawSongs = (songRes && Array.isArray(songRes.list) ? songRes.list : []);
+    if (rawSongs.length === 0) {
+      const alt = await fetchJson('https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?playlistId=' + encodeURIComponent(pid) + '&pageNo=1&pageSize=80', { timeout: 8000 }).catch(() => null);
+      rawSongs = (alt && alt.data && Array.isArray(alt.data.songList) ? alt.data.songList : []);
+    }
+    const tracks = rawSongs.map(parseMiguSong).filter(Boolean);
+    const name = String(meta.title || (entity && entity.name) || '咪咕精选歌单').trim();
+    const coverUrl = normalizeUrl((meta.imgItem && meta.imgItem.img) || (entity && entity.coverUrl) || (tracks[0] && tracks[0].coverUrl) || '');
+    return {
+      id: pid,
+      sourceId: 'migu',
+      sourceName: '咪咕音乐',
+      name,
+      title: name,
+      coverUrl,
+      description: String(meta.summary || '').trim(),
+      trackCount: Number(meta.musicNum || (songRes && songRes.totalCount) || tracks.length) || tracks.length,
+      tracks,
+      songs: tracks,
+    };
+  }
+
+  async function getArtistDetail(entity) {
+    let sid = String((entity && entity.id) || '').trim();
+    let name = String((entity && entity.name) || '').trim();
+    if (!sid || !/^\d+$/.test(sid)) {
+      const q = name || sid;
+      if (!q) return null;
+      const hits = (await searchArtists(q, 5)).items || [];
+      const best = hits.find((h) => h.name && h.name.toLowerCase() === q.toLowerCase()) || hits[0];
+      if (best) {
+        sid = best.id;
+        if (!name) name = best.name;
+      }
+    }
+    let meta = {};
+    if (sid && /^\d+$/.test(sid)) {
+      const infoRes = await fetchJson(
+        'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=' + encodeURIComponent(sid) + '&resourceType=2002',
+        { timeout: 7000 }
+      ).catch(() => null);
+      meta = (infoRes && Array.isArray(infoRes.resource) && infoRes.resource[0]) || {};
+    }
+    const resolvedName = String(meta.singer || name || '').trim();
+    if (!resolvedName) return null;
+    const [songsRes, albumsRes] = await Promise.all([
+      searchSongs(resolvedName, 30, 0).catch(() => ({ items: [] })),
+      searchAlbums(resolvedName, 20, 0).catch(() => ({ items: [] })),
+    ]);
+    const allSongs = songsRes.items || [];
+    const matchedSongs = allSongs.filter((s) => s.artistId === sid || (s.artists || []).some((a) => a.indexOf(resolvedName) >= 0));
+    const hotSongs = matchedSongs.length > 0 ? matchedSongs : allSongs;
+    const albums = albumsRes.items || [];
+    const avatarUrl = pickImgUrl(meta.imgs) || pickImgUrl(meta.miguSingerPicItems) || (entity && entity.avatarUrl) || (hotSongs[0] && hotSongs[0].coverUrl) || '';
+    const briefDesc = String(meta.summary || '').trim();
+    return {
+      id: sid || resolvedName,
+      sourceId: 'migu',
+      sourceName: '咪咕音乐',
+      name: resolvedName,
+      aliases: [],
+      avatarUrl,
+      coverUrl: avatarUrl,
+      musicSize: hotSongs.length,
+      albumSize: albums.length,
+      briefDesc,
+      artist: { id: sid || resolvedName, name: resolvedName, coverUrl: avatarUrl, description: briefDesc },
+      hotSongs,
+      songs: hotSongs,
+      albums,
+    };
+  }
+
+  async function getAlbumDetail(entity) {
+    let albumId = String((entity && entity.id) || '').trim();
+    const fallbackName = String((entity && entity.name) || '').trim();
+    if (!albumId || !/^\d+$/.test(albumId)) {
+      const q = fallbackName || albumId;
+      if (!q) return null;
+      const hits = (await searchAlbums(q, 5, 0)).items || [];
+      if (!hits[0]) return null;
+      albumId = hits[0].id;
+    }
+    const [infoRes, songRes] = await Promise.all([
+      fetchJson('https://app.c.nf.migu.cn/MIGUM3.0/resource/album/v2.0?albumId=' + encodeURIComponent(albumId), { timeout: 7000 }).catch(() => null),
+      fetchJson('https://app.c.nf.migu.cn/MIGUM3.0/resource/album/song/v2.0?albumId=' + encodeURIComponent(albumId) + '&pageNo=1&pageSize=80', { timeout: 8000 }).catch(() => null),
+    ]);
+    let meta = (infoRes && infoRes.data) || {};
+    if (!meta.title) {
+      const fb = await fetchJson('https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId=' + encodeURIComponent(albumId) + '&resourceType=2003', { timeout: 6000 }).catch(() => null);
+      meta = (fb && Array.isArray(fb.resource) && fb.resource[0]) || meta;
+    }
+    const title = String(meta.title || fallbackName || '').trim();
+    if (!title) return null;
+    const coverUrl = pickImgUrl(meta.imgItems) || (entity && entity.coverUrl) || '';
+    const artistName = String(meta.singer || (entity && entity.artistName) || '未知歌手').trim();
+    const rawSongs = (songRes && songRes.data && Array.isArray(songRes.data.songList) ? songRes.data.songList : []);
+    let songs = rawSongs.map((row) => {
+      const s = parseMiguSong(row);
+      if (s && !s.coverUrl) s.coverUrl = coverUrl;
+      return s;
+    }).filter(Boolean);
+    // 部分数字专辑返回长 contentId，album/song/v2.0 为空时按专辑名回退检索曲目。
+    if (songs.length === 0 && title) {
+      const fbQuery = artistName && artistName !== '未知歌手' ? title + ' ' + artistName : title;
+      const fbRes = await searchSongs(fbQuery, 20, 0).catch(() => ({ items: [] }));
+      const cleanTitle = title.replace(/\(.*?\)|（.*?）/g, '').trim().toLowerCase();
+      const matched = (fbRes.items || []).filter((s) => {
+        const an = String(s.albumName || '').toLowerCase();
+        return cleanTitle && an && (an.indexOf(cleanTitle) >= 0 || cleanTitle.indexOf(an) >= 0);
+      });
+      songs = (matched.length > 0 ? matched : (fbRes.items || []).slice(0, 10)).map((s) => {
+        if (!s.coverUrl) s.coverUrl = coverUrl;
+        return s;
+      });
+    }
+    const description = String(meta.summary || '').trim();
+    return {
+      id: albumId,
+      sourceId: 'migu',
+      sourceName: '咪咕音乐',
+      title,
+      name: title,
+      coverUrl,
+      artistId: String(meta.singerId || ''),
+      artistName,
+      artists: [artistName],
+      publishDate: String(meta.publishDate || meta.publishTime || '').slice(0, 10),
+      company: String(meta.publishCompany || meta.publishCorp || '').trim(),
+      description,
+      trackCount: Number(meta.totalCount || songs.length) || songs.length,
+      album: { id: albumId, title, coverUrl, description },
+      songs,
+      tracks: songs,
+    };
+  }
+
+  coda.sources.register({
+    id: 'migu',
+    capabilities: {
+      'recommendations@1': {
+        async getRecommendations() {
+          const [rankRes, plazaRes] = await Promise.all([
+            fetchJson('https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/querycontentbyId.do?columnId=27553319&needAll=0', { timeout: 8000 }).catch(() => null),
+            fetchJson('https://app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-listbytag/release?pageNumber=1&templateVersion=1&tagId=1001076096', { timeout: 8000 }).catch(() => null),
+          ]);
+          const contents = (rankRes && rankRes.columnInfo && Array.isArray(rankRes.columnInfo.contents) ? rankRes.columnInfo.contents : []);
+          const songs = contents.slice(0, 18).map(parseMiguSong).filter(Boolean);
+          const rawPlaylists = (plazaRes && plazaRes.data && plazaRes.data.contentItemList && Array.isArray(plazaRes.data.contentItemList.itemList)
+            ? plazaRes.data.contentItemList.itemList
+            : []);
+          const playlists = rawPlaylists.slice(0, 14).map((it) => {
+            const logId = it && it.logEvent && it.logEvent.contentId ? String(it.logEvent.contentId) : '';
+            const urlMatch = String((it && it.actionUrl) || '').match(/[?&]id=(\d+)/);
+            const id = (logId || (urlMatch && urlMatch[1]) || '').trim();
+            const name = String((it && it.title) || '').trim();
+            if (!id || !name) return null;
+            return {
+              id,
+              sourceId: 'migu',
+              sourceName: '咪咕音乐',
+              name,
+              title: name,
+              coverUrl: normalizeUrl((it && it.imageUrl) || ''),
+              copywriter: String((it && it.subTitle) || '咪咕精选'),
+              playCount: parsePlayCount(it && it.playNum),
+              trackCount: 0,
+              isPersonalized: false,
+            };
+          }).filter(Boolean);
+          return { songs, playlists, albums: [] };
+        },
+      },
+      'explore@1': {
+        async getHotKeywords() {
+          const [tagRes, rankRes] = await Promise.all([
+            fetchJson('https://app.c.nf.migu.cn/MIGUM3.0/v1.0/template/musiclistplaza-hottaglist/release', { timeout: 6000 }).catch(() => null),
+            fetchJson('https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/querycontentbyId.do?columnId=27553319&needAll=0', { timeout: 6000 }).catch(() => null),
+          ]);
+          const seen = {};
+          const out = [];
+          const pushWord = (w) => {
+            const s = String(w || '').trim();
+            if (!s || seen[s] || out.length >= 24) return;
+            seen[s] = true;
+            out.push(s);
+          };
+          const tags = (tagRes && tagRes.data && Array.isArray(tagRes.data.contentItemList) ? tagRes.data.contentItemList : []);
+          for (let i = 0; i < tags.length; i++) pushWord(tags[i] && tags[i].tagName);
+          const contents = (rankRes && rankRes.columnInfo && Array.isArray(rankRes.columnInfo.contents) ? rankRes.columnInfo.contents : []);
+          for (let i = 0; i < contents.length && out.length < 24; i++) {
+            const info = contents[i] && contents[i].objectInfo;
+            if (info && info.songName) pushWord(info.songName);
+          }
+          return out;
+        },
+      },
+      'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
+      'catalog@1': { getPlaylistDetail, getArtistDetail, getAlbumDetail },
+      'playback.audio@1': {
+        async getAudioSource(song, quality) {
+          const copyrightId = String((song && ((song.data && song.data.copyrightId) || song.id)) || '').trim();
+          if (!copyrightId) return null;
+          let contentId = String((song && song.data && song.data.contentId) || '').trim();
+          if (!contentId) {
+            try {
+              const info = await fetchSongResource(copyrightId);
+              if (info && info.contentId) contentId = String(info.contentId).trim();
+            } catch (_e) {}
+          }
+          if (!contentId) return null;
+
+          const isLoggedIn = hasAuthSession();
+          const candidates = selectToneCandidates(quality, isLoggedIn);
+          const extraHeaders = { channel: MIGU_CHANNEL };
+          if (isLoggedIn) {
+            const aversionid = getCookieVal(savedCookie, 'aversionid');
+            const token = getCookieVal(savedCookie, 'migu_music_token') || getCookieVal(savedCookie, 'token');
+            if (aversionid) extraHeaders.aversionid = aversionid;
+            if (token) extraHeaders.token = token;
+          }
+
+          let trialFallback = null;
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            try {
+              const url = 'https://app.c.nf.migu.cn/MIGUM2.0/strategy/listen-url/v2.4?copyrightId='
+                + encodeURIComponent(copyrightId)
+                + '&contentId=' + encodeURIComponent(contentId)
+                + '&resourceType=' + encodeURIComponent(c.resourceType)
+                + '&toneFlag=' + encodeURIComponent(c.toneFlag)
+                + '&netType=00&scene=';
+              const payload = await fetchJson(url, { headers: extraHeaders, timeout: 8000 });
+              const d = payload && payload.data;
+              const streamUrl = d && d.url ? normalizeUrl(d.url) : '';
+              if (!streamUrl.startsWith('http')) continue;
+              const auditionLen = Number(d.auditionsLength || 0) || 0;
+              const songDurSec = Number((d.song && d.song.duration) || 0) || Math.round((Number(song.durationMs || 0) || 0) / 1000);
+              const tip = String(d.auditionsTooltips || '');
+              const isTrial = tip.indexOf('试听') >= 0
+                || (auditionLen > 0 && (songDurSec <= 0 || auditionLen < songDurSec));
+              const fmt = String(d.audioFormatType || c.toneFlag).toUpperCase();
+              const resolvedQuality = fmt === 'SQ' || fmt === 'ZQ' ? 'lossless' : (fmt === 'HQ' ? 'exhigh' : 'standard');
+              const resolvedBitrate = resolvedQuality === 'lossless' ? 999000 : (resolvedQuality === 'exhigh' ? 320000 : 128000);
+              const hit = {
+                url: streamUrl,
+                quality: resolvedQuality,
+                bitrate: resolvedBitrate,
+                durationMs: songDurSec > 0 ? songDurSec * 1000 : undefined,
+                isTrial,
+                resolvedBy: '咪咕音乐',
+              };
+              if (!hit.isTrial) return hit;
+              if (!trialFallback) trialFallback = hit;
+            } catch (_e) {}
+          }
+          return trialFallback;
+        },
+      },
+      'lyrics@1': {
+        async getLyrics(song) {
+          const copyrightId = String((song && ((song.data && song.data.copyrightId) || song.id)) || '').trim();
+          let lrcUrl = normalizeUrl((song && song.data && song.data.lrcUrl) || '');
+          if (!lrcUrl && copyrightId) {
+            try {
+              const info = await fetchSongResource(copyrightId);
+              lrcUrl = normalizeUrl((info && (info.lrcUrl || info.trcUrl)) || '');
+            } catch (_e) {}
+          }
+          if (!lrcUrl || !lrcUrl.startsWith('http')) return null;
+          const res = await coda.net.fetch(lrcUrl, {
+            cookies: false,
+            headers: { 'User-Agent': UA, Referer: 'https://music.migu.cn/' },
+            timeout: 7000,
+          });
+          if (!res.ok) return null;
+          const lrc = String(await res.text() || '').trim();
+          return lrc ? { lrc, provider: '咪咕音乐' } : null;
+        },
+      },
+      'auth@1': {
+        qrChannels: [],
+        webLoginUrl: 'https://music.migu.cn/',
+        restoreSession(creds) {
+          savedCookie = String((creds && creds.cookie) || '').trim();
+        },
+        getProfile(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          if (!ck) return null;
+          const uid = getCookieVal(ck, 'migu_music_uid') || getCookieVal(ck, 'uid') || getCookieVal(ck, 'userId');
+          let nick = '';
+          try { nick = decodeURIComponent(getCookieVal(ck, 'migu_music_nickname') || ''); } catch (_e) {}
+          let avatar = '';
+          try { avatar = decodeURIComponent(getCookieVal(ck, 'migu_music_avatar') || ''); } catch (_e) {}
+          return {
+            id: uid || 'migu-user',
+            nickname: nick || (uid ? '咪咕听友 ' + uid : '咪咕听友'),
+            avatarUrl: avatar.startsWith('http') ? avatar : '',
+          };
+        },
+        getMembership(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          if (!ck) return null;
+          const vip = Number(getCookieVal(ck, 'migu_music_vip') || getCookieVal(ck, 'vipType') || 0) || 0;
+          return vip > 0 ? { isVip: true, label: '咪咕白金会员' } : null;
+        },
+        logout() {
+          savedCookie = '';
+        },
+      },
+    },
+  });
+}
+
+module.exports = { activate };

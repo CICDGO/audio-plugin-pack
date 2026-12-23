@@ -514,7 +514,7 @@ async function main() {
 
     const caps = srcDef.capabilities;
     if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
-    if (id === 'kugou' || id === 'qqmusic') {
+    if (id === 'kugou' || id === 'qqmusic' || id === 'migu') {
       try {
         await verifyVipPlayback(id, () => loadPluginInSandbox(pluginDir, manifest));
       } catch (err) {

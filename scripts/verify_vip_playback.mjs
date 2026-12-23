@@ -309,7 +309,102 @@ async function verifyQqMusicVipPlayback(loadPlugin) {
   }
 }
 
+async function verifyMiguVipPlayback(loadPlugin) {
+  // 1. 已登录 VIP：无损档位被拒绝时自动降级 HQ，且透传 Cookie、channel、aversionid 与 token
+  {
+    const { coda, registered } = loadPlugin();
+    const caps = registered.get('migu').capabilities;
+    const seenTones = [];
+    coda.net.fetch = async (rawUrl, opts = {}) => {
+      const u = new URL(rawUrl);
+      if (u.pathname.includes('resourceinfo.do')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ resource: [{ contentId: '600902000006889366', copyrightId: '60054701923' }] }),
+        };
+      }
+      if (u.pathname.includes('listen-url/v2.4')) {
+        assert.equal(opts.headers.channel, '014000D');
+        assert.equal(opts.headers.aversionid, 'migu_av_01');
+        assert.equal(opts.headers.token, 'migu_tok_01');
+        assert.ok(opts.headers.Cookie.includes('migu_music_uid=9001'));
+        const tone = u.searchParams.get('toneFlag');
+        seenTones.push(tone);
+        if (tone === 'SQ') {
+          assert.equal(u.searchParams.get('resourceType'), 'E');
+          return { ok: true, status: 200, json: async () => ({ code: '000000', data: { cannotCode: '440022' } }) };
+        }
+        if (tone === 'HQ') {
+          assert.equal(u.searchParams.get('resourceType'), '2');
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              code: '000000',
+              data: {
+                url: 'https://freetyst.nf.migu.cn/full_hq.mp3',
+                audioFormatType: 'HQ',
+                auditionsLength: 0,
+                song: { duration: 270 },
+              },
+            }),
+          };
+        }
+      }
+      throw new Error('未预期的咪咕请求: ' + rawUrl);
+    };
+
+    caps['auth@1'].restoreSession({ cookie: 'migu_music_uid=9001; migu_music_token=migu_tok_01; aversionid=migu_av_01; migu_music_vip=1' });
+    const res = await caps['playback.audio@1'].getAudioSource({ id: '60054701923', durationMs: 270000 }, 'lossless');
+    assert.deepEqual(seenTones, ['SQ', 'HQ']);
+    assert.equal(res.url, 'https://freetyst.nf.migu.cn/full_hq.mp3');
+    assert.equal(res.quality, 'exhigh');
+    assert.equal(res.isTrial, false);
+    const membership = caps['auth@1'].getMembership();
+    assert.equal(membership.isVip, true);
+  }
+
+  // 2. 游客模式：直接请求 PQ 并准确识别试听片段
+  {
+    const { coda, registered } = loadPlugin();
+    const caps = registered.get('migu').capabilities;
+    const seenTones = [];
+    coda.net.fetch = async (rawUrl) => {
+      const u = new URL(rawUrl);
+      if (u.pathname.includes('listen-url/v2.4')) {
+        seenTones.push(u.searchParams.get('toneFlag'));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: '000000',
+            data: {
+              url: 'https://freetyst.nf.migu.cn/trial_pq.mp3',
+              audioFormatType: 'PQ',
+              auditionsLength: 60,
+              auditionsTooltips: '会员歌曲试听中，开会员畅享完整版',
+              song: { duration: 270 },
+            },
+          }),
+        };
+      }
+      throw new Error('未预期的咪咕游客请求: ' + rawUrl);
+    };
+
+    const res = await caps['playback.audio@1'].getAudioSource({
+      id: '60054701923',
+      durationMs: 270000,
+      data: { contentId: '600902000006889366', copyrightId: '60054701923' },
+    }, 'lossless');
+    assert.deepEqual(seenTones, ['PQ']);
+    assert.equal(res.url, 'https://freetyst.nf.migu.cn/trial_pq.mp3');
+    assert.equal(res.isTrial, true);
+  }
+}
+
 export async function verifyVipPlayback(id, loadPlugin) {
   if (id === 'kugou') await verifyKugouVipPlayback(loadPlugin);
   if (id === 'qqmusic') await verifyQqMusicVipPlayback(loadPlugin);
+  if (id === 'migu') await verifyMiguVipPlayback(loadPlugin);
 }
