@@ -14,6 +14,29 @@ const DIST_DIR = path.join(ROOT, 'dist');
 const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
 const ICONS_DIR = path.join(DIST_DIR, 'icons');
 
+export function musicAuthOrigin(raw = process.env.MUSICKIT_AUTH_ORIGIN) {
+  if (!raw) return '';
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' || ![url.origin, url.origin + '/'].includes(raw)) {
+    throw new Error('MUSICKIT_AUTH_ORIGIN 必须是独立 HTTPS 来源，不含路径、查询、片段或账号');
+  }
+  return url.origin;
+}
+
+export function configureMusicPlugin(files, origin = musicAuthOrigin()) {
+  if (!origin) return;
+  const main = files.find((file) => file.name === 'main.js');
+  const meta = files.find((file) => file.name === 'plugin.json');
+  const manifest = JSON.parse(meta.data);
+  const host = new URL(musicAuthOrigin(origin)).hostname;
+  if (!manifest.hosts.includes(host)) manifest.hosts.push(host);
+  const marker = "const MUSIC_AUTH_ORIGIN = '';";
+  const source = main.data.toString('utf8');
+  if (!source.includes(marker)) throw new Error('缺少 MusicKit 授权入口');
+  main.data = Buffer.from(source.replace(marker, "const MUSIC_AUTH_ORIGIN = '" + origin + "';"));
+  meta.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+}
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -112,7 +135,9 @@ function walkFiles(baseDir, relPrefix = '') {
     if (item.isDirectory()) {
       results.push(...walkFiles(abs, rel));
     } else if (item.isFile()) {
-      results.push({ name: rel, data: fs.readFileSync(abs) });
+      // 避免开发机 Git 换行方式改变未修改插件的归档与摘要。
+      const data = /\.(js|json)$/i.test(rel) ? Buffer.from(fs.readFileSync(abs, 'utf8').replace(/\r\n/g, '\n')) : fs.readFileSync(abs);
+      results.push({ name: rel, data });
     }
   }
   return results.sort((a, b) => a.name.localeCompare(b.name));
@@ -155,6 +180,7 @@ export function buildAllPlugins(baseUrlOverride = '') {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const id = String(manifest.id || folder);
     const files = walkFiles(pluginDir);
+    if (id === 'itunes') configureMusicPlugin(files);
     const zipBuf = buildZipBuffer(files);
     const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
 

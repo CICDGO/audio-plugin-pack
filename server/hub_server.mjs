@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createMusicAuthorization } from './music_authorization.mjs';
 import { buildAllPlugins } from '../scripts/build_plugins.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -81,7 +82,9 @@ function sendStaticFile(res, filePath, contentType, cacheControl) {
 }
 
 export function createHubServer() {
-  ensureBuilt();
+  const authorization = createMusicAuthorization();
+  // 重新生成部署目录，撤销配置后也不能留下旧的授权域名。
+  buildAllPlugins();
   return http.createServer((req, res) => {
     if (req.method === 'OPTIONS') {
       setCors(res);
@@ -92,6 +95,10 @@ export function createHubServer() {
 
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = urlObj.pathname;
+    if (authorization && pathname.startsWith('/auth/itunes/')) {
+      authorization(req, res, pathname);
+      return;
+    }
 
     if (pathname === '/health' || pathname === '/api/health') {
       const cat = readCatalogForBase(resolveRequestBaseUrl(req));

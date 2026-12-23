@@ -286,38 +286,60 @@ function activate(coda) {
     return out;
   }
 
+  // 同一关键词的单曲、歌手和专辑共用一份公开建议，只在插件实例内短时复用最近一次成功结果。
+  let lastSuggestions = null;
+  async function searchSuggestions(keyword, timeout) {
+    const key = String(keyword || '');
+    if (lastSuggestions && lastSuggestions.key === key && Date.now() < lastSuggestions.expires) {
+      return lastSuggestions.data;
+    }
+    if (timeout <= 0) return {};
+    try {
+      const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + encodeURIComponent(key) + '&format=json', {
+        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout,
+      });
+      const result = await res.json();
+      const data = result && result.data;
+      if (!data) return {};
+      if (['song', 'singer', 'album'].some((k) => Array.isArray(data[k]?.itemlist) && data[k].itemlist.length)) {
+        lastSuggestions = { key, data, expires: Date.now() + 15000 };
+      }
+      return data;
+    } catch (_e) { return {}; }
+  }
+
   async function searchSongs(keyword, limit, offset) {
     const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
     const pn = Math.floor((Number(offset) || 0) / ps) + 1;
-    let items = [];
     const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
     if (savedCookie) headers.Cookie = savedCookie;
     const qs = '?p=' + pn + '&n=' + ps + '&w=' + encodeURIComponent(String(keyword || '')) + '&format=json&cr=1&g_tk=5381&new_json=1';
-    // 优先高速入口 shc.y.qq.com（实测 ~250ms，比 c.y.qq.com 快 10 倍），异常时回退 c.y.qq.com 与 smartbox
-    const endpoints = [
-      'https://shc.y.qq.com/soso/fcgi-bin/client_search_cp' + qs,
-      'https://c.y.qq.com/soso/fcgi-bin/client_search_cp' + qs,
-    ];
-    for (let i = 0; i < endpoints.length && items.length === 0; i++) {
+    const deadline = Date.now() + 2750;
+    async function catalog(url, timeout) {
+      if (timeout <= 0) return [];
       try {
-        const res = await coda.net.fetch(endpoints[i], { cookies: false, headers, timeout: 4500 });
+        const res = await coda.net.fetch(url + qs, { cookies: false, headers, timeout });
         const data = await res.json();
-        items = (((data && data.data && data.data.song && data.data.song.list) || [])).map(parseMusicuSong).filter(Boolean);
-      } catch (_e) {}
+        return (data?.data?.song?.list || []).map(parseMusicuSong).filter(Boolean);
+      } catch (_e) { return []; }
     }
-    if (items.length === 0) {
-      try {
-        const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + encodeURIComponent(String(keyword || '')) + '&format=json', {
-          cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 5000,
-        });
-        const sd = await res.json();
-        const arr = (sd && sd.data && sd.data.song && sd.data.song.itemlist) || [];
-        items = arr.slice(0, ps).map((row) => ({
+    // 只在首选未命中时请求备用数据。先发首屏建议，避免同步宿主在备用目录上耗尽剩余时间。
+    let items = await catalog('https://shc.y.qq.com/soso/fcgi-bin/client_search_cp', pn === 1 ? 800 : 1150);
+    if (!items.length) {
+      const hints = pn === 1 ? searchSuggestions(keyword, deadline - Date.now()) : null;
+      const remaining = deadline - Date.now();
+      const backup = remaining >= 1000
+        ? catalog('https://c.y.qq.com/soso/fcgi-bin/client_search_cp', Math.min(1150, remaining)) : [];
+      const [full, data] = await Promise.all([backup, hints]);
+      items = full;
+      if (!items.length && Array.isArray(data?.song?.itemlist)) {
+        items = data.song.itemlist.filter(Boolean).map((row) => ({
           id: String(row.mid || ''), sourceId: 'qqmusic', sourceName: 'QQ 音乐',
           title: String(row.name || '').trim(), artists: [String(row.singer || '未知歌手')],
           album: { name: 'QQ 音乐' }, albumName: 'QQ 音乐', durationMs: 0, coverUrl: '',
-        })).filter((x) => x.id && x.title);
-      } catch (_e) {}
+          data: row.id ? { songId: String(row.id) } : undefined,
+        })).filter((x) => x.id && x.title).slice(0, ps);
+      }
     }
     return { items, total: items.length, hasMore: false };
   }
@@ -327,11 +349,8 @@ function activate(coda) {
     const seen = {};
     const items = [];
     try {
-      const res = await coda.net.fetch('https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=' + encodeURIComponent(String(keyword || '')) + '&format=json', {
-        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 4500,
-      });
-      const sd = await res.json();
-      const arr = (sd && sd.data && sd.data.singer && sd.data.singer.itemlist) || [];
+      const data = await searchSuggestions(keyword, 4500);
+      const arr = data?.singer?.itemlist || [];
       arr.forEach((row) => {
         const mid = String(row.mid || '').trim();
         const name = String(row.name || row.singer || '').trim();
@@ -362,26 +381,32 @@ function activate(coda) {
   async function searchAlbums(keyword, limit, offset) {
     const ps = Math.min(Math.max(Number(limit) || 15, 1), 25);
     const pn = Math.floor((Number(offset) || 0) / ps) + 1;
+    const deadline = Date.now() + 2750;
+    let list = [];
     try {
       const res = await coda.net.fetch('https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?t=8&p=' + pn + '&n=' + ps + '&w=' + encodeURIComponent(String(keyword || '')) + '&format=json&cr=1&g_tk=5381', {
-        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 4500,
+        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: pn === 1 ? 1000 : 4500,
       });
       const data = await res.json();
-      const list = (data && data.data && data.data.album && data.data.album.list) || [];
-      const items = list.map((al) => {
-        const mid = String(al.albumMID || '').trim();
-        const name = String(al.albumName || '').trim();
-        if (!mid || !name) return null;
-        const artistName = String(al.singerName || '未知歌手').trim();
-        const cover = normalizeUrl(al.albumPic || '') || qqCover(mid);
-        return {
-          id: mid, sourceId: 'qqmusic', sourceName: 'QQ 音乐', title: name, name,
-          artistId: String(al.singerMID || ''), artistName, artists: [artistName],
-          coverUrl: cover, publishDate: String(al.publicTime || ''), trackCount: Number(al.song_count || 0) || 0,
-        };
-      }).filter(Boolean);
-      return { items, total: items.length, hasMore: false };
-    } catch (_e) { return { items: [], total: 0, hasMore: false }; }
+      if (Array.isArray(data?.data?.album?.list)) list = data.data.album.list;
+    } catch (_e) {}
+    if (pn === 1 && !list.length) {
+      const data = await searchSuggestions(keyword, deadline - Date.now());
+      if (Array.isArray(data?.album?.itemlist)) list = data.album.itemlist;
+    }
+    const items = list.filter(Boolean).map((al) => {
+      const mid = String(al.albumMID || al.mid || '').trim();
+      const name = String(al.albumName || al.name || '').trim();
+      if (!mid || !name) return null;
+      const artistName = String(al.singerName || al.singer || '未知歌手').trim();
+      const cover = normalizeUrl(al.albumPic || al.pic || '') || qqCover(mid);
+      return {
+        id: mid, sourceId: 'qqmusic', sourceName: 'QQ 音乐', title: name, name,
+        artistId: String(al.singerMID || ''), artistName, artists: [artistName],
+        coverUrl: cover, publishDate: String(al.publicTime || ''), trackCount: Number(al.song_count || 0) || 0,
+      };
+    }).filter(Boolean).slice(0, ps);
+    return { items, total: items.length, hasMore: false };
   }
 
   async function searchPlaylists(keyword, limit, offset) {

@@ -2,9 +2,11 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { verifySearchFallback } from './verify_search_fallback.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -200,7 +202,7 @@ function createSandboxRuntime(manifest) {
   return { coda, registered, logs, hostDeniedEvents };
 }
 
-function loadPluginInSandbox(pluginDir, manifest) {
+function loadPluginInSandbox(pluginDir, manifest, clock = Date) {
   const mainPath = path.join(pluginDir, manifest.main || 'main.js');
   const code = fs.readFileSync(mainPath, 'utf8');
   const mod = { exports: {} };
@@ -210,7 +212,7 @@ function loadPluginInSandbox(pluginDir, manifest) {
     URL,
     URLSearchParams,
     console,
-    Date,
+    Date: clock,
     Math,
     JSON,
     RegExp,
@@ -454,6 +456,10 @@ async function runAuthSmoke(id, caps, cookie) {
 async function main() {
   const args = new Set(process.argv.slice(2));
   const isLive = args.has('--live');
+  // 跨区连接时，给每个候选地址留出一次握手时间。插件的请求总超时和搜索耗时门槛仍然生效。
+  if (isLive && net.getDefaultAutoSelectFamilyAttemptTimeout?.() < 1000) {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(1000);
+  }
   const skipDist = args.has('--skip-dist');
   const allowOverseasSoftFail = args.has('--allow-overseas-soft-fail');
   const authFileIdx = process.argv.indexOf('--auth-file');
@@ -506,6 +512,7 @@ async function main() {
     }
 
     const caps = srcDef.capabilities;
+    if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
     if (caps['library@1']) {
       try {
         await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));

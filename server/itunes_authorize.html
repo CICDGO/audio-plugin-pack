@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>授权访问 Apple Music 资料库</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; min-height: 100svh; display: grid; place-items: center; }
+    main { width: min(26rem, 84vw); padding: 2rem 0; }
+    h1 { font-size: 1.55rem; letter-spacing: -0.03em; }
+    p { line-height: 1.65; font-size: .94rem; overflow-wrap: anywhere; }
+    button { font: inherit; font-weight: 600; background: #cb163b; border: 0; color: white;
+             padding: .9rem; display: block; width: 100%; border-radius: 1rem; margin-top: .75rem; }
+    button:disabled { opacity: .55; }
+    #cancel { color: inherit; background: transparent; }
+    #notice { min-height: 3em; opacity: .8; }
+  </style>
+  <script src="authorize.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>连接 Apple Music</h1>
+    <p>授权插件读取你的资料库和歌单。请确认弹出的 Apple 官方页面地址后，再按提示登录和验证。</p>
+    <p id="notice" role="status" aria-live="polite">正在准备授权…</p>
+    <button id="grant" disabled>继续前往 Apple Music</button>
+    <button id="cancel" disabled>取消</button>
+  </main>
+</body>
+</html>
