@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798018052222,
+  "updatedAt": 1798018867947,
   "plugins": [
     {
       "id": "itunes",
@@ -85,7 +85,7 @@
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -117,8 +117,8 @@
       ],
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "70e989baa733878d2e70cd8a053e1d2c7e79ff65e3e2459fb82961cd53d31b83",
-      "sizeBytes": 30224
+      "sha256": "219113413538f2804a31487c00da6b7b18534da17e4647278d7072342ee9c151",
+      "sizeBytes": 30693
     },
     {
       "id": "kugou",

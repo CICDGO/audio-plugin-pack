@@ -202,7 +202,7 @@ function createSandboxRuntime(manifest) {
   return { coda, registered, logs, hostDeniedEvents };
 }
 
-function loadPluginInSandbox(pluginDir, manifest) {
+function loadPluginInSandbox(pluginDir, manifest, clock = Date) {
   const mainPath = path.join(pluginDir, manifest.main || 'main.js');
   const code = fs.readFileSync(mainPath, 'utf8');
   const mod = { exports: {} };
@@ -212,7 +212,7 @@ function loadPluginInSandbox(pluginDir, manifest) {
     URL,
     URLSearchParams,
     console,
-    Date,
+    Date: clock,
     Math,
     JSON,
     RegExp,
@@ -512,7 +512,7 @@ async function main() {
     }
 
     const caps = srcDef.capabilities;
-    if (id === 'qqmusic') await verifySearchFallback(loadPluginInSandbox(pluginDir, manifest));
+    if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
     if (caps['library@1']) {
       try {
         await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));
