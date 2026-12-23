@@ -1,11 +1,17 @@
 // Apple Music 全能力 .codaplugin 扩展：接入官方 AMP API、iTunes Search、iCloud 资料库歌单分组、AMLL 与官方 TTML 歌词。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+// 打包时只写入已部署的授权来源，私钥和开发者令牌均不进入插件包。
+const MUSIC_AUTH_ORIGIN = '';
 const APPLE_OFFICIAL_LOGIN_URL = 'https://music.apple.com/cn/login';
 
 function extractMediaUserToken(raw) {
   const trimmed = String(raw || '').trim().replace(/^["']|["']$/g, '');
   if (!trimmed) return '';
+  if (trimmed.startsWith('musickit-v1:')) {
+    const token = trimmed.slice('musickit-v1:'.length);
+    return MUSIC_AUTH_ORIGIN && /^[^\s;\x00-\x1f\x7f]{20,8180}$/.test(token) ? token : '';
+  }
   const parts = trimmed.split(';');
   for (let i = 0; i < parts.length; i++) {
     const eq = parts[i].indexOf('=');
@@ -131,6 +137,39 @@ function activate(coda) {
   let cachedDevToken = '';
   let cachedAt = 0;
   let pendingDevToken = null;
+  let expiresAt = 0;
+
+  async function developerToken() {
+    if (cachedDevToken && Date.now() + 60000 < expiresAt) return cachedDevToken;
+    if (pendingDevToken) return pendingDevToken;
+    const task = (async () => {
+      const res = await coda.net.fetch(MUSIC_AUTH_ORIGIN + '/auth/itunes/config', { cookies: false, timeout: 5000 });
+      if (!res.ok) throw new Error('插件运营方尚未启用授权');
+      const config = await res.json();
+      const token = config && config.developerToken;
+      if (typeof token !== 'string' || token.split('.').length !== 3 || !(config.expiresAt > Date.now() + 60000)) {
+        throw new Error('插件授权配置已过期');
+      }
+      expiresAt = Number(config.expiresAt);
+      cachedDevToken = token;
+      return token;
+    })();
+    pendingDevToken = task;
+    try { return await task; } finally { if (pendingDevToken === task) pendingDevToken = null; }
+  }
+
+  async function musicKitGet(path, userToken, retry) {
+    const dev = await developerToken();
+    const headers = { Authorization: 'Bearer ' + dev, Origin: MUSIC_AUTH_ORIGIN };
+    if (userToken) headers['Music-User-Token'] = userToken;
+    const res = await coda.net.fetch('https://api.music.apple.com' + path, { headers, cookies: false, timeout: 9000 });
+    if (res.status === 401 && retry !== false) {
+      expiresAt = 0;
+      return musicKitGet(path, userToken, false);
+    }
+    if (!res.ok) throw new Error('Apple Music 授权或访问失败，请重新确认权限');
+    return res.json();
+  }
 
   async function getDevToken(forceRefresh) {
     const now = Date.now();
@@ -194,6 +233,8 @@ function activate(coda) {
   }
 
   async function ampGet(pathAndQuery, mutToken, allowRetry) {
+    // 配置授权的插件严格使用开发者自己的 MusicKit 身份，失败时不切换到旧接口。
+    if (MUSIC_AUTH_ORIGIN) return musicKitGet(pathAndQuery, mutToken, allowRetry);
     const devToken = await getDevToken(false);
     if (!devToken) throw new Error('无法连接 Apple Music 官方服务');
     const headers = {
@@ -211,7 +252,7 @@ function activate(coda) {
       if (fresh) return ampGet(pathAndQuery, mutToken, false);
     }
     if (res.status === 401 || res.status === 403) {
-      throw new Error('Apple Music 令牌无效或已过期，请重新在 Apple 官方页面登录后获取 media-user-token');
+      throw new Error('Apple Music 会话已失效，请重新授权');
     }
     if (!res.ok) throw new Error('Apple Music 返回状态码 ' + res.status);
     return res.json();
@@ -219,16 +260,15 @@ function activate(coda) {
 
   async function verifyProfile(rawCookie) {
     const mt = extractMediaUserToken(rawCookie);
-    if (!mt) throw new Error('未检测到有效的 media-user-token，请先在 Apple Music 官方页面登录并复制令牌');
+    if (!mt) throw new Error('缺少有效的 Apple Music 授权');
     const data = await ampGet('/v1/me/storefront?l=zh-Hans-CN', mt);
     const sf = data && Array.isArray(data.data) ? data.data[0] : null;
-    if (!sf) throw new Error('无法读取 Apple Music 账号区域信息，请重新登录获取令牌');
+    if (!sf || !sf.id) throw new Error('无法确认 Apple Music 账号区域，请重新授权');
     const sfId = String(sf.id || 'cn').toUpperCase();
     const sfName = String((sf.attributes && sf.attributes.name) || 'Apple Music');
     return {
-      profile: { id: 'apple-' + sfId, userId: 'apple-' + sfId, nickname: 'Apple Music (' + sfName + ')', storefront: sfId.toLowerCase() },
-      membership: { isVip: true, label: 'Apple ID · ' + sfId },
-      normalizedCookie: 'media-user-token=' + mt,
+      profile: { nickname: 'Apple Music (' + sfName + ')', storefront: sfId.toLowerCase() },
+      membership: { label: 'Apple Music · ' + sfId },
     };
   }
 
@@ -462,18 +502,21 @@ function activate(coda) {
       },
       'auth@1': {
         webLoginUrl: APPLE_OFFICIAL_LOGIN_URL,
-        loginButtonLabel: 'Apple 官方登录',
-        webLoginTitle: '通过 Apple Music 官方页面登录',
-        webLoginHint: '1. 点击下方按钮在系统浏览器打开 Apple Music 官方页面登录（支持通行密钥 / Face ID / 双重认证）；\n2. 登录成功后按 F12 打开开发者工具控制台，点击「复制提取命令」粘贴回车；\n3. 将复制到的 media-user-token 粘贴到下方完成校验，即可同步 iCloud 资料库歌单与官方同步歌词。',
-        webLoginExtractScript: 'copy(MusicKit.getInstance().musicUserToken)',
-        webLoginTokenLabel: 'Apple Music media-user-token',
+        webLoginAuthorizeUrl: MUSIC_AUTH_ORIGIN ? MUSIC_AUTH_ORIGIN + '/auth/itunes/' : null,
+        loginButtonLabel: MUSIC_AUTH_ORIGIN ? '授权 Apple Music' : 'Apple Music 账号',
+        webLoginTitle: 'Apple Music',
+        webLoginHint: MUSIC_AUTH_ORIGIN
+          ? '请在 Apple 官方页面授权访问资料库，验证完成后会自动返回。'
+          : '当前插件尚未配置 MusicKit 授权。可以继续使用公开内容，或导入已有的有效凭据。请勿输入 Apple 账号密码。',
+        webLoginTokenLabel: 'Apple Music 授权凭据',
         async validate(creds) {
           await verifyProfile((creds && creds.cookie) || savedCookie);
           return true;
         },
         restoreSession(creds) {
           const mt = extractMediaUserToken((creds && creds.cookie) || '');
-          savedCookie = mt ? 'media-user-token=' + mt : String((creds && creds.cookie) || '').trim();
+          if (!mt) throw new Error('缺少有效授权');
+          savedCookie = (MUSIC_AUTH_ORIGIN ? 'musickit-v1:' : 'media-user-token=') + mt;
         },
         async getProfile(creds) {
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).profile; } catch (_e) { return null; }

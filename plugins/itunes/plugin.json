@@ -5,19 +5,20 @@
     "zh-Hans": "Apple Music",
     "en": "Apple Music"
   },
-  "version": "1.1.3",
+  "version": "1.2.0",
   "author": "Community Contributors",
-  "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
+  "description": "Apple 官方榜单、精选歌单与高清封面；支持配置 MusicKit 授权后同步资料库",
   "brandColor": "#FA2D48",
   "order": 5,
   "overseas": true,
-  "authBadges": ["Apple 官方登录", "iCloud 资料库"],
+  "authBadges": ["MusicKit 可配置", "iCloud 资料库"],
   "main": "main.js",
   "assets": "assets",
   "permissions": ["net", "storage", "secrets"],
   "hosts": [
     "music.apple.com",
     "amp-api.music.apple.com",
+    "api.music.apple.com",
     "itunes.apple.com",
     "rss.applemarketingtools.com",
     "cdn.jsdelivr.net"
