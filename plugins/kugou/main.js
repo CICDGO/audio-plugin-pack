@@ -362,7 +362,7 @@ function activate(coda) {
     };
   }
 
-  coda.sources.register({
+  const source = {
     id: 'kugou',
     capabilities: {
       'recommendations@1': {
@@ -569,57 +569,59 @@ function activate(coda) {
         logout() { savedCookie = ''; },
       },
       'library@1': {
-        async getUserLibrary() {
+        async getUserPlaylists() {
           const { uid, token } = getAuthPair();
-          if (!uid || !token) {
-            return { sourceId: 'kugou', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
-          }
+          if (!uid || !token) return [];
           const playlists = [];
-          let likedGid = '';
-          try {
-            const mid = makeDeviceMid(uid);
-            const bodyStr = JSON.stringify({ userid: uid, token, total_ver: 979, type: 2, page: 1, pagesize: 80 });
-            const q = buildSignedQuery({
-              appid: KUGOU_APPID, clienttime: String(Date.now()), clientver: KUGOU_CLIENT_VER,
-              dfid: '-', mid, uuid: mid, platid: '4', srcappid: KUGOU_SRC_APPID, token, userid: uid,
-            }, false, bodyStr);
-            const res = await coda.net.fetch('https://gateway.kugou.com/v7/get_all_list?' + q, {
-              method: 'POST', cookies: false, body: bodyStr, timeout: 10000,
-              headers: { 'User-Agent': UA, 'Content-Type': 'application/json', 'x-router': 'cloudlist.service.kugou.com', 'kg-tid': '36' },
+          const mid = makeDeviceMid(uid);
+          const bodyStr = JSON.stringify({ userid: uid, token, total_ver: 979, type: 2, page: 1, pagesize: 80 });
+          const q = buildSignedQuery({
+            appid: KUGOU_APPID, clienttime: String(Date.now()), clientver: KUGOU_CLIENT_VER,
+            dfid: '-', mid, uuid: mid, platid: '4', srcappid: KUGOU_SRC_APPID, token, userid: uid,
+          }, false, bodyStr);
+          const res = await coda.net.fetch('https://gateway.kugou.com/v7/get_all_list?' + q, {
+            method: 'POST', cookies: false, body: bodyStr, timeout: 10000,
+            headers: { 'User-Agent': UA, 'Content-Type': 'application/json', 'x-router': 'cloudlist.service.kugou.com', 'kg-tid': '36' },
+          });
+          const data = await res.json();
+          const list = data && data.data && data.data.info;
+          if (!Array.isArray(list)) throw new Error('歌单列表加载失败');
+          list.forEach((it) => {
+            const gid = String(it.global_collection_id || '').trim();
+            const name = String(it.name || '').trim();
+            const count = Number(it.count || 0) || 0;
+            if (!gid || !name) return;
+            if (count === 0 && name === '默认收藏') return;
+            const isSubscribed = Number(it.source || 1) === 2;
+            playlists.push({
+              id: gid, sourceId: 'kugou', sourceName: '酷狗音乐', name,
+              coverUrl: formatKugouImg(it.pic || '', 400),
+              trackCount: count,
+              creatorName: String(it.list_create_username || ''),
+              groupId: isSubscribed ? 'kugou:subscribed' : 'kugou:created',
+              groupName: isSubscribed ? '收藏的歌单' : '创建的歌单',
+              groupOrder: isSubscribed ? 20 : 10,
+              isSubscribed,
             });
-            const data = await res.json();
-            const list = (data && data.data && data.data.info) || [];
-            list.forEach((it) => {
-              const gid = String(it.global_collection_id || '').trim();
-              const name = String(it.name || '').trim();
-              const count = Number(it.count || 0) || 0;
-              if (!gid || !name) return;
-              if (count === 0 && name === '默认收藏') return;
-              const isSubscribed = Number(it.source || 1) === 2;
-              if (!likedGid && (name === '我喜欢' || name.indexOf('喜欢') >= 0)) likedGid = gid;
-              playlists.push({
-                id: gid, sourceId: 'kugou', sourceName: '酷狗音乐', name,
-                coverUrl: formatKugouImg(it.pic || '', 400),
-                trackCount: count,
-                creatorName: String(it.list_create_username || ''),
-                groupId: isSubscribed ? 'kugou:subscribed' : 'kugou:created',
-                groupName: isSubscribed ? '收藏的歌单' : '创建的歌单',
-                groupOrder: isSubscribed ? 20 : 10,
-                isSubscribed,
-              });
-            });
-          } catch (_e) {}
+          });
+          return playlists;
+        },
+        async getUserLibrary() {
+          const playlists = await library.getUserPlaylists().catch(() => []);
+          const liked = playlists.find((pl) => pl.name.indexOf('喜欢') >= 0);
           let likedSongs = [];
-          if (likedGid) {
-            likedSongs = (await getCloudPlaylistTracks(likedGid).catch(() => [])).slice(0, 100);
+          if (liked) {
+            likedSongs = (await getCloudPlaylistTracks(liked.id).catch(() => [])).slice(0, 100);
           }
           return { sourceId: 'kugou', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
         },
-        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
+        async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
       },
     },
-  });
+  };
+  // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
+  const library = source.capabilities['library@1'];
+  coda.sources.register(source);
 }
 
 module.exports = { activate };

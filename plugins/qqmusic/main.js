@@ -409,14 +409,14 @@ function activate(coda) {
     } catch (_e) { return { items: [], total: 0, hasMore: false }; }
   }
 
-  async function getPlaylistDetail(entity) {
+  async function getPlaylistDetail(entity, summaryOnly) {
     const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
     if (!id) return null;
     const uin = extractUin(savedCookie);
     let param;
     if (id === 'qqmusic:fav:201') {
       if (uin === '0') return null;
-      param = { disstid: 0, dirid: 201, uin: Number(uin), userinfo: 1, tag: 1, song_begin: 0, song_num: 120 };
+      param = { disstid: 0, dirid: 201, uin: Number(uin), userinfo: 1, tag: 1, song_begin: 0, song_num: summaryOnly === true ? 1 : 120 };
     } else {
       const disstid = Number(id);
       if (!Number.isFinite(disstid) || disstid <= 0) return null;
@@ -546,6 +546,60 @@ function activate(coda) {
       cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: ck }, timeout: 9000,
     });
     return (await res.json()).data || {};
+  }
+
+  async function loadUserLibrary(summaryOnly) {
+    const uin = extractUin(savedCookie);
+    const playlists = [];
+    let likedSongs = [];
+    if (uin === '0' || !savedCookie) return { playlists, likedSongs };
+    const fetchList = async (url, field) => {
+      const res = await coda.net.fetch(url, {
+        cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: savedCookie }, timeout: 9000,
+      });
+      const data = (await res.json()).data || {};
+      return Array.isArray(data[field]) ? data[field] : null;
+    };
+    const pSkey = getCookieValue(savedCookie, 'p_skey') || getCookieValue(savedCookie, 'skey');
+    const gtk = pSkey ? hash33(5381, pSkey) : 5381;
+    // 「我喜欢」在不同账号的歌单列表中不一定出现，摘要只取首曲以保留封面与入口。
+    const [fav, created, homepage, collected] = await Promise.all([
+      getPlaylistDetail('qqmusic:fav:201', summaryOnly).catch(() => null),
+      fetchList('https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?format=json&inCharset=utf-8&outCharset=utf-8&hostuin=' + uin + '&sin=0&size=50', 'disslist').catch(() => null),
+      fetchHomepageData(uin, savedCookie).catch(() => null),
+      fetchList('https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?g_tk=' + gtk + '&loginUin=' + uin + '&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&cid=205360956&ct=20&userid=' + uin + '&reqtype=3&sin=0&ein=50', 'cdlist').catch(() => null),
+    ]);
+    const supplemental = homepage && homepage.mydiss && homepage.mydiss.list;
+    if (summaryOnly && !fav && !created && !supplemental && !collected) throw new Error('歌单列表加载失败');
+    if (fav && fav.tracks.length > 0) {
+      if (!summaryOnly) likedSongs = fav.tracks.slice(0, 100);
+      playlists.push({
+        id: 'qqmusic:fav:201', sourceId: 'qqmusic', sourceName: 'QQ 音乐',
+        name: fav.name || '我喜欢', coverUrl: fav.coverUrl || '', trackCount: fav.trackCount || fav.tracks.length,
+        groupId: 'qqmusic:created', groupName: '创建的歌单', groupOrder: 10, isSubscribed: false,
+      });
+    }
+    const seenIds = new Set(playlists.map((pl) => pl.id));
+    function append(id, name, cover, count, subscribed, creatorName) {
+      id = String(id || '').trim();
+      name = String(name || '').trim();
+      if (!id || !name || id === '0' || seenIds.has(id)) return;
+      seenIds.add(id);
+      playlists.push({
+        id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name, coverUrl: normalizeUrl(cover || ''),
+        trackCount: Number(count || 0) || 0, creatorName: String(creatorName || ''),
+        groupId: subscribed ? 'qqmusic:subscribed' : 'qqmusic:created',
+        groupName: subscribed ? '收藏的歌单' : '创建的歌单',
+        groupOrder: subscribed ? 20 : 10, isSubscribed: subscribed,
+      });
+    }
+    (created || []).forEach((it) => append(it.tid, it.diss_name, it.diss_cover, it.song_cnt, false));
+    if (Array.isArray(supplemental)) supplemental.forEach((it) => {
+      const count = String(it.subtitle || '').match(/\d+/);
+      append(it.dissid, it.title || 'QQ 音乐歌单', it.picurl, count && count[0], false);
+    });
+    (collected || []).forEach((it) => append(it.dissid, it.dissname || '收藏歌单', it.logo, it.songnum, true, it.nickname));
+    return { playlists, likedSongs };
   }
 
   coda.sources.register({
@@ -897,80 +951,15 @@ function activate(coda) {
         logout() { savedCookie = ''; },
       },
       'library@1': {
+        async getUserPlaylists() { return (await loadUserLibrary(true)).playlists; },
         async getUserLibrary() {
-          const uin = extractUin(savedCookie);
-          if (uin === '0' || !savedCookie) {
-            return { sourceId: 'qqmusic', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
-          }
-          const playlists = [];
-          const seenIds = {};
-          let likedSongs = [];
-          // 1. 拉取「我喜欢」歌单（dirid=201 无需依赖旧版 homepage 鉴权即可直出）
-          try {
-            const favDetail = await getPlaylistDetail('qqmusic:fav:201');
-            if (favDetail && favDetail.tracks && favDetail.tracks.length > 0) {
-              likedSongs = favDetail.tracks.slice(0, 100);
-              seenIds['qqmusic:fav:201'] = true;
-              playlists.push({
-                id: 'qqmusic:fav:201', sourceId: 'qqmusic', sourceName: 'QQ 音乐',
-                name: favDetail.name || '我喜欢',
-                coverUrl: favDetail.coverUrl || (favDetail.tracks[0] && favDetail.tracks[0].coverUrl) || '',
-                trackCount: favDetail.trackCount || favDetail.tracks.length,
-                groupId: 'qqmusic:created', groupName: '创建的歌单', groupOrder: 10, isSubscribed: false,
-              });
-            }
-          } catch (_e) {}
-          // 2. 拉取自建歌单（fcg_user_created_diss 全量稳定返回用户所有自建歌单）
-          try {
-            const cRes = await coda.net.fetch('https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?format=json&inCharset=utf-8&outCharset=utf-8&hostuin=' + uin + '&sin=0&size=50', {
-              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: savedCookie }, timeout: 9000,
-            });
-            const disslist = (((await cRes.json()).data || {}).disslist) || [];
-            disslist.forEach((it) => {
-              const id = String(it.tid || '').trim();
-              const name = String(it.diss_name || '').trim();
-              if (!id || id === '0' || !name || seenIds[id]) return;
-              seenIds[id] = true;
-              playlists.push({
-                id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name,
-                coverUrl: normalizeUrl(it.diss_cover || ''),
-                trackCount: Number(it.song_cnt || 0) || 0,
-                groupId: 'qqmusic:created', groupName: '创建的歌单', groupOrder: 10, isSubscribed: false,
-              });
-            });
-          } catch (_e) {}
-          // 3. 兼容补采 homepage 自建歌单（若携带完整 qqmusic_key）
-          try {
-            const d = await fetchHomepageData(uin, savedCookie);
-            (((d.mydiss && d.mydiss.list) || [])).forEach((it) => {
-              const id = String(it.dissid || '');
-              if (id && id !== '0' && !seenIds[id]) {
-                seenIds[id] = true;
-                const m = String(it.subtitle || '').match(/\d+/);
-                playlists.push({ id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name: String(it.title || 'QQ 音乐歌单'), coverUrl: normalizeUrl(it.picurl || ''), trackCount: m ? Number(m[0]) : 0, groupId: 'qqmusic:created', groupName: '创建的歌单', groupOrder: 10, isSubscribed: false });
-              }
-            });
-          } catch (_e) {}
-          // 4. 拉取收藏的歌单（必须附带 platform=yqq.json 与 loginUin，避免服务端返回压缩二进制）
-          try {
-            const pSkey = getCookieValue(savedCookie, 'p_skey') || getCookieValue(savedCookie, 'skey');
-            const gtk = pSkey ? hash33(5381, pSkey) : 5381;
-            const fRes = await coda.net.fetch('https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?g_tk=' + gtk + '&loginUin=' + uin + '&hostUin=0&format=json&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0&cid=205360956&ct=20&userid=' + uin + '&reqtype=3&sin=0&ein=50', {
-              cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: savedCookie }, timeout: 9000,
-            });
-            const cdlist = (((await fRes.json()).data || {}).cdlist) || [];
-            cdlist.forEach((it) => {
-              const id = String(it.dissid || '');
-              if (id && id !== '0' && !seenIds[id]) {
-                seenIds[id] = true;
-                playlists.push({ id, sourceId: 'qqmusic', sourceName: 'QQ 音乐', name: String(it.dissname || '收藏歌单'), coverUrl: normalizeUrl(it.logo || ''), trackCount: Number(it.songnum || 0) || 0, creatorName: String(it.nickname || ''), groupId: 'qqmusic:subscribed', groupName: '收藏的歌单', groupOrder: 20, isSubscribed: true });
-              }
-            });
-          } catch (_e) {}
+          const { playlists, likedSongs } = await loadUserLibrary(false);
           return { sourceId: 'qqmusic', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
         },
-        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
+        async getLikedSongs() {
+          const fav = await getPlaylistDetail('qqmusic:fav:201').catch(() => null);
+          return fav ? fav.tracks.slice(0, 100) : [];
+        },
       },
     },
   });

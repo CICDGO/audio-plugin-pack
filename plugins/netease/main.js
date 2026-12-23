@@ -626,7 +626,7 @@ function activate(coda) {
     };
   }
 
-  coda.sources.register({
+  const source = {
     id: 'netease',
     capabilities: {
       'recommendations@1': {
@@ -836,15 +836,16 @@ function activate(coda) {
         logout() { savedCookie = ''; },
       },
       'library@1': {
-        async getUserLibrary() {
+        async getUserPlaylists() {
           const { profile } = await fetchProfileAndMembership();
           const uid = profile && profile.id ? String(profile.id) : '';
           if (!uid || uid === '0') {
-            return { sourceId: 'netease', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
+            if (savedCookie) throw new Error('暂时无法读取歌单所属账号');
+            return [];
           }
           const data = await apiGetJson('https://music.163.com/api/user/playlist?uid=' + encodeURIComponent(uid) + '&limit=100');
-          const arr = (data && data.playlist) || [];
-          const playlists = arr.map((pl) => {
+          if (!data || !Array.isArray(data.playlist)) throw new Error('歌单列表加载失败');
+          return data.playlist.map((pl) => {
             const creatorUid = pl.creator && pl.creator.userId ? String(pl.creator.userId) : '';
             const isSubscribed = Boolean(pl.subscribed) || (Boolean(creatorUid) && creatorUid !== uid);
             return {
@@ -861,9 +862,12 @@ function activate(coda) {
               isSubscribed,
             };
           });
+        },
+        async getUserLibrary() {
+          const playlists = await library.getUserPlaylists().catch(() => []);
           let likedSongs = [];
-          if (arr.length > 0 && arr[0] && arr[0].id) {
-            const firstDetail = await getPlaylistDetail(String(arr[0].id)).catch(() => null);
+          if (playlists[0] && playlists[0].id) {
+            const firstDetail = await getPlaylistDetail(playlists[0].id).catch(() => null);
             if (firstDetail && Array.isArray(firstDetail.tracks)) {
               likedSongs = firstDetail.tracks.slice(0, 100);
             }
@@ -878,11 +882,13 @@ function activate(coda) {
             recentSongs: [],
           };
         },
-        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
+        async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
       },
     },
-  });
+  };
+  // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
+  const library = source.capabilities['library@1'];
+  coda.sources.register(source);
 }
 
 module.exports = { activate };

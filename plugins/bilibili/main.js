@@ -136,7 +136,7 @@ function activate(coda) {
     } catch (_e) { return { items: [], total: 0, hasMore: false }; }
   }
 
-  coda.sources.register({
+  const source = {
     id: 'bilibili',
     capabilities: {
       'recommendations@1': {
@@ -328,36 +328,48 @@ function activate(coda) {
         logout() { savedCookie = ''; },
       },
       'library@1': {
-        async getUserLibrary() {
+        async getUserPlaylists() {
           const { profile } = await fetchProfileAndMembership();
           const mid = profile && profile.id ? String(profile.id) : '';
           if (!mid || mid === '0') {
-            return { sourceId: 'bilibili', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
+            if (savedCookie) throw new Error('暂时无法读取收藏夹所属账号');
+            return [];
           }
-          const playlists = [];
-          try {
-            const { data } = await apiGet('https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=' + encodeURIComponent(mid));
-            (((data && data.data && data.data.list) || [])).forEach((it) => {
-              if (Number(it.id) > 0) {
-                playlists.push({ id: String(it.id), sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', name: String(it.title || '默认收藏夹'), coverUrl: '', trackCount: Number(it.media_count || 0) || 0, groupId: 'bilibili:created', groupName: '创建的收藏夹', groupOrder: 10, isSubscribed: false });
-              }
-            });
-          } catch (_e) {}
-          try {
-            const { data } = await apiGet('https://api.bilibili.com/x/v3/fav/folder/collected/list?up_mid=' + encodeURIComponent(mid) + '&pn=1&ps=30');
-            (((data && data.data && data.data.list) || [])).forEach((it) => {
-              if (Number(it.id) > 0) {
-                playlists.push({ id: String(it.id), sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', name: String(it.title || '订阅收藏夹'), coverUrl: normalizeUrl(it.cover || ''), coverReferer: BILI_REFERER, trackCount: Number(it.media_count || 0) || 0, groupId: 'bilibili:subscribed', groupName: '订阅的收藏夹', groupOrder: 20, isSubscribed: true });
-              }
-            });
-          } catch (_e) {}
+          const folderPath = 'https://api.bilibili.com/x/v3/fav/folder/';
+          const folders = async (subscribed) => {
+            const query = subscribed
+              ? 'collected/list?up_mid=' + encodeURIComponent(mid) + '&pn=1&ps=30'
+              : 'created/list-all?up_mid=' + encodeURIComponent(mid);
+            const { data } = await apiGet(folderPath + query);
+            if (!data || data.code !== 0 || !data.data) throw new Error('收藏夹列表加载失败');
+            return (data.data.list || []).filter((it) => Number(it.id) > 0).map((it) => ({
+              id: String(it.id), sourceId: 'bilibili', sourceName: '哔哩哔哩音乐',
+              name: String(it.title || (subscribed ? '订阅收藏夹' : '默认收藏夹')),
+              coverUrl: subscribed ? normalizeUrl(it.cover || '') : '',
+              coverReferer: subscribed ? BILI_REFERER : undefined,
+              trackCount: Number(it.media_count || 0) || 0,
+              groupId: subscribed ? 'bilibili:subscribed' : 'bilibili:created',
+              groupName: subscribed ? '订阅的收藏夹' : '创建的收藏夹',
+              groupOrder: subscribed ? 20 : 10, isSubscribed: subscribed,
+            }));
+          };
+          const [created, collected] = await Promise.all([
+            folders(false).catch(() => null), folders(true).catch(() => null),
+          ]);
+          if (!created && !collected) throw new Error('收藏夹列表加载失败');
+          return (created || []).concat(collected || []);
+        },
+        async getUserLibrary() {
+          const playlists = await library.getUserPlaylists().catch(() => []);
           return { sourceId: 'bilibili', playlists, playlistGroups: summarizeGroups(playlists), likedSongs: [], albums: [], artists: [], recentSongs: [] };
         },
-        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
         async getLikedSongs() { return []; },
       },
     },
-  });
+  };
+  // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
+  const library = source.capabilities['library@1'];
+  coda.sources.register(source);
 }
 
 module.exports = { activate };
