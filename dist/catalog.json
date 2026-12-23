@@ -1,14 +1,14 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798003073384,
+  "updatedAt": 1798005933801,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Community Contributors",
       "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
       "brandColor": "#FA2D48",
@@ -37,8 +37,8 @@
       ],
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "98ca8ce6810b96df2ac64b9f0a7a5779ea2259b860bf0746f476e77b9c803c23",
-      "sizeBytes": 16786
+      "sha256": "59d9835974d88055ddafcbe0e068458dfce72bc9242fadfbe0b1434bb7c4b157",
+      "sizeBytes": 17429
     },
     {
       "id": "netease",
@@ -200,7 +200,7 @@
       "sourceId": "qishui",
       "name": "汽水音乐",
       "shortName": "汽水",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Community Contributors",
       "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页",
       "brandColor": "#10B981",
@@ -229,8 +229,8 @@
       ],
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "f45f720ff947602709d9f4fe46f495d54d73248533bea52362ee7af1b0d10edf",
-      "sizeBytes": 23745
+      "sha256": "65900b74f1044ebe77be893ec23ba46db393c79c39e6e52fe96074067d9a1054",
+      "sizeBytes": 23807
     },
     {
       "id": "bilibili",

@@ -149,7 +149,8 @@ function activate(coda) {
       for (let j = 0; j < items.length; j++) {
         const ent = (items[j] && items[j].entity) || {};
         if (kind === 'artists' && ent.artist && ent.artist.id && ent.artist.name) {
-          out.push({ id: String(ent.artist.id), sourceId: 'qishui', sourceName: '汽水音乐', name: String(ent.artist.name).trim(), avatarUrl: buildImg(ent.artist.url_avatar) });
+          const av = buildImg(ent.artist.url_avatar);
+          out.push({ id: String(ent.artist.id), sourceId: 'qishui', sourceName: '汽水音乐', name: String(ent.artist.name).trim(), avatarUrl: av, coverUrl: av });
         } else if (kind === 'albums' && ent.album && ent.album.id && ent.album.name) {
           const ar = (Array.isArray(ent.album.artists) && ent.album.artists[0] && ent.album.artists[0].name) || '汽水音乐';
           out.push({ id: String(ent.album.id), sourceId: 'qishui', sourceName: '汽水音乐', title: String(ent.album.name).trim(), name: String(ent.album.name).trim(), artistName: ar, artists: [ar], coverUrl: buildImg(ent.album.url_cover) });
@@ -207,13 +208,15 @@ function activate(coda) {
         async getArtistDetail(entity) {
           const name = String((entity && entity.name) || (entity && entity.id) || '').trim();
           if (!name) return null;
-          const [songsRes, albumsRes] = await Promise.all([
+          const [artistsRes, songsRes, albumsRes] = await Promise.all([
+            searchTyped(name, 'artists', 3).catch(() => ({ items: [] })),
             searchSongs(name, 20).catch(() => ({ items: [] })),
             searchTyped(name, 'albums', 15).catch(() => ({ items: [] })),
           ]);
+          const matchedArtist = (artistsRes.items || []).find((a) => a.avatarUrl) || null;
           const hotSongs = songsRes.items || [];
           const albums = albumsRes.items || [];
-          const cover = (albums[0] && albums[0].coverUrl) || (hotSongs[0] && hotSongs[0].coverUrl) || '';
+          const cover = (matchedArtist && matchedArtist.avatarUrl) || (albums[0] && albums[0].coverUrl) || (hotSongs[0] && hotSongs[0].coverUrl) || '';
           return {
             id: String((entity && entity.id) || name), sourceId: 'qishui', sourceName: '汽水音乐',
             name, aliases: [], avatarUrl: cover, coverUrl: cover,
