@@ -1,8 +1,45 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1797960742141,
+  "updatedAt": 1798003073384,
   "plugins": [
+    {
+      "id": "itunes",
+      "sourceId": "itunes",
+      "name": "Apple Music",
+      "shortName": "Apple",
+      "version": "1.1.1",
+      "author": "Community Contributors",
+      "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
+      "brandColor": "#FA2D48",
+      "palette": [
+        "#FA2D48",
+        "#FF5C77",
+        "#360E18",
+        "#1A080D"
+      ],
+      "glyph": "A",
+      "order": 5,
+      "overseas": true,
+      "authBadges": [
+        "Apple 官方登录",
+        "iCloud 资料库"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1",
+        "library@1"
+      ],
+      "iconUrl": "icons/itunes.png",
+      "url": "packages/itunes.codaplugin",
+      "sha256": "98ca8ce6810b96df2ac64b9f0a7a5779ea2259b860bf0746f476e77b9c803c23",
+      "sizeBytes": 16786
+    },
     {
       "id": "netease",
       "sourceId": "netease",
@@ -194,43 +231,6 @@
       "url": "packages/qishui.codaplugin",
       "sha256": "f45f720ff947602709d9f4fe46f495d54d73248533bea52362ee7af1b0d10edf",
       "sizeBytes": 23745
-    },
-    {
-      "id": "itunes",
-      "sourceId": "itunes",
-      "name": "Apple Music",
-      "shortName": "Apple",
-      "version": "1.1.0",
-      "author": "Community Contributors",
-      "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
-      "brandColor": "#FA2D48",
-      "palette": [
-        "#FA2D48",
-        "#FF5C77",
-        "#360E18",
-        "#1A080D"
-      ],
-      "glyph": "A",
-      "order": 60,
-      "overseas": true,
-      "authBadges": [
-        "Apple 官方登录",
-        "iCloud 资料库"
-      ],
-      "capabilities": [
-        "recommendations@1",
-        "search@1",
-        "playback.audio@1",
-        "lyrics@1",
-        "catalog@1",
-        "explore@1",
-        "auth@1",
-        "library@1"
-      ],
-      "iconUrl": "icons/itunes.png",
-      "url": "packages/itunes.codaplugin",
-      "sha256": "e7146e481458a04c94015092a78a03b31a1d4a3089bae43613b930614e36cd11",
-      "sizeBytes": 16788
     },
     {
       "id": "bilibili",
