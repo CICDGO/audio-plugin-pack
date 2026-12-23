@@ -1,13 +1,18 @@
-// 酷狗音乐全能力 .codaplugin 扩展：支持 TOP500 榜单、精选歌单、四类全搜索、歌手/专辑/歌单详情、公开音频流、歌词、官方扫码/短信登录与云端歌单同步。
+// 酷狗音乐全能力 .codaplugin 扩展：支持 TOP500 榜单、精选歌单、四类全搜索、歌手/专辑/歌单详情、官方登录态 VIP 音频流、歌词、官方扫码/短信登录与云端歌单同步。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
+const ANDROID_UA = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
 const WEB_SIGN_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
 const ANDROID_SIGN_SALT = 'OIlwieks28dk2k092lksi2UIkp';
+const ANDROID_KEY_SALT = '57ae12eb6890223e355ccfcb74edf70d';
+const PRIV_KEY_SALT = '185672dd44712f60bb1736df5a377e82';
 const KUGOU_APPID = '1014';
 const KUGOU_SRC_APPID = '2919';
 const KUGOU_CLIENT_VER = '20000';
 const KUGOU_ANDROID_APPID = '1005';
 const KUGOU_ANDROID_VER = '12569';
+const KUGOU_TRACKER_VER = '11430';
+const KUGOU_PRIV_VER = '20489';
 
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
@@ -47,7 +52,9 @@ function getCookieVal(cookie, key) {
 }
 
 function parseKugouRow(item) {
-  if (!item || !item.hash) return null;
+  if (!item) return null;
+  const hash = String(item.hash || item.filehash || '').trim();
+  if (!hash) return null;
   const filename = String(item.filename || item.name || '');
   const splitIdx = filename.indexOf(' - ');
   const fbArtist = splitIdx > 0 ? filename.slice(0, splitIdx).trim() : '未知歌手';
@@ -61,8 +68,15 @@ function parseKugouRow(item) {
   const albumId = String(item.album_id || (item.albuminfo && item.albuminfo.id) || '');
   const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.duration || 0) || 0) * 1000;
   const rawCover = String(item.cover || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
+  const albumAudioId = String(item.album_audio_id || item.audio_id || item.MixSongID || '').trim();
+  const hqHash = String(item['320hash'] || item.hqhash || '').trim();
+  const sqHash = String(item.sqhash || item.flac_hash || '').trim();
+  const extraData = {};
+  if (albumAudioId && /^\d+$/.test(albumAudioId) && albumAudioId !== '0') extraData.albumAudioId = albumAudioId;
+  if (hqHash && hqHash.toLowerCase() !== hash.toLowerCase()) extraData.hqHash = hqHash;
+  if (sqHash && sqHash.toLowerCase() !== hash.toLowerCase()) extraData.sqHash = sqHash;
   return {
-    id: String(item.hash),
+    id: hash,
     sourceId: 'kugou',
     sourceName: '酷狗音乐',
     title,
@@ -73,6 +87,7 @@ function parseKugouRow(item) {
     albumName: album,
     durationMs: durMs,
     coverUrl: formatKugouImg(rawCover, 400),
+    data: Object.keys(extraData).length > 0 ? extraData : undefined,
   };
 }
 
@@ -91,6 +106,7 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let vipCache = null;
   const qrSessions = {};
 
   function buildSignedQuery(params, isAndroid, bodyStr) {
@@ -105,14 +121,309 @@ function activate(coda) {
     return keys.map((k) => k + '=' + encodeURIComponent(params[k])).concat(['signature=' + finalSig]).join('&');
   }
 
-  function getAuthPair() {
-    const uid = getCookieVal(savedCookie, 'userid') || getCookieVal(savedCookie, 'KugooID');
-    const token = getCookieVal(savedCookie, 'token') || getCookieVal(savedCookie, 't');
-    return { uid, token };
+  function makeTrackerKey(hash, mid, uid, appid, usePrivSalt) {
+    const salt = usePrivSalt ? PRIV_KEY_SALT : ANDROID_KEY_SALT;
+    return String(coda.crypto.md5(String(hash || '').toLowerCase() + salt + String(appid || KUGOU_ANDROID_APPID) + String(mid || '') + String(uid || '0'), 'hex')).toLowerCase();
   }
 
   function makeDeviceMid(seed) {
     return String(coda.crypto.md5('coda_kg_' + (seed || 'guest'), 'hex')).toLowerCase();
+  }
+
+  function makeDeviceDfid(seed) {
+    return String(coda.crypto.md5('coda_kg_dfid_' + (seed || 'guest'), 'hex')).slice(0, 24);
+  }
+
+  function getAuthPair(ck) {
+    const raw = ck !== undefined ? String(ck || '') : savedCookie;
+    const uid = getCookieVal(raw, 'userid') || getCookieVal(raw, 'KugooID');
+    const token = getCookieVal(raw, 'token') || getCookieVal(raw, 't');
+    const mid = getCookieVal(raw, 'KUGOU_API_MID') || getCookieVal(raw, 'kg_mid') || getCookieVal(raw, 'mid') || makeDeviceMid(uid);
+    const dfid = getCookieVal(raw, 'dfid') || getCookieVal(raw, 'kg_dfid') || makeDeviceDfid(uid);
+    const vipToken = getCookieVal(raw, 'vip_token');
+    const vipType = Number(getCookieVal(raw, 'vip_type') || 0) || 0;
+    return { uid, token, mid, dfid, vipToken, vipType };
+  }
+
+  function buildAndroidHeaders(auth, clienttime, extra) {
+    return Object.assign({
+      'User-Agent': ANDROID_UA,
+      dfid: auth.dfid,
+      mid: auth.mid,
+      clienttime: String(clienttime),
+      'kg-rc': '1',
+      'kg-thash': '5d816a0',
+      'kg-rec': '1',
+      'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+    }, extra || {});
+  }
+
+  // 查询已登录用户的官方会员状态与 vip_token（供 /v6/priv_url 与会员徽章使用，按会话缓存 10 分钟）。
+  async function fetchVipInfo(ck) {
+    const auth = getAuthPair(ck);
+    if (!auth.uid || !auth.token) return { isVip: false, vipType: 0, vipToken: '' };
+    const cacheKey = auth.uid + ':' + auth.token;
+    if (vipCache && vipCache.key === cacheKey && Date.now() < vipCache.expires) {
+      return vipCache.info;
+    }
+    const fallback = { isVip: auth.vipType > 0, vipType: auth.vipType, vipToken: auth.vipToken };
+    try {
+      const clienttime = String(Math.floor(Date.now() / 1000));
+      const q = buildSignedQuery({
+        appid: KUGOU_ANDROID_APPID,
+        busi_type: 'concept',
+        clienttime,
+        clientver: KUGOU_PRIV_VER,
+        dfid: auth.dfid,
+        mid: auth.mid,
+        token: auth.token,
+        userid: auth.uid,
+        uuid: '-',
+      }, true);
+      const res = await coda.net.fetch('https://kugouvip.kugou.com/v1/get_union_vip?' + q, {
+        cookies: false,
+        headers: buildAndroidHeaders(auth, clienttime),
+        timeout: 6000,
+      });
+      const payload = await res.json();
+      const d = (payload && payload.data) || {};
+      const busiList = Array.isArray(d.busi_vip) ? d.busi_vip : [];
+      const activeBusi = busiList.find((x) => x && (Number(x.is_vip || 0) === 1 || Number(x.vip_type || 0) > 0)) || busiList[0] || {};
+      const vipType = Number(d.vip_type || activeBusi.vip_type || auth.vipType || 0) || 0;
+      const isVip = Number(d.is_vip || activeBusi.is_vip || 0) === 1 || vipType > 0;
+      const vipToken = String(d.vip_token || activeBusi.token || auth.vipToken || '').trim();
+      const info = { isVip, vipType, vipToken };
+      vipCache = { key: cacheKey, info, expires: Date.now() + 600000 };
+      return info;
+    } catch (_e) {
+      return fallback;
+    }
+  }
+
+  function normalizeBitrate(raw) {
+    const n = Number(raw || 0) || 0;
+    if (n <= 0) return 128000;
+    return n < 5000 ? n * 1000 : n;
+  }
+
+  function qualityLabelFrom(br, extName) {
+    const ext = String(extName || '').toLowerCase();
+    if (ext === 'flac' || br >= 700000) return 'lossless';
+    if (br >= 300000) return 'exhigh';
+    if (br >= 192000) return 'higher';
+    return 'standard';
+  }
+
+  function pickFirstHttpUrl(listOrStr) {
+    if (typeof listOrStr === 'string') return listOrStr.startsWith('http') ? normalizeUrl(listOrStr) : '';
+    if (Array.isArray(listOrStr)) {
+      for (let i = 0; i < listOrStr.length; i++) {
+        const s = String(listOrStr[i] || '').trim();
+        if (s.startsWith('http')) return normalizeUrl(s);
+      }
+    }
+    return '';
+  }
+
+  function buildAudioCandidatePlan(song, requestedQuality) {
+    const baseHash = song && song.id ? String(song.id).trim() : '';
+    if (!baseHash) return [];
+    const extra = (song && song.data) || {};
+    const sqHash = String(extra.sqHash || '').trim();
+    const hqHash = String(extra.hqHash || '').trim();
+    const req = String(requestedQuality || '').toLowerCase();
+    const wantLossless = req === 'jymaster' || req === 'hires' || req === 'lossless';
+    const wantHigh = wantLossless || req === 'exhigh' || req === 'higher' || !req;
+    const raw = [];
+    if (wantLossless) {
+      if (sqHash) raw.push({ hash: sqHash, quality: 'flac' });
+      raw.push({ hash: baseHash, quality: 'flac' });
+    }
+    if (wantHigh) {
+      if (hqHash) raw.push({ hash: hqHash, quality: '320' });
+      raw.push({ hash: baseHash, quality: '320' });
+    }
+    raw.push({ hash: baseHash, quality: '128' });
+    const seen = {};
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      const h = raw[i].hash.toLowerCase();
+      const k = h + ':' + raw[i].quality;
+      if (!h || seen[k]) continue;
+      seen[k] = true;
+      out.push({ hash: h, quality: raw[i].quality });
+    }
+    return out;
+  }
+
+  function parseV5AudioResponse(data, song) {
+    if (!data || typeof data !== 'object') return null;
+    const url = pickFirstHttpUrl(data.url) || pickFirstHttpUrl(data.backupUrl) || pickFirstHttpUrl(data.backup_url);
+    if (!url) return null;
+    const br = normalizeBitrate(data.bitRate || data.bitrate || 128);
+    const timeLenSec = Number(data.timeLength || data.duration || 0) || 0;
+    const durationMs = timeLenSec > 10000 ? timeLenSec : timeLenSec * 1000;
+    const songDur = Number((song && song.durationMs) || 0) || 0;
+    const isTrial = Number(data.is_free_part || data.free_part || 0) === 1
+      || Number(data.priv_status || 0) === 0 && (durationMs > 0 && durationMs <= 65000 && songDur > 90000)
+      || (durationMs > 0 && durationMs <= 65000 && songDur > 90000);
+    return {
+      url,
+      quality: qualityLabelFrom(br, data.extName || data.extname),
+      bitrate: br,
+      durationMs: durationMs || undefined,
+      isTrial,
+      resolvedBy: '酷狗音乐',
+    };
+  }
+
+  function parsePrivV6AudioResponse(payload, song) {
+    const list = payload && Array.isArray(payload.data) ? payload.data : [];
+    const songDur = Number((song && song.durationMs) || 0) || 0;
+    let trialCandidate = null;
+    const nodes = [];
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (!entry || typeof entry !== 'object') continue;
+      nodes.push(entry);
+      if (entry.info && typeof entry.info === 'object') nodes.push(entry.info);
+      if (Array.isArray(entry.relate_goods)) {
+        for (let j = 0; j < entry.relate_goods.length; j++) {
+          const rg = entry.relate_goods[j];
+          if (rg && typeof rg === 'object') {
+            nodes.push(rg);
+            if (rg.info && typeof rg.info === 'object') nodes.push(rg.info);
+          }
+        }
+      }
+    }
+    let bestFull = null;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const url = pickFirstHttpUrl(n.tracker_url) || pickFirstHttpUrl(n.url) || pickFirstHttpUrl(n.backup_url) || pickFirstHttpUrl(n.backupUrl);
+      if (!url) continue;
+      const br = normalizeBitrate(n.bitrate || n.bitRate || 128);
+      const rawDur = Number(n.duration || n.timeLength || 0) || 0;
+      const durationMs = rawDur > 10000 ? rawDur : rawDur * 1000;
+      const isTrial = Number(n.is_free_part || n.free_part || 0) === 1
+        || (durationMs > 0 && durationMs <= 65000 && songDur > 90000);
+      const item = {
+        url,
+        quality: qualityLabelFrom(br, n.extname || n.extName),
+        bitrate: br,
+        durationMs: durationMs || undefined,
+        isTrial,
+        resolvedBy: '酷狗音乐',
+      };
+      if (!isTrial) {
+        if (!bestFull || item.bitrate > bestFull.bitrate) bestFull = item;
+      } else if (!trialCandidate) {
+        trialCandidate = item;
+      }
+    }
+    return bestFull || trialCandidate;
+  }
+
+  async function fetchV5Url(song, hash, kgQuality, auth) {
+    const clienttime = String(Math.floor(Date.now() / 1000));
+    const albumId = Number((song && (song.albumId || (song.album && song.album.id))) || 0) || 0;
+    const albumAudioId = Number((song && song.data && song.data.albumAudioId) || 0) || 0;
+    const params = {
+      album_audio_id: String(albumAudioId),
+      album_id: String(albumId),
+      appid: KUGOU_ANDROID_APPID,
+      area_code: '1',
+      behavior: 'play',
+      cdnBackup: '1',
+      clienttime,
+      clientver: KUGOU_TRACKER_VER,
+      cmd: '26',
+      dfid: auth.dfid,
+      hash: hash.toLowerCase(),
+      IsFreePart: '0',
+      key: makeTrackerKey(hash, auth.mid, auth.uid, KUGOU_ANDROID_APPID, false),
+      mid: auth.mid,
+      module: '',
+      page_id: '151369488',
+      pid: '2',
+      pidversion: '3001',
+      ppage_id: '463467626,350369493,788954147',
+      quality: kgQuality,
+      ssa_flag: 'is_fromtrack',
+      token: auth.token,
+      userid: auth.uid,
+      uuid: '-',
+      version: KUGOU_TRACKER_VER,
+    };
+    const q = buildSignedQuery(params, true);
+    const res = await coda.net.fetch('https://gateway.kugou.com/v5/url?' + q, {
+      cookies: false,
+      headers: buildAndroidHeaders(auth, clienttime, { 'x-router': 'trackercdn.kugou.com' }),
+      timeout: 8000,
+    });
+    return parseV5AudioResponse(await res.json(), song);
+  }
+
+  async function fetchPrivUrlV6(song, hash, auth, vipInfo) {
+    const nowMs = Date.now();
+    const clienttime = String(Math.floor(nowMs / 1000));
+    const albumAudioId = Number((song && song.data && song.data.albumAudioId) || 0) || 0;
+    const lowerHash = hash.toLowerCase();
+    const vipType = Number((vipInfo && vipInfo.vipType) || auth.vipType || 0) || 0;
+    const vipToken = String((vipInfo && vipInfo.vipToken) || auth.vipToken || '').trim();
+    const bodyObj = {
+      area_code: '1',
+      behavior: 'play',
+      qualities: ['128', '320', 'flac', 'high', 'super'],
+      resource: {
+        album_audio_id: albumAudioId,
+        collect_list_id: '3',
+        collect_time: nowMs,
+        hash: lowerHash,
+        id: 0,
+        page_id: 1,
+        type: 'audio',
+      },
+      token: auth.token,
+      tracker_param: {
+        all_m: 1,
+        auth: '',
+        is_free_part: 0,
+        key: makeTrackerKey(lowerHash, auth.mid, auth.uid, KUGOU_ANDROID_APPID, true),
+        module_id: 0,
+        need_climax: 1,
+        need_xcdn: 1,
+        open_time: '',
+        pid: '411',
+        pidversion: '3001',
+        priv_vip_type: String(vipType || 6),
+        viptoken: vipToken,
+      },
+      userid: String(auth.uid),
+      vip: vipType,
+    };
+    const bodyStr = JSON.stringify(bodyObj);
+    const q = buildSignedQuery({
+      appid: KUGOU_ANDROID_APPID,
+      clienttime,
+      clientver: KUGOU_PRIV_VER,
+      dfid: auth.dfid,
+      mid: auth.mid,
+      token: auth.token,
+      userid: auth.uid,
+      uuid: '-',
+    }, true, bodyStr);
+    const res = await coda.net.fetch('https://gateway.kugou.com/v6/priv_url?' + q, {
+      method: 'POST',
+      cookies: false,
+      body: bodyStr,
+      headers: buildAndroidHeaders(auth, clienttime, {
+        'Content-Type': 'application/json',
+        'x-router': 'tracker.kugou.com',
+      }),
+      timeout: 8000,
+    });
+    return parsePrivV6AudioResponse(await res.json(), song);
   }
 
   async function searchSongs(keyword, limit, offset) {
@@ -406,22 +717,50 @@ function activate(coda) {
       'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
       'catalog@1': { getPlaylistDetail, getArtistDetail, getAlbumDetail },
       'playback.audio@1': {
-        async getAudioSource(song) {
-          const hash = song && song.id ? String(song.id) : '';
+        async getAudioSource(song, quality) {
+          const hash = song && song.id ? String(song.id).trim() : '';
           if (!hash) return null;
-          const headers = { 'User-Agent': UA };
-          if (savedCookie) headers.Cookie = savedCookie;
-          const res = await coda.net.fetch('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + encodeURIComponent(hash), {
-            cookies: false, headers, timeout: 8000,
-          });
-          const data = await res.json();
-          const url = String(data.url || (Array.isArray(data.backup_url) ? data.backup_url[0] : '') || '');
-          if (!url.startsWith('http')) return null;
-          const br = (Number(data.bitRate || 128) || 128) * 1000;
-          const timeLenS = Number(data.timeLength || 0) || 0;
-          const songDur = Number(song.durationMs || 0) || 0;
-          const isTrial = Number(data.is_free_part || 0) === 1 || (timeLenS > 0 && timeLenS <= 65 && songDur > 90000);
-          return { url, quality: br >= 300000 ? 'exhigh' : 'standard', bitrate: br, isTrial, resolvedBy: '酷狗音乐' };
+          const auth = getAuthPair();
+          let trialFallback = null;
+          if (auth.uid && auth.token) {
+            const plan = buildAudioCandidatePlan(song, quality);
+            for (let i = 0; i < plan.length; i++) {
+              try {
+                const hit = await fetchV5Url(song, plan[i].hash, plan[i].quality, auth);
+                if (hit && !hit.isTrial) return hit;
+                if (hit && !trialFallback) trialFallback = hit;
+              } catch (_e) {}
+            }
+            try {
+              const vipInfo = await fetchVipInfo();
+              const privHashes = [plan[0].hash];
+              if (hash.toLowerCase() !== plan[0].hash) privHashes.push(hash.toLowerCase());
+              for (let j = 0; j < privHashes.length; j++) {
+                const privHit = await fetchPrivUrlV6(song, privHashes[j], auth, vipInfo);
+                if (privHit && !privHit.isTrial) return privHit;
+                if (privHit && !trialFallback) trialFallback = privHit;
+              }
+            } catch (_e) {}
+          }
+          try {
+            const headers = { 'User-Agent': UA };
+            if (savedCookie) headers.Cookie = savedCookie;
+            const res = await coda.net.fetch('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + encodeURIComponent(hash), {
+              cookies: false, headers, timeout: 8000,
+            });
+            const data = await res.json();
+            const url = String(data.url || (Array.isArray(data.backup_url) ? data.backup_url[0] : '') || '');
+            if (url.startsWith('http')) {
+              const br = normalizeBitrate(data.bitRate || 128);
+              const timeLenS = Number(data.timeLength || 0) || 0;
+              const songDur = Number(song.durationMs || 0) || 0;
+              const isTrial = Number(data.is_free_part || 0) === 1 || (timeLenS > 0 && timeLenS <= 65 && songDur > 90000);
+              const hit = { url: normalizeUrl(url), quality: qualityLabelFrom(br, data.extName), bitrate: br, isTrial, resolvedBy: '酷狗音乐' };
+              if (!hit.isTrial) return hit;
+              if (!trialFallback) trialFallback = hit;
+            }
+          } catch (_e) {}
+          return trialFallback;
         },
       },
       'lyrics@1': {
@@ -490,11 +829,15 @@ function activate(coda) {
             const parts = [];
             if (token) { parts.push('token=' + token); parts.push('t=' + token); }
             if (uid) { parts.push('userid=' + uid); parts.push('KugooID=' + uid); }
+            if (inner.vip_token) parts.push('vip_token=' + String(inner.vip_token).trim());
+            if (Number(inner.vip_type || 0) > 0) parts.push('vip_type=' + String(inner.vip_type));
+            if (sess.mid) parts.push('KUGOU_API_MID=' + sess.mid);
             if (nick) parts.push('coda_kg_nick=' + encodeURIComponent(nick));
             if (pic) parts.push('coda_kg_avatar=' + encodeURIComponent(pic));
             if (setCookies) parts.push(setCookies);
             const cookie = parts.join('; ');
             savedCookie = cookie;
+            vipCache = null;
             return { status: 'confirmed', nickname: nick || (uid ? '酷狗用户 ' + uid : '酷狗听友'), avatarUrl: pic, credentials: { cookie }, message: '酷狗账号登录成功' };
           }
           delete qrSessions[key];
@@ -547,14 +890,21 @@ function activate(coda) {
           const parts = [];
           if (token) { parts.push('token=' + token); parts.push('t=' + token); }
           if (uid) { parts.push('userid=' + uid); parts.push('KugooID=' + uid); }
+          if (inner.vip_token) parts.push('vip_token=' + String(inner.vip_token).trim());
+          if (Number(inner.vip_type || 0) > 0) parts.push('vip_type=' + String(inner.vip_type));
+          if (mid) parts.push('KUGOU_API_MID=' + mid);
           if (nick) parts.push('coda_kg_nick=' + encodeURIComponent(nick));
           if (pic) parts.push('coda_kg_avatar=' + encodeURIComponent(pic));
           if (setCookies) parts.push(setCookies);
           const cookie = parts.join('; ');
           savedCookie = cookie;
+          vipCache = null;
           return { ok: true, nickname: nick || '酷狗听友', avatarUrl: pic || null, credentials: { cookie } };
         },
-        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
+        restoreSession(creds) {
+          savedCookie = String((creds && creds.cookie) || '').trim();
+          vipCache = null;
+        },
         getProfile(creds) {
           const ck = String((creds && creds.cookie) || savedCookie || '').trim();
           if (!ck) return null;
@@ -565,8 +915,17 @@ function activate(coda) {
           try { av = decodeURIComponent(getCookieVal(ck, 'coda_kg_avatar')); } catch (_e) {}
           return { id: uid, userId: uid, nickname: nick || (uid ? '酷狗用户 ' + uid : '酷狗听友'), avatarUrl: av.startsWith('http') ? av : '' };
         },
-        getMembership() { return null; },
-        logout() { savedCookie = ''; },
+        async getMembership(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          if (!ck) return null;
+          const info = await fetchVipInfo(ck);
+          if (!info.isVip) return null;
+          return { isVip: true, label: info.vipType >= 6 ? '酷狗 SVIP' : '酷狗 VIP' };
+        },
+        logout() {
+          savedCookie = '';
+          vipCache = null;
+        },
       },
       'library@1': {
         async getUserPlaylists() {
