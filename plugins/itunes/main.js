@@ -484,19 +484,26 @@ function activate(coda) {
         logout() { savedCookie = ''; },
       },
       'library@1': {
-        async getUserLibrary() {
+        async getUserPlaylists() {
           const mt = extractMediaUserToken(savedCookie);
-          if (!mt) return { sourceId: 'itunes', playlists: [], playlistGroups: [], likedSongs: [], albums: [], artists: [], recentSongs: [] };
-          const [plData, songData] = await Promise.all([
-            ampGet('/v1/me/library/playlists?limit=50&l=zh-Hans-CN', mt).catch(() => null),
-            ampGet('/v1/me/library/songs?limit=50&l=zh-Hans-CN', mt).catch(() => null),
+          if (!mt) return [];
+          const page = await ampGet('/v1/me/library/playlists?limit=50&l=zh-Hans-CN', mt);
+          if (!page || !Array.isArray(page.data)) throw new Error('歌单列表加载失败');
+          return page.data.map((it) => parseAmpPlaylist(it, true)).filter(Boolean);
+        },
+        async getLikedSongs() {
+          const mt = extractMediaUserToken(savedCookie);
+          if (!mt) return [];
+          const page = await ampGet('/v1/me/library/songs?limit=50&l=zh-Hans-CN', mt);
+          return ((page && page.data) || []).map(parseAmpSong).filter(Boolean);
+        },
+        async getUserLibrary() {
+          const [playlists, likedSongs] = await Promise.all([
+            this.getUserPlaylists().catch(() => []),
+            this.getLikedSongs().catch(() => []),
           ]);
-          const playlists = ((plData && plData.data) || []).map((it) => parseAmpPlaylist(it, true)).filter(Boolean);
-          const likedSongs = ((songData && songData.data) || []).map(parseAmpSong).filter(Boolean);
           return { sourceId: 'itunes', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
         },
-        async getUserPlaylists() { return (await this.getUserLibrary()).playlists; },
-        async getLikedSongs() { return (await this.getUserLibrary()).likedSongs; },
       },
     },
   });

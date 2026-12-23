@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { verifyLibrarySummary } from './verify_library_summary.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -497,6 +498,13 @@ async function main() {
     }
 
     const caps = srcDef.capabilities;
+    if (caps['library@1']) {
+      try {
+        await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));
+      } catch (err) {
+        errors.push(`${id}: 歌单摘要离线测试失败 ${err.message}`);
+      }
+    }
     const declared = (manifest.sources?.[0]?.requires) || [];
     for (const reqCap of declared) {
       if (!caps[reqCap]) {

@@ -1,14 +1,14 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798005933801,
+  "updatedAt": 1798011614083,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "author": "Community Contributors",
       "description": "Apple 官方榜单、精选歌单与高清封面；支持通过 Apple 官方页面登录同步 iCloud 资料库",
       "brandColor": "#FA2D48",
@@ -37,15 +37,15 @@
       ],
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "59d9835974d88055ddafcbe0e068458dfce72bc9242fadfbe0b1434bb7c4b157",
-      "sizeBytes": 17429
+      "sha256": "8d1f55535b27d7289311632509b6401250b1e61466d5ce716f7c2dd45d0a026b",
+      "sizeBytes": 17455
     },
     {
       "id": "netease",
       "sourceId": "netease",
       "name": "网易云音乐",
       "shortName": "网易云",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "Community Contributors",
       "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
       "brandColor": "#E60026",
@@ -77,15 +77,15 @@
       ],
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "27213f7abd9455304737b7fd7fc9b4c4a07a373d58ae8650acc06888550f86d1",
-      "sizeBytes": 23834
+      "sha256": "c74c1b9da773d5fd2e28224f19bd62b27c4434eaccf3c37072144c1ce9e2b502",
+      "sizeBytes": 23874
     },
     {
       "id": "qqmusic",
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -117,15 +117,15 @@
       ],
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "0fab92e3bd5f95f1e3278cada368621073182e7f74e0348360070f78794a78b6",
-      "sizeBytes": 30073
+      "sha256": "b573c5cd15df150c7ee7fe3a65c03aaf53189883cf4eadefd85c6dbb35020b7a",
+      "sizeBytes": 30104
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词及云端个人歌单同步；支持官方扫码与手机验证码登录",
       "brandColor": "#0088FF",
@@ -155,8 +155,8 @@
       ],
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "58da80042306df40572ca98960d092551381dea60087930719aa353e0a935406",
-      "sizeBytes": 20698
+      "sha256": "0ee0c306fe85d06ff107126459825b2949325b5f3c872b7d1fd1c7b9afcebf97",
+      "sizeBytes": 20672
     },
     {
       "id": "kuwo",
@@ -237,7 +237,7 @@
       "sourceId": "bilibili",
       "name": "哔哩哔哩音乐",
       "shortName": "B站音乐",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Community Contributors",
       "description": "B 站音乐区排行榜、UP 主与音乐搜索、高清音频流直连与视频热评；支持 B 站官方扫码与收藏夹同步",
       "brandColor": "#FB7299",
@@ -267,8 +267,8 @@
       ],
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "984c2e5a7f7ea44ca089db9a7daa81bc98850573d18bfe95609c61cfd623e993",
-      "sizeBytes": 17920
+      "sha256": "f0b0e3eee5b3ce8f9ed175cc2222e98cd03ba598b63f94cda8af55039f18ae6c",
+      "sizeBytes": 18124
     }
   ]
 }
