@@ -50,7 +50,7 @@
           { "id": "standard", "label": "标准音频流", "detail": "基础码率省流播放", "badge": "标准", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
         ],
         "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["m4a", "aac"] },
-        "lyrics": { "formats": ["yrc", "lrc"], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": true },
+        "lyrics": { "formats": ["krc", "yrc", "lrc"], "supportsTranslation": true, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": true },
         "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["热歌榜", "新歌榜", "潮流歌单"] }
       }
     }

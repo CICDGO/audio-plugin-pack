@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798047472969,
+  "updatedAt": 1798048621111,
   "plugins": [
     {
       "id": "itunes",
@@ -236,9 +236,9 @@
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.5",
+      "version": "1.1.6",
       "author": "Community Contributors",
-      "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
+      "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
       "palette": [
         "#22C55E",
@@ -267,15 +267,33 @@
         "library@1"
       ],
       "profile": {
-        "defaultQuality": "higher",
-        "supportsQualitySwitch": false,
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
         "qualities": [
           {
-            "id": "higher",
-            "label": "平台默认流",
-            "detail": "公开接口标准音质",
-            "badge": "标准流",
-            "bitrateKbps": 192,
+            "id": "lossless",
+            "label": "无损音质",
+            "detail": "FLAC 16bit（登录 VIP）",
+            "badge": "FLAC",
+            "bitrateKbps": 999,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "exhigh",
+            "label": "极高音质",
+            "detail": "320 kbps（登录可用）",
+            "badge": "320k",
+            "bitrateKbps": 320,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "标准音质",
+            "detail": "128 kbps / M4A",
+            "badge": "128k",
+            "bitrateKbps": 128,
             "requiresVip": false,
             "selectable": true
           }
@@ -284,17 +302,19 @@
           "strictSourceOnly": true,
           "mayReturnTrial": true,
           "formats": [
-            "m4a",
-            "mp3"
+            "flac",
+            "mp3",
+            "m4a"
           ]
         },
         "lyrics": {
           "formats": [
             "ttml",
+            "qrc",
             "lrc"
           ],
           "supportsTranslation": true,
-          "supportsRomanization": false,
+          "supportsRomanization": true,
           "supportsWordByWord": true,
           "allowCommunityFallback": true
         },
@@ -321,17 +341,17 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "733e605fd2ec6efbbfede529814cd89ff174d712b666e0d7c5da9c41b8769485",
-      "sizeBytes": 35520
+      "sha256": "e5dc073f56a5624dd9a58df9b92342f7482dfd7f068dc8c195b420dc1fe8e322",
+      "sizeBytes": 37867
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "author": "Community Contributors",
-      "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词及云端个人歌单同步；支持官方扫码与手机验证码登录",
+      "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词、云端个人歌单同步及官方登录态 VIP 音频解析；支持官方扫码与手机验证码登录",
       "brandColor": "#0088FF",
       "palette": [
         "#0088FF",
@@ -358,14 +378,32 @@
         "library@1"
       ],
       "profile": {
-        "defaultQuality": "standard",
-        "supportsQualitySwitch": false,
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
         "qualities": [
           {
+            "id": "lossless",
+            "label": "无损音质",
+            "detail": "FLAC 16bit（登录 VIP）",
+            "badge": "FLAC",
+            "bitrateKbps": 999,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "exhigh",
+            "label": "极高音质",
+            "detail": "320 kbps（登录可用）",
+            "badge": "320k",
+            "bitrateKbps": 320,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
             "id": "standard",
-            "label": "平台默认流",
-            "detail": "公开播放接口（自动码率）",
-            "badge": "标准流",
+            "label": "标准音质",
+            "detail": "128 kbps",
+            "badge": "128k",
             "bitrateKbps": 128,
             "requiresVip": false,
             "selectable": true
@@ -375,6 +413,7 @@
           "strictSourceOnly": true,
           "mayReturnTrial": true,
           "formats": [
+            "flac",
             "mp3"
           ]
         },
@@ -409,8 +448,112 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "81f1375bbe8065d85af86e0ac500b875bdc972f6582376ab2d0784d6056d5827",
-      "sizeBytes": 21503
+      "sha256": "31ff61e9b76ccd861de8fdc4ecb24d85e2641b40474ef5584c4fb96d38ed200c",
+      "sizeBytes": 25174
+    },
+    {
+      "id": "migu",
+      "sourceId": "migu",
+      "name": "咪咕音乐",
+      "shortName": "咪咕",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "咪咕尖叫热榜、精选歌单、全网单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方公开与登录态音质直链、同步歌词；支持官方网页登录与 Cookie 导入",
+      "brandColor": "#E11D48",
+      "palette": [
+        "#E11D48",
+        "#FB7185",
+        "#3B0A1A",
+        "#1C050D"
+      ],
+      "glyph": "M",
+      "order": 35,
+      "overseas": false,
+      "authBadges": [
+        "官方网页",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1"
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          {
+            "id": "lossless",
+            "label": "无损音质",
+            "detail": "SQ FLAC（登录 VIP）",
+            "badge": "FLAC",
+            "bitrateKbps": 999,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "exhigh",
+            "label": "极高音质",
+            "detail": "HQ 320 kbps（登录可用）",
+            "badge": "320k",
+            "bitrateKbps": 320,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "标准音质",
+            "detail": "PQ 128 kbps",
+            "badge": "128k",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "flac",
+            "mp3"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "lrc"
+          ],
+          "supportsTranslation": false,
+          "supportsRomanization": false,
+          "supportsWordByWord": false,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "尖叫热榜",
+            "精选歌单"
+          ]
+        }
+      },
+      "iconUrl": "icons/migu.png",
+      "url": "packages/migu.codaplugin",
+      "sha256": "4d29e0a05864089ca7d44dc95beccb9467f2049a3a7cff7ed348d0adbbee8fb1",
+      "sizeBytes": 18781
     },
     {
       "id": "kuwo",
@@ -573,10 +716,11 @@
         },
         "lyrics": {
           "formats": [
+            "krc",
             "yrc",
             "lrc"
           ],
-          "supportsTranslation": false,
+          "supportsTranslation": true,
           "supportsRomanization": false,
           "supportsWordByWord": true,
           "allowCommunityFallback": true
@@ -603,8 +747,8 @@
       },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "012dc0ab765c6b6f6930fbf7b1aa709d84e661fd63d760dbe2a3f90a96a5a2f3",
-      "sizeBytes": 24791
+      "sha256": "7a22c30b84502aa4e46494e1ac876d14b065efb0c7d1467cc14d940035f4d7ac",
+      "sizeBytes": 24798
     },
     {
       "id": "bilibili",

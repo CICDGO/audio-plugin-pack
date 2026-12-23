@@ -9,6 +9,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { verifySearchFallback } from './verify_search_fallback.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
+import { verifyVipPlayback } from './verify_vip_playback.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -540,6 +541,13 @@ async function main() {
 
     const caps = srcDef.capabilities;
     if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
+    if (id === 'kugou' || id === 'qqmusic' || id === 'migu') {
+      try {
+        await verifyVipPlayback(id, () => loadPluginInSandbox(pluginDir, manifest));
+      } catch (err) {
+        errors.push(`${id}: VIP 鉴权播放离线测试失败 ${err.message}`);
+      }
+    }
     if (caps['library@1']) {
       try {
         await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));

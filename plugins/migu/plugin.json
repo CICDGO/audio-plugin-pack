@@ -1,0 +1,64 @@
+{
+  "coda": 1,
+  "id": "migu",
+  "name": {
+    "zh-Hans": "咪咕音乐",
+    "en": "Migu Music"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "咪咕尖叫热榜、精选歌单、全网单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方公开与登录态音质直链、同步歌词；支持官方网页登录与 Cookie 导入",
+  "brandColor": "#E11D48",
+  "order": 35,
+  "overseas": false,
+  "authBadges": ["官方网页", "Cookie"],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net", "storage", "secrets"],
+  "hosts": [
+    "pd.musicapp.migu.cn",
+    "c.musicapp.migu.cn",
+    "app.c.nf.migu.cn",
+    "d.musicapp.migu.cn",
+    "music.migu.cn"
+  ],
+  "sources": [
+    {
+      "id": "migu",
+      "name": {
+        "zh-Hans": "咪咕音乐",
+        "en": "Migu Music"
+      },
+      "shortName": {
+        "zh-Hans": "咪咕",
+        "en": "Migu"
+      },
+      "mark": {
+        "glyph": "M",
+        "image": "assets/icon.png",
+        "palette": ["#E11D48", "#FB7185", "#3B0A1A", "#1C050D"]
+      },
+      "requires": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1"
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "lossless", "label": "无损音质", "detail": "SQ FLAC（登录 VIP）", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
+          { "id": "exhigh", "label": "极高音质", "detail": "HQ 320 kbps（登录可用）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
+          { "id": "standard", "label": "标准音质", "detail": "PQ 128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3"] },
+        "lyrics": { "formats": ["lrc"], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["尖叫热榜", "精选歌单"] }
+      }
+    }
+  ]
+}
