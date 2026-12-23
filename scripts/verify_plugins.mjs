@@ -153,6 +153,7 @@ function createSandboxRuntime(manifest) {
         } else if (opts.body !== undefined) {
           body = opts.body;
         }
+        const started = Date.now();
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), Number(opts.timeout) || 12000);
         try {
@@ -177,6 +178,13 @@ function createSandboxRuntime(manifest) {
             async json() { return JSON.parse(text); },
             async bytes() { return new Uint8Array(buf); },
           };
+        } catch (err) {
+          // 仅记录域名、耗时和网络错误码，避免在日志中写入请求参数或登录信息。
+          const causes = [err.cause, ...(err.cause?.errors || [])];
+          const codes = causes.map((e) => e?.code).filter((code) => /^[A-Z0-9_]+$/.test(code));
+          const reason = [...new Set(codes)].join(',') || (ac.signal.aborted ? 'TIMEOUT' : 'NETWORK');
+          console.warn('[NET]', new URL(rawUrl).hostname, Date.now() - started, 'ms', reason);
+          throw err;
         } finally {
           clearTimeout(timer);
         }

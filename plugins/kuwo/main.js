@@ -87,13 +87,24 @@ function activate(coda) {
   async function getJson(url, timeout) {
     const headers = { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' };
     if (savedCookie) headers.Cookie = savedCookie;
-    const res = await coda.net.fetch(url, { cookies: false, headers, timeout: timeout || 8500 });
+    const budget = timeout || 8500;
+    const start = Date.now();
+    let res;
+    try {
+      res = await coda.net.fetch(url, { cookies: false, headers, timeout: budget });
+    } catch (error) {
+      // 公开元数据只在连接很快中断时重试一次，沿用原有总时间预算。
+      const elapsed = Date.now() - start;
+      if (elapsed >= 1200 || savedCookie || !url.startsWith('https://search.kuwo.cn/')) throw error;
+      res = await coda.net.fetch(url, { cookies: false, headers, timeout: budget - elapsed });
+    }
+    if (res.status >= 400) throw new Error('上游请求失败 HTTP ' + res.status);
     return parseLooseJson(await res.text());
   }
 
   async function searchArtists(keyword, limit) {
     const rn = Math.min(Math.max(Number(limit) || 12, 1), 15);
-    const data = await getJson('http://search.kuwo.cn/r.s?client=kt&all=' + encodeURIComponent(String(keyword || '')) + '&ft=artist&cluster=0&strategy=2012&rformat=json&encoding=utf8&mobi=1&pn=0&rn=' + rn, 4500);
+    const data = await getJson('https://search.kuwo.cn/r.s?client=kt&all=' + encodeURIComponent(String(keyword || '')) + '&ft=artist&cluster=0&strategy=2012&rformat=json&encoding=utf8&mobi=1&pn=0&rn=' + rn, 4500);
     const basePic = String((data && data.BASEPICPATH) || 'https://img1.kuwo.cn/star/starheads/');
     const items = ((data && data.abslist) || []).map((row) => {
       const id = String(row.ARTISTID || '');
@@ -108,7 +119,7 @@ function activate(coda) {
 
   async function searchAlbums(keyword, limit) {
     const rn = Math.min(Math.max(Number(limit) || 12, 1), 15);
-    const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=album&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
+    const data = await getJson('https://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=album&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
     const items = ((data && data.albumlist) || []).map((row) => {
       const id = String(row.albumid || row.DC_TARGETID || '');
       const title = cleanEntities(row.name || '');
@@ -126,7 +137,7 @@ function activate(coda) {
 
   async function searchPlaylists(keyword, limit) {
     const rn = Math.min(Math.max(Number(limit) || 15, 1), 20);
-    const data = await getJson('http://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=playlist&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
+    const data = await getJson('https://search.kuwo.cn/r.s?all=' + encodeURIComponent(String(keyword || '')) + '&ft=playlist&rformat=json&encoding=utf8&pcjson=1&pn=0&rn=' + rn);
     const items = ((data && data.abslist) || []).map((row) => {
       const id = String(row.playlistid || row.id || '');
       const name = cleanEntities(row.name || '');
@@ -147,22 +158,25 @@ function activate(coda) {
     capabilities: {
       'recommendations@1': {
         async getRecommendations() {
+          // 榜单与精选歌单相互独立，同时获取，单个接口失败仍可展示其他结果。
+          const lists = await Promise.all([93, 16].map((id) =>
+            getJson('https://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=12&type=bang&data=content&id=' +
+              id + '&show_copyright_off=0&pcmp4=1&isbang=1').catch(() => null)
+          ).concat([
+            getJson('https://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=1&rn=12&order=hot')
+              .catch(() => null),
+          ]));
+          if (!lists.some(Boolean)) throw new Error('暂时无法获取推荐');
           const songs = [];
-          const bangs = [93, 16];
-          for (let i = 0; i < bangs.length; i++) {
-            try {
-              const data = await getJson('http://kbangserver.kuwo.cn/ksong.s?from=pc&fmt=json&pn=0&rn=12&type=bang&data=content&id=' + bangs[i] + '&show_copyright_off=0&pcmp4=1&isbang=1');
-              const arr = (data && data.musiclist) || [];
-              for (let j = 0; j < arr.length; j++) {
-                const s = parseSong(arr[j]);
-                if (s) songs.push(s);
-              }
-            } catch (_e) {}
-            if (songs.length >= 18) break;
+          for (const data of lists.slice(0, 2)) {
+            for (const row of (data && data.musiclist) || []) {
+              const song = parseSong(row);
+              if (song) songs.push(song);
+            }
           }
+          const pData = lists[2];
           let playlists = [];
           try {
-            const pData = await getJson('http://wapi.kuwo.cn/api/pc/classify/playlist/getRcmPlayList?loginUid=0&loginSid=0&appUid=76039576&pn=1&rn=12&order=hot');
             playlists = (((pData && pData.data && pData.data.data) || [])).map((it) => {
               const id = String(it.id || '');
               const name = cleanEntities(it.name || '');
@@ -183,7 +197,7 @@ function activate(coda) {
       'explore@1': {
         async getHotKeywords() {
           try {
-            const data = await getJson('http://hotword.kuwo.cn/hotword.s?prod=kwplayer_ar_9.3.0.1&corp=kuwo&newver=2&vipver=9.3.0.1&source=kwplayer_ar_9.3.0.1_40.apk&p2p=1&notrace=0&uid=0&ver=kwplayer_ar_9.3.0.1&plat=ar&rformat=json&encoding=utf8&tabid=1', 6000);
+            const data = await getJson('https://hotword.kuwo.cn/hotword.s?prod=kwplayer_ar_9.3.0.1&corp=kuwo&newver=2&vipver=9.3.0.1&source=kwplayer_ar_9.3.0.1_40.apk&p2p=1&notrace=0&uid=0&ver=kwplayer_ar_9.3.0.1&plat=ar&rformat=json&encoding=utf8&tabid=1', 6000);
             return ((data && data.tagvalue) || []).map((x) => String(x.key || '')).filter(Boolean).slice(0, 24);
           } catch (_e) { return []; }
         },
@@ -193,7 +207,7 @@ function activate(coda) {
           const rn = Math.min(Math.max(Number(limit) || 20, 1), 30);
           const pn = Math.floor((Number(offset) || 0) / rn);
           // 采用 client=kt + strategy=2012 + mobi=1 快速协议（实测 ~140ms，规避旧 pcjson 接口 5.5s 限速超时）
-          const data = await getJson('http://search.kuwo.cn/r.s?client=kt&all=' + encodeURIComponent(String(keyword || '')) + '&pn=' + pn + '&rn=' + rn + '&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1', 4500);
+          const data = await getJson('https://search.kuwo.cn/r.s?client=kt&all=' + encodeURIComponent(String(keyword || '')) + '&pn=' + pn + '&rn=' + rn + '&uid=794762570&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1&issubtitle=1', 4500);
           const items = ((data && data.abslist) || []).map(parseSong).filter(Boolean);
           return { items, total: items.length, hasMore: false };
         },
@@ -205,7 +219,7 @@ function activate(coda) {
         async getPlaylistDetail(entity) {
           const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
           if (!pid) return null;
-          const data = await getJson('http://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=' + encodeURIComponent(pid) + '&pn=0&rn=60&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1', 9000);
+          const data = await getJson('https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=' + encodeURIComponent(pid) + '&pn=0&rn=60&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1', 9000);
           if (!data) return null;
           const title = cleanEntities(data.title || '酷我歌单');
           const tracks = ((data && data.musiclist) || []).map(parseSong).filter(Boolean);
@@ -227,9 +241,9 @@ function activate(coda) {
             artistId = hits[0].id;
           }
           const [info, songsData, alData] = await Promise.all([
-            getJson('http://search.kuwo.cn/r.s?stype=artistinfo&artistid=' + artistId + '&encoding=utf8').catch(() => null),
-            getJson('http://search.kuwo.cn/r.s?stype=artist2music&artistid=' + artistId + '&pn=0&rn=30&encoding=utf8').catch(() => null),
-            getJson('http://search.kuwo.cn/r.s?stype=albumlist&artistid=' + artistId + '&pn=0&rn=20&encoding=utf8').catch(() => null),
+            getJson('https://search.kuwo.cn/r.s?stype=artistinfo&artistid=' + artistId + '&encoding=utf8').catch(() => null),
+            getJson('https://search.kuwo.cn/r.s?stype=artist2music&artistid=' + artistId + '&pn=0&rn=30&encoding=utf8').catch(() => null),
+            getJson('https://search.kuwo.cn/r.s?stype=albumlist&artistid=' + artistId + '&pn=0&rn=20&encoding=utf8').catch(() => null),
           ]);
           const name = cleanEntities((info && info.name) || fallbackName || '');
           if (!name) return null;
@@ -267,7 +281,7 @@ function activate(coda) {
             if (!hits[0]) return null;
             albumId = hits[0].id;
           }
-          const data = await getJson('http://search.kuwo.cn/r.s?stype=albuminfo&albumid=' + albumId + '&encoding=utf8', 9000);
+          const data = await getJson('https://search.kuwo.cn/r.s?stype=albuminfo&albumid=' + albumId + '&encoding=utf8', 9000);
           if (!data) return null;
           const title = cleanEntities(data.name || fallbackName || '');
           if (!title) return null;
@@ -321,7 +335,7 @@ function activate(coda) {
           const lim = Math.min(Math.max(Number(limit) || 20, 1), 30);
           const page = Math.floor(Math.max(Number(offset) || 0, 0) / lim) + 1;
           const type = String(sort || '').toLowerCase() === 'latest' ? 'get_comment' : 'get_rec_comment';
-          const data = await getJson('http://comment.kuwo.cn/com.s?type=' + type + '&f=web&page=' + page + '&rows=' + lim + '&digest=15&sid=' + encodeURIComponent(id) + '&uid=0&prod=newWeb', 8000);
+          const data = await getJson('https://comment.kuwo.cn/com.s?type=' + type + '&f=web&page=' + page + '&rows=' + lim + '&digest=15&sid=' + encodeURIComponent(id) + '&uid=0&prod=newWeb', 8000);
           const rows = (data && data.rows) || [];
           const total = Number((data && data.total) || rows.length) || rows.length;
           const items = rows.slice(0, lim).map((c) => {
