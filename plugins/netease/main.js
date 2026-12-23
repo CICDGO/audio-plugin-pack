@@ -656,10 +656,22 @@ function activate(coda) {
         searchPlaylists: (kw, limit, offset) => searchCatalog(kw, 'playlists', limit, offset),
       },
       'playback.audio@1': {
+        async getTrackQualities(song) {
+          const isVip = Number(song && song.fee) === 1;
+          const loggedIn = Boolean(savedCookie);
+          return [
+            { id: 'jymaster', label: '超清母带', detail: '24bit / 192kHz', badge: 'Master', bitrateKbps: 2400, requiresVip: true, available: true, selectable: true, reason: isVip && !loggedIn ? '需登录网易云会员' : undefined },
+            { id: 'hires', label: 'Hi-Res 臻音', detail: '24bit / 96kHz', badge: 'Hi-Res', bitrateKbps: 1700, requiresVip: true, available: true, selectable: true },
+            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true },
+            { id: 'exhigh', label: '极高音质', detail: '320 kbps', badge: '320k', bitrateKbps: 320, requiresVip: false, available: true, selectable: true },
+            { id: 'higher', label: '较高音质', detail: '192 kbps', badge: '192k', bitrateKbps: 192, requiresVip: false, available: true, selectable: true },
+            { id: 'standard', label: '标准音质', detail: '128 kbps', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
+          ];
+        },
         async getAudioSource(song, quality) {
           const id = song && song.id ? String(song.id) : '';
-          if (!id) return null;
-          const map = { jymaster: 'hires', hires: 'hires', lossless: 'lossless', exhigh: 'exhigh', higher: 'higher' };
+          if (!id) return { unavailable: true, reason: 'unavailable', message: '网易云音乐缺少有效的曲目 ID' };
+          const map = { jymaster: 'jymaster', hires: 'hires', lossless: 'lossless', exhigh: 'exhigh', higher: 'higher', standard: 'standard' };
           const level = map[quality] || 'standard';
           const data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
             ids: '[' + id + ']',
@@ -668,7 +680,12 @@ function activate(coda) {
           });
           const item = data && Array.isArray(data.data) ? data.data[0] : null;
           const rawUrl = item && item.url ? String(item.url) : '';
-          if (!rawUrl) return null;
+          if (!rawUrl) {
+            const fee = Number((item && item.fee) ?? (song && song.fee) ?? 0);
+            return fee === 1
+              ? { unavailable: true, reason: 'vip_required', message: '网易云音乐该曲目需要黑胶 VIP 或购买专辑，暂无法播放' }
+              : { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐该曲目暂无版权或不可播放' };
+          }
           const br = Number(item.br || 128000) || 128000;
           const actualLevel = item.level || (br >= 700000 ? 'lossless' : br >= 300000 ? 'exhigh' : 'standard');
           const returnedMs = Number(item.time || 0) || 0;
@@ -701,12 +718,43 @@ function activate(coda) {
               }
             }
           } catch (_e) {}
-          const data = await apiGetJson('https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=1&tv=1&yv=1&rv=1', undefined, 8000);
-          const yrc = String((data && data.yrc && data.yrc.lyric) || '');
-          const lrc = String((data && data.lrc && data.lrc.lyric) || '');
+          const decodeEntities = (raw) => {
+            const s = String(raw || '');
+            if (s.indexOf('&') < 0) return s;
+            return s
+              .replace(/&nbsp;/gi, ' ')
+              .replace(/&apos;/gi, "'")
+              .replace(/&#39;/g, "'")
+              .replace(/&quot;/gi, '"')
+              .replace(/&lt;/gi, '<')
+              .replace(/&gt;/gi, '>')
+              .replace(/&amp;/gi, '&');
+          };
+          const isPureMusicText = (raw) => {
+            const lines = String(raw || '')
+              .split(/\r?\n/)
+              .map((l) => l.replace(/^\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/g, '').replace(/^\[\d+,\d+\]/, '').trim())
+              .filter(Boolean);
+            return lines.length > 0 && lines.every((l) => /^(纯音乐\s*[，,。!！\s]*请欣赏[。!！]*|此歌曲为没有填词的纯音乐.*|没有填词的纯音乐.*)$/.test(l));
+          };
+          const data = await apiGetJson(
+            'https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1',
+            undefined,
+            8000
+          );
+          if (data && data.nolyric === true) {
+            return { instrumental: true, provider: '网易云音乐' };
+          }
+          const yrc = decodeEntities((data && data.yrc && data.yrc.lyric) || '');
+          const lrc = decodeEntities((data && data.lrc && data.lrc.lyric) || '');
           if (!yrc.trim() && !lrc.trim()) return null;
-          const translation = (data && data.ytlrc && data.ytlrc.lyric) || (data && data.tlyric && data.tlyric.lyric) || null;
-          const romanization = (data && data.yromalrc && data.yromalrc.lyric) || (data && data.romalrc && data.romalrc.lyric) || null;
+          const rawTrans = (data && data.ytlrc && data.ytlrc.lyric) || (data && data.tlyric && data.tlyric.lyric) || '';
+          const rawRoma = (data && data.yromalrc && data.yromalrc.lyric) || (data && data.romalrc && data.romalrc.lyric) || '';
+          const translation = rawTrans.trim() ? decodeEntities(rawTrans) : null;
+          const romanization = rawRoma.trim() ? decodeEntities(rawRoma) : null;
+          if (!translation && isPureMusicText(yrc.trim() || lrc)) {
+            return { instrumental: true, provider: '网易云音乐' };
+          }
           if (yrc.trim()) {
             return {
               main: { format: 'yrc', text: yrc },

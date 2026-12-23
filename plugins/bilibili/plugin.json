@@ -45,7 +45,19 @@
         "coda.comments@1",
         "auth@1",
         "library@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "exhigh", "label": "高码音频流", "detail": "DASH 最高带宽音轨", "badge": "HQ", "bitrateKbps": 320, "requiresVip": false, "selectable": true },
+          { "id": "higher", "label": "均衡音频流", "detail": "DASH 中等带宽音轨", "badge": "192k", "bitrateKbps": 192, "requiresVip": false, "selectable": true },
+          { "id": "standard", "label": "流畅音频流", "detail": "DASH 基础带宽音轨", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": false, "formats": ["m4s", "aac"] },
+        "lyrics": { "formats": [], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": false },
+        "browse": { "searchTypes": ["songs", "artists", "playlists"], "sections": ["recommendations", "charts", "hot"], "categories": ["音乐区排行", "UP 主投稿", "收藏夹"] }
+      }
     }
   ]
 }

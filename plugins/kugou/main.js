@@ -406,9 +406,14 @@ function activate(coda) {
       'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
       'catalog@1': { getPlaylistDetail, getArtistDetail, getAlbumDetail },
       'playback.audio@1': {
-        async getAudioSource(song) {
+        async getTrackQualities() {
+          return [
+            { id: 'standard', label: '平台默认流', detail: '公开播放接口（自动码率）', badge: '标准流', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, _quality) {
           const hash = song && song.id ? String(song.id) : '';
-          if (!hash) return null;
+          if (!hash) return { unavailable: true, reason: 'unavailable', message: '酷狗音乐缺少有效的音频 Hash' };
           const headers = { 'User-Agent': UA };
           if (savedCookie) headers.Cookie = savedCookie;
           const res = await coda.net.fetch('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + encodeURIComponent(hash), {
@@ -416,7 +421,11 @@ function activate(coda) {
           });
           const data = await res.json();
           const url = String(data.url || (Array.isArray(data.backup_url) ? data.backup_url[0] : '') || '');
-          if (!url.startsWith('http')) return null;
+          if (!url.startsWith('http')) {
+            return Number(data.privilege || 0) >= 8 || Number(song && song.fee) === 1
+              ? { unavailable: true, reason: 'vip_required', message: '酷狗音乐该曲目需要平台会员或受版权/加密限制，当前公开接口暂无法播放' }
+              : { unavailable: true, reason: 'copyright_restricted', message: '酷狗音乐该曲目暂不可播放或受版权保护' };
+          }
           const br = (Number(data.bitRate || 128) || 128) * 1000;
           const timeLenS = Number(data.timeLength || 0) || 0;
           const songDur = Number(song.durationMs || 0) || 0;

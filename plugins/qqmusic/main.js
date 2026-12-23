@@ -550,6 +550,248 @@ function activate(coda) {
     };
   }
 
+  function decodeQqEntities(raw) {
+    const s = String(raw || '');
+    if (s.indexOf('&') < 0) return s;
+    return s
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&apos;/gi, "'")
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/gi, '"')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+      })
+      .replace(/&#(\d+);/g, (_, dec) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+      })
+      .replace(/&amp;/gi, '&');
+  }
+
+  function isQqPureMusic(raw) {
+    const lines = String(raw || '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/g, '').replace(/^\[\d+,\d+\]/, '').trim())
+      .filter((l) => l && !/^\[[a-zA-Z]+:/.test(l));
+    return lines.length > 0 && lines.every((l) => /^(纯音乐\s*[，,。!！\s]*请欣赏[。!！]*|此歌曲为没有填词的纯音乐.*|没有填词的纯音乐.*)$/.test(l));
+  }
+
+  // QQ 音乐 QRC 歌词专用改良 3DES 解密器（纯 JS 干净室实现，配合宿主 coda.codec.zlib.inflate 解压）
+  const QRC_SBOX = [
+    [14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+    [15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,15,12,0,1,10,6,9,11,5,0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+    [10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+    [7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,10,13,8,9,4,5,11,12,7,2,14],
+    [2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+    [12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+    [4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+    [13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11],
+  ];
+  const QRC_SHIFT = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+  const QRC_PERM_C = [56,48,40,32,24,16,8,0,57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35];
+  const QRC_PERM_D = [62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,60,52,44,36,28,20,12,4,27,19,11,3];
+  const QRC_KEY_COMP = [13,16,10,23,0,4,2,27,14,5,20,9,22,18,11,3,25,7,15,6,26,19,12,1,40,51,30,36,46,54,29,39,50,44,32,47,43,48,38,55,33,52,45,41,49,35,28,31];
+  let cachedQrcSchedule = null;
+
+  function qrcBitnum(a, b, c) {
+    return (((a[((b >> 5) << 2) + 3 - ((b & 31) >> 3)] >>> (7 - (b & 7))) & 1) << c) >>> 0;
+  }
+  function qrcBitIntr(a, b, c) {
+    return (((a >>> (31 - b)) & 1) << c) & 0xff;
+  }
+  function qrcBitIntl(a, b, c) {
+    return (((a << b) & 0x80000000) >>> c) >>> 0;
+  }
+  function qrcSboxBit(a) {
+    return (a & 0x20) | ((a & 0x1f) >>> 1) | ((a & 0x01) << 4);
+  }
+  function qrcKeySchedule(key, outSched, isDecrypt) {
+    let C = 0;
+    let D = 0;
+    for (let i = 0, j = 31; i < 28; i++, j--) C = (C | qrcBitnum(key, QRC_PERM_C[i], j)) >>> 0;
+    for (let i = 0, j = 31; i < 28; i++, j--) D = (D | qrcBitnum(key, QRC_PERM_D[i], j)) >>> 0;
+    for (let i = 0; i < 16; i++) {
+      const sh = QRC_SHIFT[i];
+      C = (((C << sh) | (C >>> (28 - sh))) & 0xfffffff0) >>> 0;
+      D = (((D << sh) | (D >>> (28 - sh))) & 0xfffffff0) >>> 0;
+      const toGen = isDecrypt ? (15 - i) : i;
+      const row = outSched[toGen];
+      for (let j = 0; j < 6; j++) row[j] = 0;
+      for (let j = 0; j < 24; j++) row[j >> 3] |= qrcBitIntr(C, QRC_KEY_COMP[j], 7 - (j & 7));
+      for (let j = 24; j < 48; j++) row[j >> 3] |= qrcBitIntr(D, QRC_KEY_COMP[j] - 27, 7 - (j & 7));
+    }
+  }
+  function getQrcDecryptSchedule() {
+    if (cachedQrcSchedule) return cachedQrcSchedule;
+    const keyBytes = coda.codec.utf8.encode('!@#)(*$%123ZXC!@!@#)(NHL');
+    const sched = [0, 1, 2].map(() => Array.from({ length: 16 }, () => new Uint8Array(6)));
+    qrcKeySchedule(keyBytes.subarray(0, 8), sched[2], true);
+    qrcKeySchedule(keyBytes.subarray(8, 16), sched[1], false);
+    qrcKeySchedule(keyBytes.subarray(16, 24), sched[0], true);
+    cachedQrcSchedule = sched;
+    return sched;
+  }
+  function qrcDesF(state, key) {
+    const t1 = (
+      qrcBitIntl(state, 31, 0) | ((state & 0xf0000000) >>> 1) | qrcBitIntl(state, 4, 5) |
+      qrcBitIntl(state, 3, 6) | ((state & 0x0f000000) >>> 3) | qrcBitIntl(state, 8, 11) |
+      qrcBitIntl(state, 7, 12) | ((state & 0x00f00000) >>> 5) | qrcBitIntl(state, 12, 17) |
+      qrcBitIntl(state, 11, 18) | ((state & 0x000f0000) >>> 7) | qrcBitIntl(state, 16, 23)
+    ) >>> 0;
+    const t2 = (
+      qrcBitIntl(state, 15, 0) | ((state & 0x0000f000) << 15) | qrcBitIntl(state, 20, 5) |
+      qrcBitIntl(state, 19, 6) | ((state & 0x00000f00) << 13) | qrcBitIntl(state, 24, 11) |
+      qrcBitIntl(state, 23, 12) | ((state & 0x000000f0) << 11) | qrcBitIntl(state, 28, 17) |
+      qrcBitIntl(state, 27, 18) | ((state & 0x0000000f) << 9) | qrcBitIntl(state, 0, 23)
+    ) >>> 0;
+    const b0 = ((t1 >>> 24) & 0xff) ^ key[0];
+    const b1 = ((t1 >>> 16) & 0xff) ^ key[1];
+    const b2 = ((t1 >>> 8) & 0xff) ^ key[2];
+    const b3 = ((t2 >>> 24) & 0xff) ^ key[3];
+    const b4 = ((t2 >>> 16) & 0xff) ^ key[4];
+    const b5 = ((t2 >>> 8) & 0xff) ^ key[5];
+    const s = (
+      (QRC_SBOX[0][qrcSboxBit(b0 >>> 2)] << 28) |
+      (QRC_SBOX[1][qrcSboxBit(((b0 & 0x03) << 4) | (b1 >>> 4))] << 24) |
+      (QRC_SBOX[2][qrcSboxBit(((b1 & 0x0f) << 2) | (b2 >>> 6))] << 20) |
+      (QRC_SBOX[3][qrcSboxBit(b2 & 0x3f)] << 16) |
+      (QRC_SBOX[4][qrcSboxBit(b3 >>> 2)] << 12) |
+      (QRC_SBOX[5][qrcSboxBit(((b3 & 0x03) << 4) | (b4 >>> 4))] << 8) |
+      (QRC_SBOX[6][qrcSboxBit(((b4 & 0x0f) << 2) | (b5 >>> 6))] << 4) |
+      QRC_SBOX[7][qrcSboxBit(b5 & 0x3f)]
+    ) >>> 0;
+    return (
+      qrcBitIntl(s, 15, 0) | qrcBitIntl(s, 6, 1) | qrcBitIntl(s, 19, 2) | qrcBitIntl(s, 20, 3) |
+      qrcBitIntl(s, 28, 4) | qrcBitIntl(s, 11, 5) | qrcBitIntl(s, 27, 6) | qrcBitIntl(s, 16, 7) |
+      qrcBitIntl(s, 0, 8) | qrcBitIntl(s, 14, 9) | qrcBitIntl(s, 22, 10) | qrcBitIntl(s, 25, 11) |
+      qrcBitIntl(s, 4, 12) | qrcBitIntl(s, 17, 13) | qrcBitIntl(s, 30, 14) | qrcBitIntl(s, 9, 15) |
+      qrcBitIntl(s, 1, 16) | qrcBitIntl(s, 7, 17) | qrcBitIntl(s, 23, 18) | qrcBitIntl(s, 13, 19) |
+      qrcBitIntl(s, 31, 20) | qrcBitIntl(s, 26, 21) | qrcBitIntl(s, 2, 22) | qrcBitIntl(s, 8, 23) |
+      qrcBitIntl(s, 18, 24) | qrcBitIntl(s, 12, 25) | qrcBitIntl(s, 29, 26) | qrcBitIntl(s, 5, 27) |
+      qrcBitIntl(s, 21, 28) | qrcBitIntl(s, 10, 29) | qrcBitIntl(s, 3, 30) | qrcBitIntl(s, 24, 31)
+    ) >>> 0;
+  }
+  function qrcDesCrypt(input, output, subkeys) {
+    let s0 = (
+      qrcBitnum(input,57,31)|qrcBitnum(input,49,30)|qrcBitnum(input,41,29)|qrcBitnum(input,33,28)|
+      qrcBitnum(input,25,27)|qrcBitnum(input,17,26)|qrcBitnum(input,9,25)|qrcBitnum(input,1,24)|
+      qrcBitnum(input,59,23)|qrcBitnum(input,51,22)|qrcBitnum(input,43,21)|qrcBitnum(input,35,20)|
+      qrcBitnum(input,27,19)|qrcBitnum(input,19,18)|qrcBitnum(input,11,17)|qrcBitnum(input,3,16)|
+      qrcBitnum(input,61,15)|qrcBitnum(input,53,14)|qrcBitnum(input,45,13)|qrcBitnum(input,37,12)|
+      qrcBitnum(input,29,11)|qrcBitnum(input,21,10)|qrcBitnum(input,13,9)|qrcBitnum(input,5,8)|
+      qrcBitnum(input,63,7)|qrcBitnum(input,55,6)|qrcBitnum(input,47,5)|qrcBitnum(input,39,4)|
+      qrcBitnum(input,31,3)|qrcBitnum(input,23,2)|qrcBitnum(input,15,1)|qrcBitnum(input,7,0)
+    ) >>> 0;
+    let s1 = (
+      qrcBitnum(input,56,31)|qrcBitnum(input,48,30)|qrcBitnum(input,40,29)|qrcBitnum(input,32,28)|
+      qrcBitnum(input,24,27)|qrcBitnum(input,16,26)|qrcBitnum(input,8,25)|qrcBitnum(input,0,24)|
+      qrcBitnum(input,58,23)|qrcBitnum(input,50,22)|qrcBitnum(input,42,21)|qrcBitnum(input,34,20)|
+      qrcBitnum(input,26,19)|qrcBitnum(input,18,18)|qrcBitnum(input,10,17)|qrcBitnum(input,2,16)|
+      qrcBitnum(input,60,15)|qrcBitnum(input,52,14)|qrcBitnum(input,44,13)|qrcBitnum(input,36,12)|
+      qrcBitnum(input,28,11)|qrcBitnum(input,20,10)|qrcBitnum(input,12,9)|qrcBitnum(input,4,8)|
+      qrcBitnum(input,62,7)|qrcBitnum(input,54,6)|qrcBitnum(input,46,5)|qrcBitnum(input,38,4)|
+      qrcBitnum(input,30,3)|qrcBitnum(input,22,2)|qrcBitnum(input,14,1)|qrcBitnum(input,6,0)
+    ) >>> 0;
+    for (let r = 0; r < 15; r++) {
+      const t = s1;
+      s1 = (qrcDesF(s1, subkeys[r]) ^ s0) >>> 0;
+      s0 = t;
+    }
+    s0 = (qrcDesF(s1, subkeys[15]) ^ s0) >>> 0;
+    output[3] = qrcBitIntr(s1,7,7)|qrcBitIntr(s0,7,6)|qrcBitIntr(s1,15,5)|qrcBitIntr(s0,15,4)|qrcBitIntr(s1,23,3)|qrcBitIntr(s0,23,2)|qrcBitIntr(s1,31,1)|qrcBitIntr(s0,31,0);
+    output[2] = qrcBitIntr(s1,6,7)|qrcBitIntr(s0,6,6)|qrcBitIntr(s1,14,5)|qrcBitIntr(s0,14,4)|qrcBitIntr(s1,22,3)|qrcBitIntr(s0,22,2)|qrcBitIntr(s1,30,1)|qrcBitIntr(s0,30,0);
+    output[1] = qrcBitIntr(s1,5,7)|qrcBitIntr(s0,5,6)|qrcBitIntr(s1,13,5)|qrcBitIntr(s0,13,4)|qrcBitIntr(s1,21,3)|qrcBitIntr(s0,21,2)|qrcBitIntr(s1,29,1)|qrcBitIntr(s0,29,0);
+    output[0] = qrcBitIntr(s1,4,7)|qrcBitIntr(s0,4,6)|qrcBitIntr(s1,12,5)|qrcBitIntr(s0,12,4)|qrcBitIntr(s1,20,3)|qrcBitIntr(s0,20,2)|qrcBitIntr(s1,28,1)|qrcBitIntr(s0,28,0);
+    output[7] = qrcBitIntr(s1,3,7)|qrcBitIntr(s0,3,6)|qrcBitIntr(s1,11,5)|qrcBitIntr(s0,11,4)|qrcBitIntr(s1,19,3)|qrcBitIntr(s0,19,2)|qrcBitIntr(s1,27,1)|qrcBitIntr(s0,27,0);
+    output[6] = qrcBitIntr(s1,2,7)|qrcBitIntr(s0,2,6)|qrcBitIntr(s1,10,5)|qrcBitIntr(s0,10,4)|qrcBitIntr(s1,18,3)|qrcBitIntr(s0,18,2)|qrcBitIntr(s1,26,1)|qrcBitIntr(s0,26,0);
+    output[5] = qrcBitIntr(s1,1,7)|qrcBitIntr(s0,1,6)|qrcBitIntr(s1,9,5)|qrcBitIntr(s0,9,4)|qrcBitIntr(s1,17,3)|qrcBitIntr(s0,17,2)|qrcBitIntr(s1,25,1)|qrcBitIntr(s0,25,0);
+    output[4] = qrcBitIntr(s1,0,7)|qrcBitIntr(s0,0,6)|qrcBitIntr(s1,8,5)|qrcBitIntr(s0,8,4)|qrcBitIntr(s1,16,3)|qrcBitIntr(s0,16,2)|qrcBitIntr(s1,24,1)|qrcBitIntr(s0,24,0);
+  }
+  function decryptQrcHex(hexStr) {
+    const clean = String(hexStr || '').trim();
+    if (!clean || (clean.length & 1) !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return '';
+    if (!coda.codec || !coda.codec.zlib || typeof coda.codec.zlib.inflate !== 'function') return '';
+    const enc = coda.codec.hex.decode(clean);
+    if (!enc || enc.length < 8) return '';
+    const out = new Uint8Array(enc.length);
+    const sched = getQrcDecryptSchedule();
+    const blk = new Uint8Array(8);
+    for (let i = 0; i + 8 <= enc.length; i += 8) {
+      qrcDesCrypt(enc.subarray(i, i + 8), blk, sched[0]);
+      qrcDesCrypt(blk, blk, sched[1]);
+      qrcDesCrypt(blk, blk, sched[2]);
+      out.set(blk, i);
+    }
+    const inflated = coda.codec.zlib.inflate(out, 'zlib');
+    return coda.codec.utf8.decode(inflated);
+  }
+  function extractXmlTagInner(xml, tag) {
+    const re = new RegExp('<' + tag + '\\b[^>]*>([\\s\\S]*?)</' + tag + '>', 'i');
+    const m = re.exec(xml);
+    if (!m) return '';
+    return String(m[1] || '').replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim();
+  }
+  function extractQrcLyricContent(decoded) {
+    const clean = String(decoded || '').replace(/^[\u0000\uFEFF]+/, '').trim();
+    if (!clean) return '';
+    const attrRe = /LyricContent\s*=\s*"/i;
+    const m = attrRe.exec(clean);
+    if (m) {
+      const start = m.index + m[0].length;
+      const tail = clean.slice(start);
+      let endIdx = tail.search(/"\s*\/>/);
+      if (endIdx < 0) endIdx = tail.lastIndexOf('"');
+      if (endIdx > 0) return decodeQqEntities(tail.slice(0, endIdx)).trim();
+    }
+    return decodeQqEntities(clean).trim();
+  }
+  async function fetchQrcLyrics(song) {
+    const songId = await resolveSongNumericId(song);
+    if (!songId) return null;
+    const res = await coda.net.fetch('https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg', {
+      method: 'POST',
+      cookies: false,
+      headers: { 'User-Agent': UA, Referer: 'https://c.y.qq.com/' },
+      form: { version: '15', miniversion: '82', lrctype: '4', musicid: songId },
+      timeout: 8000,
+    });
+    const xmlText = await res.text();
+    if (!xmlText || xmlText.indexOf('<content') < 0) return null;
+    const decodeField = (tag) => {
+      const raw = extractXmlTagInner(xmlText, tag);
+      if (!raw) return '';
+      if ((raw.length & 1) === 0 && /^[0-9a-fA-F]+$/.test(raw)) {
+        try { return extractQrcLyricContent(decryptQrcHex(raw)); } catch (_e) { return ''; }
+      }
+      return extractQrcLyricContent(raw);
+    };
+    const orig = decodeField('content');
+    if (!orig) return null;
+    const trans = decodeField('contentts');
+    const roma = decodeField('contentroma');
+    if (!trans && isQqPureMusic(orig)) {
+      return { instrumental: true, provider: 'QQ 音乐' };
+    }
+    if (/\[\d+,\d+\][^\r\n]+\(\d+,\d+\)/.test(orig)) {
+      return {
+        main: { format: 'qrc', text: orig },
+        lrc: orig,
+        translation: trans || null,
+        romanization: roma || null,
+        provider: 'QQ 音乐',
+      };
+    }
+    return {
+      lrc: orig,
+      translation: trans || null,
+      romanization: roma || null,
+      provider: 'QQ 音乐',
+    };
+  }
+
   async function resolveSongNumericId(song) {
     const cached = song && song.data && song.data.songId ? String(song.data.songId).trim() : '';
     if (cached && /^\d+$/.test(cached)) return cached;
@@ -694,9 +936,14 @@ function activate(coda) {
       },
       'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
       'playback.audio@1': {
-        async getAudioSource(song) {
+        async getTrackQualities() {
+          return [
+            { id: 'higher', label: '平台默认流', detail: '公开接口标准音质', badge: '标准流', bitrateKbps: 192, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, _quality) {
           const mid = song && song.id ? String(song.id) : '';
-          if (!mid) return null;
+          if (!mid) return { unavailable: true, reason: 'unavailable', message: 'QQ 音乐缺少有效的曲目 MID' };
           const uin = extractUin(savedCookie);
           const { data } = await postMusicu({
             comm: { uin, format: 'json', ct: 24, cv: 0 },
@@ -707,7 +954,11 @@ function activate(coda) {
           });
           const rd = data && data.req && data.req.data;
           const purl = rd && Array.isArray(rd.midurlinfo) && rd.midurlinfo[0] && rd.midurlinfo[0].purl;
-          if (!purl) return null;
+          if (!purl) {
+            return Number(song && song.fee) === 1
+              ? { unavailable: true, reason: 'vip_required', message: 'QQ 音乐该曲目受会员或版权/DRM 限制，当前公开接口暂无法播放' }
+              : { unavailable: true, reason: 'drm_protected', message: 'QQ 音乐未返回可播放明文音频流（可能受版权或 DRM 保护）' };
+          }
           const sip = (rd && Array.isArray(rd.sip) && rd.sip[0] && String(rd.sip[0]).startsWith('http')) ? rd.sip[0] : 'https://ws.stream.qqmusic.qq.com/';
           return {
             url: String(purl).startsWith('http') ? purl : sip + purl,
@@ -731,6 +982,12 @@ function activate(coda) {
               }
             }
           } catch (_e) {}
+
+          try {
+            const qrcResult = await fetchQrcLyrics(song);
+            if (qrcResult) return qrcResult;
+          } catch (_e) {}
+
           const res = await coda.net.fetch('https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + encodeURIComponent(mid) + '&format=json&nobase64=0', {
             cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 8000,
           });
@@ -738,11 +995,14 @@ function activate(coda) {
           const decodeB64 = (raw) => {
             const s = String(raw || '').trim();
             if (!s) return '';
-            try { return coda.codec.utf8.decode(coda.codec.base64.decode(s)); } catch (_e) { return ''; }
+            try { return decodeQqEntities(coda.codec.utf8.decode(coda.codec.base64.decode(s))); } catch (_e) { return ''; }
           };
           const lrc = decodeB64(data && data.lyric);
           if (!lrc.trim()) return null;
           const trans = decodeB64(data && data.trans);
+          if (!trans.trim() && isQqPureMusic(lrc)) {
+            return { instrumental: true, provider: 'QQ 音乐' };
+          }
           return { lrc, translation: trans.trim() ? trans : null, provider: 'QQ 音乐' };
         },
       },

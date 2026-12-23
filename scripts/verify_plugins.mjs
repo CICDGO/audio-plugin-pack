@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { verifySearchFallback } from './verify_search_fallback.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
@@ -20,7 +21,7 @@ const REQUIRED_CAP_METHODS = {
   'explore@1': ['getHotKeywords'],
   'search@1': ['searchSongs'],
   'catalog@1': ['getPlaylistDetail'],
-  'playback.audio@1': ['getAudioSource'],
+  'playback.audio@1': ['getAudioSource', 'getTrackQualities'],
   'lyrics@1': ['getLyrics'],
   'coda.comments@1': ['getComments'],
   'auth@1': ['restoreSession', 'getProfile', 'getMembership', 'logout'],
@@ -134,6 +135,25 @@ function createSandboxRuntime(manifest) {
       hex: {
         encode: (b) => Buffer.from(b).toString('hex'),
         decode: (s) => new Uint8Array(Buffer.from(String(s || ''), 'hex')),
+      },
+      zlib: {
+        inflate: (b, fmt = 'zlib') => {
+          const buf = Buffer.from(b);
+          const mode = String(fmt || 'zlib').toLowerCase();
+          if (mode === 'gzip') return new Uint8Array(zlib.gunzipSync(buf));
+          if (mode === 'raw') return new Uint8Array(zlib.inflateRawSync(buf));
+          if (mode === 'auto') {
+            try { return new Uint8Array(zlib.unzipSync(buf)); } catch { return new Uint8Array(zlib.inflateRawSync(buf)); }
+          }
+          return new Uint8Array(zlib.inflateSync(buf));
+        },
+        deflate: (b, fmt = 'zlib') => {
+          const buf = Buffer.from(b);
+          const mode = String(fmt || 'zlib').toLowerCase();
+          if (mode === 'gzip') return new Uint8Array(zlib.gzipSync(buf));
+          if (mode === 'raw') return new Uint8Array(zlib.deflateRawSync(buf));
+          return new Uint8Array(zlib.deflateSync(buf));
+        },
       },
     },
     net: {
@@ -276,6 +296,13 @@ function verifyDistSync(pluginDirs) {
     }
     if (entry.version !== manifest.version) {
       errors.push(`${manifest.id} 版本不同步：plugin.json=${manifest.version} vs dist/catalog.json=${entry.version}（请运行 npm run build）`);
+    }
+    const firstSrc = Array.isArray(manifest.sources) ? manifest.sources[0] : null;
+    if (!firstSrc?.profile || !Array.isArray(firstSrc.profile.qualities) || firstSrc.profile.qualities.length === 0) {
+      errors.push(`${manifest.id} 缺少 sources[0].profile.qualities 平台音质声明`);
+    }
+    if (!entry.profile || !Array.isArray(entry.profile.qualities) || entry.profile.qualities.length === 0) {
+      errors.push(`dist/catalog.json 中的 ${manifest.id} 缺少 profile.qualities 声明（请运行 npm run build）`);
     }
     const pkgPath = path.join(DIST_DIR, 'packages', `${manifest.id}.codaplugin`);
     if (!fs.existsSync(pkgPath)) {

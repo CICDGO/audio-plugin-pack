@@ -56,7 +56,17 @@
         "coda.comments@1",
         "auth@1",
         "library@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "higher",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          { "id": "higher", "label": "平台默认流", "detail": "公开接口标准音质", "badge": "标准流", "bitrateKbps": 192, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["m4a", "mp3"] },
+        "lyrics": { "formats": ["ttml", "lrc"], "supportsTranslation": true, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["流行指数", "热歌榜", "新歌榜", "精选歌单"] }
+      }
     }
   ]
 }

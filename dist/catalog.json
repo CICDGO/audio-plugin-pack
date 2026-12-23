@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798018867947,
+  "updatedAt": 1798047472969,
   "plugins": [
     {
       "id": "itunes",
@@ -35,10 +35,61 @@
         "auth@1",
         "library@1"
       ],
+      "profile": {
+        "defaultQuality": "higher",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          {
+            "id": "higher",
+            "label": "官方试听预览",
+            "detail": "256 kbps AAC · 30s 预览",
+            "badge": "预览",
+            "bitrateKbps": 256,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "m4a",
+            "aac"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "ttml"
+          ],
+          "supportsTranslation": true,
+          "supportsRomanization": false,
+          "supportsWordByWord": true,
+          "allowCommunityFallback": false
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "Apple Music 榜单",
+            "精选歌单",
+            "iCloud 资料库"
+          ]
+        }
+      },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "ab310d18197d41ecbfb70e197fa13fdce563e7ad5e2b3194bc807f8506a00c07",
-      "sizeBytes": 18018
+      "sha256": "e2de43d2e8df0fd685f7bf7ae77c5dc0162cf60a3b52751b013cef8a533aa991",
+      "sizeBytes": 18563
     },
     {
       "id": "netease",
@@ -75,10 +126,110 @@
         "auth@1",
         "library@1"
       ],
+      "profile": {
+        "defaultQuality": "lossless",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          {
+            "id": "jymaster",
+            "label": "超清母带",
+            "detail": "24bit / 192kHz",
+            "badge": "Master",
+            "bitrateKbps": 2400,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "hires",
+            "label": "Hi-Res 臻音",
+            "detail": "24bit / 96kHz",
+            "badge": "Hi-Res",
+            "bitrateKbps": 1700,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "lossless",
+            "label": "无损音质",
+            "detail": "FLAC 16bit",
+            "badge": "FLAC",
+            "bitrateKbps": 999,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "exhigh",
+            "label": "极高音质",
+            "detail": "320 kbps",
+            "badge": "320k",
+            "bitrateKbps": 320,
+            "requiresVip": false,
+            "selectable": true
+          },
+          {
+            "id": "higher",
+            "label": "较高音质",
+            "detail": "192 kbps",
+            "badge": "192k",
+            "bitrateKbps": 192,
+            "requiresVip": false,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "标准音质",
+            "detail": "128 kbps",
+            "badge": "128k",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "flac",
+            "mp3",
+            "m4a"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "ttml",
+            "yrc",
+            "lrc"
+          ],
+          "supportsTranslation": true,
+          "supportsRomanization": true,
+          "supportsWordByWord": true,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "热歌榜",
+            "新歌榜",
+            "飙升榜",
+            "精选歌单"
+          ]
+        }
+      },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "678a056185cc24d946d5c2fb030659aad57ff5b68935d3eabb27e023f3b01090",
-      "sizeBytes": 24006
+      "sha256": "ab62790ebdb1cbf0af04ebc668e414b677320b31aa931a8ca8987681de909af5",
+      "sizeBytes": 25471
     },
     {
       "id": "qqmusic",
@@ -115,10 +266,63 @@
         "auth@1",
         "library@1"
       ],
+      "profile": {
+        "defaultQuality": "higher",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          {
+            "id": "higher",
+            "label": "平台默认流",
+            "detail": "公开接口标准音质",
+            "badge": "标准流",
+            "bitrateKbps": 192,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "m4a",
+            "mp3"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "ttml",
+            "lrc"
+          ],
+          "supportsTranslation": true,
+          "supportsRomanization": false,
+          "supportsWordByWord": true,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "流行指数",
+            "热歌榜",
+            "新歌榜",
+            "精选歌单"
+          ]
+        }
+      },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "219113413538f2804a31487c00da6b7b18534da17e4647278d7072342ee9c151",
-      "sizeBytes": 30693
+      "sha256": "733e605fd2ec6efbbfede529814cd89ff174d712b666e0d7c5da9c41b8769485",
+      "sizeBytes": 35520
     },
     {
       "id": "kugou",
@@ -153,10 +357,60 @@
         "auth@1",
         "library@1"
       ],
+      "profile": {
+        "defaultQuality": "standard",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          {
+            "id": "standard",
+            "label": "平台默认流",
+            "detail": "公开播放接口（自动码率）",
+            "badge": "标准流",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "mp3"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "lrc"
+          ],
+          "supportsTranslation": false,
+          "supportsRomanization": false,
+          "supportsWordByWord": false,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "酷狗TOP500",
+            "飙升榜",
+            "精选歌单"
+          ]
+        }
+      },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "9362c5f16a76f8e7f63caffec460773fcd12b48c9070f0e6be47b51224550456",
-      "sizeBytes": 20794
+      "sha256": "81f1375bbe8065d85af86e0ac500b875bdc972f6582376ab2d0784d6056d5827",
+      "sizeBytes": 21503
     },
     {
       "id": "kuwo",
@@ -190,10 +444,69 @@
         "coda.comments@1",
         "auth@1"
       ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          {
+            "id": "exhigh",
+            "label": "高品 MP3",
+            "detail": "320 kbps",
+            "badge": "320k",
+            "bitrateKbps": 320,
+            "requiresVip": false,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "标准 MP3",
+            "detail": "128 kbps",
+            "badge": "128k",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": false,
+          "formats": [
+            "mp3"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "lrc"
+          ],
+          "supportsTranslation": false,
+          "supportsRomanization": false,
+          "supportsWordByWord": false,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "飙升榜",
+            "热歌榜",
+            "精选歌单"
+          ]
+        }
+      },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "ad79901eda77fb4338b13127af005fb717504fb273d011d456338abd69632f8d",
-      "sizeBytes": 34056
+      "sha256": "a42abb5e7792afe41766e63e9aa8d551ae0f46b79b275734b11c51743bbb9599",
+      "sizeBytes": 34800
     },
     {
       "id": "qishui",
@@ -227,10 +540,71 @@
         "coda.comments@1",
         "auth@1"
       ],
+      "profile": {
+        "defaultQuality": "higher",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          {
+            "id": "higher",
+            "label": "高清音频流",
+            "detail": "优先最高可用码率",
+            "badge": "HQ",
+            "bitrateKbps": 256,
+            "requiresVip": false,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "标准音频流",
+            "detail": "基础码率省流播放",
+            "badge": "标准",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "m4a",
+            "aac"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "yrc",
+            "lrc"
+          ],
+          "supportsTranslation": false,
+          "supportsRomanization": false,
+          "supportsWordByWord": true,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "热歌榜",
+            "新歌榜",
+            "潮流歌单"
+          ]
+        }
+      },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "65900b74f1044ebe77be893ec23ba46db393c79c39e6e52fe96074067d9a1054",
-      "sizeBytes": 23807
+      "sha256": "012dc0ab765c6b6f6930fbf7b1aa709d84e661fd63d760dbe2a3f90a96a5a2f3",
+      "sizeBytes": 24791
     },
     {
       "id": "bilibili",
@@ -265,10 +639,75 @@
         "auth@1",
         "library@1"
       ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          {
+            "id": "exhigh",
+            "label": "高码音频流",
+            "detail": "DASH 最高带宽音轨",
+            "badge": "HQ",
+            "bitrateKbps": 320,
+            "requiresVip": false,
+            "selectable": true
+          },
+          {
+            "id": "higher",
+            "label": "均衡音频流",
+            "detail": "DASH 中等带宽音轨",
+            "badge": "192k",
+            "bitrateKbps": 192,
+            "requiresVip": false,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "流畅音频流",
+            "detail": "DASH 基础带宽音轨",
+            "badge": "128k",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": false,
+          "formats": [
+            "m4s",
+            "aac"
+          ]
+        },
+        "lyrics": {
+          "formats": [],
+          "supportsTranslation": false,
+          "supportsRomanization": false,
+          "supportsWordByWord": false,
+          "allowCommunityFallback": false
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "hot"
+          ],
+          "categories": [
+            "音乐区排行",
+            "UP 主投稿",
+            "收藏夹"
+          ]
+        }
+      },
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "b6981171be476ed53e7e85ccd656f2fb296bbf8b8b1cb7fc5d3fc52fbc2ec8ca",
-      "sizeBytes": 18248
+      "sha256": "0617648c235a877c431f45acab6683c40d9b5ca480bebd6f982fc3fc2818550f",
+      "sizeBytes": 19012
     }
   ]
 }

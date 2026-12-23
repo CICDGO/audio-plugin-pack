@@ -51,7 +51,18 @@
         "explore@1",
         "coda.comments@1",
         "auth@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "exhigh", "label": "高品 MP3", "detail": "320 kbps", "badge": "320k", "bitrateKbps": 320, "requiresVip": false, "selectable": true },
+          { "id": "standard", "label": "标准 MP3", "detail": "128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": false, "formats": ["mp3"] },
+        "lyrics": { "formats": ["lrc"], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["飙升榜", "热歌榜", "精选歌单"] }
+      }
     }
   ]
 }

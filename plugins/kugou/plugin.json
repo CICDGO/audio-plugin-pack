@@ -49,7 +49,17 @@
         "explore@1",
         "auth@1",
         "library@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "standard",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          { "id": "standard", "label": "平台默认流", "detail": "公开播放接口（自动码率）", "badge": "标准流", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["mp3"] },
+        "lyrics": { "formats": ["lrc"], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["酷狗TOP500", "飙升榜", "精选歌单"] }
+      }
     }
   ]
 }
