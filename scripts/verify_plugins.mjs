@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { verifySearchFallback } from './verify_search_fallback.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -506,6 +507,7 @@ async function main() {
     }
 
     const caps = srcDef.capabilities;
+    if (id === 'qqmusic') await verifySearchFallback(loadPluginInSandbox(pluginDir, manifest));
     if (caps['library@1']) {
       try {
         await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));
