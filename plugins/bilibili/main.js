@@ -267,27 +267,36 @@ function activate(coda) {
         },
       },
       'playback.audio@1': {
-        async getAudioSource(song) {
+        async getTrackQualities() {
+          return [
+            { id: 'exhigh', label: '高码音频流', detail: 'DASH 最高带宽音轨', badge: 'HQ', bitrateKbps: 320, requiresVip: false, available: true, selectable: true },
+            { id: 'higher', label: '均衡音频流', detail: 'DASH 中等带宽音轨', badge: '192k', bitrateKbps: 192, requiresVip: false, available: true, selectable: true },
+            { id: 'standard', label: '流畅音频流', detail: 'DASH 基础带宽音轨', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, quality) {
           const bvid = song && song.id ? String(song.id) : '';
-          if (!bvid) return null;
+          if (!bvid) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩音乐缺少有效的 BVID' };
           let cid = Number((song.data && song.data.cid) || 0) || 0;
           if (cid <= 0) {
             const { data } = await apiGet('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), undefined, 8000);
             cid = Number((data && data.data && data.data.cid) || 0) || 0;
           }
-          if (cid <= 0) return null;
+          if (cid <= 0) return { unavailable: true, reason: 'unavailable', message: '未能获取该投稿的分 P 音频信息' };
           const { data } = await apiGet('https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(bvid) + '&cid=' + cid + '&fnval=16&fourk=0', undefined, 10000);
-          const arr = data && data.data && data.data.dash && data.data.dash.audio;
-          if (!Array.isArray(arr) || arr.length === 0) return null;
-          let best = arr[0];
-          for (let i = 1; i < arr.length; i++) {
-            if ((Number(arr[i].bandwidth) || 0) > (Number(best.bandwidth) || 0)) best = arr[i];
-          }
-          const url = String(best.baseUrl || best.base_url || '');
-          if (!url) return null;
-          const bw = Number(best.bandwidth || 192000) || 192000;
+          const arr = ((data && data.data && data.data.dash && data.data.dash.audio) || []).slice();
+          if (arr.length === 0) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩未返回可用 DASH 音频流' };
+          arr.sort((a, b) => (Number(a.bandwidth) || 0) - (Number(b.bandwidth) || 0));
+          const q = String(quality || 'exhigh').toLowerCase();
+          let picked;
+          if (q === 'standard') picked = arr[0];
+          else if (q === 'higher' && arr.length >= 2) picked = arr[Math.floor(arr.length / 2)];
+          else picked = arr[arr.length - 1];
+          const url = String(picked.baseUrl || picked.base_url || '');
+          if (!url) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩音频流地址为空' };
+          const bw = Number(picked.bandwidth || 192000) || 192000;
           return {
-            url, quality: bw >= 280000 ? 'exhigh' : 'higher', bitrate: bw,
+            url, quality: bw >= 280000 ? 'exhigh' : bw >= 160000 ? 'higher' : 'standard', bitrate: bw,
             headers: { Referer: BILI_REFERER, 'User-Agent': UA },
             resolvedBy: '哔哩哔哩音乐',
           };

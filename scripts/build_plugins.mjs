@@ -213,6 +213,7 @@ export function buildAllPlugins(baseUrlOverride = '') {
       overseas: Boolean(manifest.overseas),
       authBadges: Array.isArray(manifest.authBadges) ? manifest.authBadges : [],
       capabilities: Array.isArray(firstSource?.requires) ? firstSource.requires : [],
+      profile: firstSource?.profile && typeof firstSource.profile === 'object' ? firstSource.profile : undefined,
       iconUrl: relIconUrl ? (baseUrl ? `${baseUrl}/${relIconUrl}` : relIconUrl) : '',
       url: baseUrl ? `${baseUrl}/${relPkgUrl}` : relPkgUrl,
       sha256,

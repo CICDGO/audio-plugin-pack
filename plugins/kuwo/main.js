@@ -303,13 +303,34 @@ function activate(coda) {
         },
       },
       'playback.audio@1': {
-        async getAudioSource(song) {
+        async getTrackQualities() {
+          return [
+            { id: 'exhigh', label: '高品 MP3', detail: '320 kbps', badge: '320k', bitrateKbps: 320, requiresVip: false, available: true, selectable: true },
+            { id: 'standard', label: '标准 MP3', detail: '128 kbps', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, quality) {
           const id = String((song && song.id) || '').replace(/^MUSIC_/, '');
-          if (!id) return null;
-          const data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3');
-          const url = String((data && data.url) || '');
-          if (!url.startsWith('http')) return null;
-          return { url, quality: 'standard', bitrate: 128000, isTrial: false, resolvedBy: '酷我音乐' };
+          if (!id) return { unavailable: true, reason: 'unavailable', message: '酷我音乐缺少有效的曲目 RID' };
+          const wantHigh = String(quality || '').toLowerCase() === 'exhigh';
+          const brParam = wantHigh ? '&br=320kmp3' : '&br=128kmp3';
+          let data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3' + brParam);
+          let url = String((data && data.url) || '');
+          if (!url.startsWith('http') && wantHigh) {
+            data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3');
+            url = String((data && data.url) || '');
+          }
+          if (!url.startsWith('http')) {
+            return { unavailable: true, reason: 'copyright_restricted', message: '酷我音乐该曲目受版权或会员限制，暂无法播放' };
+          }
+          const resolvedHigh = wantHigh && brParam.includes('320') && String(url).includes('320');
+          return {
+            url,
+            quality: resolvedHigh ? 'exhigh' : 'standard',
+            bitrate: resolvedHigh ? 320000 : 128000,
+            isTrial: false,
+            resolvedBy: '酷我音乐',
+          };
         },
       },
       'lyrics@1': {

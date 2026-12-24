@@ -5,9 +5,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { verifySearchFallback } from './verify_search_fallback.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
+import { verifyNeteaseLibrary } from './verify_netease_library.mjs';
+import { verifyPlaybackSessions } from './verify_playback_sessions.mjs';
+import { verifyVipPlayback } from './verify_vip_playback.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,7 +24,7 @@ const REQUIRED_CAP_METHODS = {
   'explore@1': ['getHotKeywords'],
   'search@1': ['searchSongs'],
   'catalog@1': ['getPlaylistDetail'],
-  'playback.audio@1': ['getAudioSource'],
+  'playback.audio@1': ['getAudioSource', 'getTrackQualities'],
   'lyrics@1': ['getLyrics'],
   'coda.comments@1': ['getComments'],
   'auth@1': ['restoreSession', 'getProfile', 'getMembership', 'logout'],
@@ -134,6 +138,25 @@ function createSandboxRuntime(manifest) {
       hex: {
         encode: (b) => Buffer.from(b).toString('hex'),
         decode: (s) => new Uint8Array(Buffer.from(String(s || ''), 'hex')),
+      },
+      zlib: {
+        inflate: (b, fmt = 'zlib') => {
+          const buf = Buffer.from(b);
+          const mode = String(fmt || 'zlib').toLowerCase();
+          if (mode === 'gzip') return new Uint8Array(zlib.gunzipSync(buf));
+          if (mode === 'raw') return new Uint8Array(zlib.inflateRawSync(buf));
+          if (mode === 'auto') {
+            try { return new Uint8Array(zlib.unzipSync(buf)); } catch { return new Uint8Array(zlib.inflateRawSync(buf)); }
+          }
+          return new Uint8Array(zlib.inflateSync(buf));
+        },
+        deflate: (b, fmt = 'zlib') => {
+          const buf = Buffer.from(b);
+          const mode = String(fmt || 'zlib').toLowerCase();
+          if (mode === 'gzip') return new Uint8Array(zlib.gzipSync(buf));
+          if (mode === 'raw') return new Uint8Array(zlib.deflateRawSync(buf));
+          return new Uint8Array(zlib.deflateSync(buf));
+        },
       },
     },
     net: {
@@ -276,6 +299,13 @@ function verifyDistSync(pluginDirs) {
     }
     if (entry.version !== manifest.version) {
       errors.push(`${manifest.id} 版本不同步：plugin.json=${manifest.version} vs dist/catalog.json=${entry.version}（请运行 npm run build）`);
+    }
+    const firstSrc = Array.isArray(manifest.sources) ? manifest.sources[0] : null;
+    if (!firstSrc?.profile || !Array.isArray(firstSrc.profile.qualities) || firstSrc.profile.qualities.length === 0) {
+      errors.push(`${manifest.id} 缺少 sources[0].profile.qualities 平台音质声明`);
+    }
+    if (!entry.profile || !Array.isArray(entry.profile.qualities) || entry.profile.qualities.length === 0) {
+      errors.push(`dist/catalog.json 中的 ${manifest.id} 缺少 profile.qualities 声明（请运行 npm run build）`);
     }
     const pkgPath = path.join(DIST_DIR, 'packages', `${manifest.id}.codaplugin`);
     if (!fs.existsSync(pkgPath)) {
@@ -435,7 +465,7 @@ async function runAuthSmoke(id, caps, cookie) {
   auth.restoreSession({ cookie });
   const prof = await auth.getProfile({ cookie });
   const summary = {
-    nick: prof?.nickname || '(无昵称)',
+    hasNickname: Boolean(prof?.nickname),
     hasRealId: Boolean(prof?.id && String(prof.id) !== '0'),
     hasAvatar: Boolean(prof?.avatarUrl),
     playlists: null,
@@ -513,9 +543,18 @@ async function main() {
 
     const caps = srcDef.capabilities;
     if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
+    if (id === 'kugou' || id === 'qqmusic') {
+      try {
+        await verifyVipPlayback(id, () => loadPluginInSandbox(pluginDir, manifest));
+        await verifyPlaybackSessions(id, () => loadPluginInSandbox(pluginDir, manifest));
+      } catch (err) {
+        errors.push(`${id}: VIP 鉴权播放离线测试失败 ${err.message}`);
+      }
+    }
     if (caps['library@1']) {
       try {
         await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));
+        if (id === 'netease') await verifyNeteaseLibrary(loadPluginInSandbox(pluginDir, manifest));
       } catch (err) {
         errors.push(`${id}: 歌单摘要离线测试失败 ${err.message}`);
       }

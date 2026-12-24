@@ -462,16 +462,23 @@ function activate(coda) {
         },
       },
       'playback.audio@1': {
-        async getAudioSource(song) {
+        async getTrackQualities() {
+          return [
+            { id: 'higher', label: '官方试听预览', detail: '256 kbps AAC · 30s 预览', badge: '预览', bitrateKbps: 256, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, _quality) {
           const direct = song && song.data && song.data.previewUrl;
           if (direct && String(direct).startsWith('http')) {
             return { url: direct, quality: 'higher', bitrate: 256000, isTrial: true, resolvedBy: 'Apple Music' };
           }
           const id = song && song.id ? String(song.id) : '';
-          if (!id) return null;
+          if (!id) return { unavailable: true, reason: 'unavailable', message: 'Apple Music 缺少有效的曲目 ID' };
           const res = await coda.net.fetch('https://itunes.apple.com/lookup?id=' + encodeURIComponent(id) + '&country=HK', { cookies: false, timeout: 8000 });
           const first = (((await res.json()).results) || [])[0];
-          if (!first || !first.previewUrl) return null;
+          if (!first || !first.previewUrl) {
+            return { unavailable: true, reason: 'copyright_restricted', message: 'Apple Music 当前区域未提供该曲目的试听预览流' };
+          }
           return { url: first.previewUrl, quality: 'higher', bitrate: 256000, isTrial: true, resolvedBy: 'Apple Music' };
         },
       },
