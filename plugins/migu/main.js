@@ -161,114 +161,100 @@ function activate(coda) {
     return (data && Array.isArray(data.resource) && data.resource[0]) || null;
   }
 
-  async function searchAll(keyword, switchObj, limit, offset) {
-    const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
-    const pn = Math.floor(Math.max(Number(offset) || 0, 0) / ps) + 1;
-    const url = 'https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text='
-      + encodeURIComponent(String(keyword || ''))
-      + '&pageNo=' + pn
-      + '&pageSize=' + ps
-      + '&searchSwitch=' + encodeURIComponent(JSON.stringify(switchObj));
-    return await fetchJson(url, { timeout: 6000 });
+  const searchOrigins = ['https://pd.musicapp.migu.cn', 'https://app.c.nf.migu.cn', 'https://c.musicapp.migu.cn'];
+
+  async function publicMetadata(url, timeout) {
+    const headers = { 'User-Agent': UA, Referer: 'https://music.migu.cn/' };
+    const response = await coda.net.fetch(url, { cookies: false, headers, timeout });
+    if (response.ok === false) throw new Error('HTTP ' + response.status);
+    return response.json();
+  }
+
+  async function searchAll(keyword, type, limit, offset = 0, deadline = Date.now() + 2750) {
+    const page = Math.floor(Math.max(Number(offset) || 0, 0) / limit) + 1;
+    const path = '/MIGUM3.0/v1.0/content/search_all.do?text=' + encodeURIComponent(String(keyword || ''))
+      + '&pageNo=' + page + '&pageSize=' + limit
+      + '&searchSwitch=' + encodeURIComponent(JSON.stringify({ [type]: 1 }));
+    const key = (type === 'songlist' ? 'songList' : type) + 'ResultData';
+    for (const origin of searchOrigins) {
+      const remaining = deadline - Date.now();
+      if (remaining < 100) break;
+      try {
+        const data = await publicMetadata(origin + path, Math.min(remaining, 1450));
+        const section = data && data[key];
+        if (!section || (data.code != null && Number(data.code) !== 0)) continue;
+        // 上游命中数为零时可能省略 result；合法空页应直接返回，不能再用其他内容补齐。
+        if (Array.isArray(section.result)) return section;
+        if (section.totalCount === 0 || section.totalCount === '0') return { result: [], totalCount: 0 };
+      } catch (_e) { /* 仅在剩余预算内重试同一查询。 */ }
+    }
+    throw new Error('咪咕搜索暂不可用，请稍后重试');
+  }
+
+  function namedRows(rows, count) {
+    return rows.filter((row) => row && String(row.id || '').trim() && String(row.name || '').trim()).slice(0, count);
   }
 
   async function searchSongs(keyword, limit, offset) {
     const ps = Math.min(Math.max(Number(limit) || 20, 1), 30);
-    const data = await searchAll(keyword, { song: 1 }, ps, offset);
-    const rows = (data && data.songResultData && data.songResultData.result) || [];
-    const items = rows.map(parseMiguSong).filter(Boolean).slice(0, ps);
-    return { items, total: Number((data && data.songResultData && data.songResultData.totalCount) || items.length) || items.length, hasMore: false };
+    const { result, totalCount } = await searchAll(keyword, 'song', ps, offset);
+    const items = result.map(parseMiguSong).filter(Boolean).slice(0, ps);
+    return { items, total: Number(totalCount) || items.length, hasMore: false };
   }
 
-  async function searchArtists(keyword, limit) {
-    const lim = Math.min(Math.max(Number(limit) || 12, 1), 15);
-    const data = await searchAll(keyword, { singer: 1 }, lim, 0);
-    const rawList = (data && data.singerResultData && data.singerResultData.result) || [];
-    const candidates = rawList.filter((x) => x && x.id && x.name).slice(0, Math.min(lim, 6));
-    const enriched = await Promise.all(candidates.map(async (row) => {
+  async function searchArtists(keyword, limit, offset) {
+    const ps = Math.min(Math.max(Number(limit) || 12, 1), 15);
+    const deadline = Date.now() + 2750;
+    const { result } = await searchAll(keyword, 'singer', ps, offset, deadline - 550);
+    const candidates = namedRows(result, ps)
+      .filter((row, i, rows) => rows.findIndex((item) => String(item.id) === String(row.id)) === i)
+      .slice(0, 6);
+    const items = await Promise.all(candidates.map(async (row) => {
       const id = String(row.id).trim();
-      const name = String(row.name || '').trim();
+      const name = String(row.name).trim();
       let avatar = pickImgUrl(row.imgItems) || normalizeUrl(row.artistPicM || row.artistPicL || '');
-      if (!avatar) {
-        try {
-          const info = await fetchJson(
-            'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId='
-              + encodeURIComponent(id) + '&resourceType=2002',
-            { timeout: 2400 }
-          );
-          const r0 = (info && Array.isArray(info.resource) && info.resource[0]) || {};
-          avatar = pickImgUrl(r0.imgs) || pickImgUrl(r0.miguSingerPicItems) || '';
-        } catch (_e) {}
+      const remaining = deadline - Date.now();
+      if (!avatar && remaining >= 100) {
+        const url = 'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?resourceId='
+          + encodeURIComponent(id) + '&resourceType=2002';
+        const info = await publicMetadata(url, Math.min(remaining, 2400)).catch(() => null);
+        const singer = (info && Array.isArray(info.resource) && info.resource[0]) || {};
+        avatar = pickImgUrl(singer.imgs) || pickImgUrl(singer.miguSingerPicItems);
       }
-      return {
-        id,
-        sourceId: 'migu',
-        sourceName: '咪咕音乐',
-        name,
-        avatarUrl: avatar,
-        coverUrl: avatar,
-      };
+      return { id, sourceId: 'migu', sourceName: '咪咕音乐', name, avatarUrl: avatar, coverUrl: avatar };
     }));
-    const seen = {};
-    const items = [];
-    for (let i = 0; i < enriched.length; i++) {
-      const a = enriched[i];
-      if (!a || !a.id || !a.name || seen[a.id]) continue;
-      seen[a.id] = true;
-      items.push(a);
-    }
     return { items, total: items.length, hasMore: false };
   }
 
   async function searchAlbums(keyword, limit, offset) {
     const ps = Math.min(Math.max(Number(limit) || 15, 1), 25);
-    const data = await searchAll(keyword, { album: 1 }, ps, offset);
-    const rows = (data && data.albumResultData && data.albumResultData.result) || [];
-    const items = rows.map((al) => {
-      const id = String(al.id || '').trim();
-      const name = String(al.name || '').trim();
-      if (!id || !name) return null;
-      const singerList = Array.isArray(al.singers) ? al.singers : [];
-      const artistName = String(al.singer || singerList.map((s) => s && s.name).filter(Boolean).join(' / ') || '未知歌手').trim();
-      const artistId = String((singerList[0] && singerList[0].id) || '').trim();
-      const coverUrl = pickImgUrl(al.imgItems) || normalizeUrl(al.img || '');
+    const { result } = await searchAll(keyword, 'album', ps, offset);
+    const items = namedRows(result, ps).map((al) => {
+      const name = String(al.name).trim();
+      const singers = Array.isArray(al.singers) ? al.singers : [];
+      const artistName = String(al.singer || singers.map((s) => s && s.name).filter(Boolean).join(' / ') || '未知歌手').trim();
       return {
-        id,
-        sourceId: 'migu',
-        sourceName: '咪咕音乐',
-        title: name,
-        name,
-        artistId,
-        artistName,
-        artists: [artistName],
-        coverUrl,
+        id: String(al.id).trim(), sourceId: 'migu', sourceName: '咪咕音乐', title: name, name,
+        artistId: String((singers[0] && singers[0].id) || '').trim(), artistName, artists: [artistName],
+        coverUrl: pickImgUrl(al.imgItems) || normalizeUrl(al.img || ''),
         publishDate: String(al.publishDate || '').slice(0, 10),
         trackCount: Number(al.totalCount || 0) || 0,
       };
-    }).filter(Boolean).slice(0, ps);
+    });
     return { items, total: items.length, hasMore: false };
   }
 
   async function searchPlaylists(keyword, limit, offset) {
     const ps = Math.min(Math.max(Number(limit) || 15, 1), 25);
-    const data = await searchAll(keyword, { songlist: 1 }, ps, offset);
-    const rows = (data && data.songListResultData && data.songListResultData.result) || [];
-    const items = rows.map((pl) => {
-      const id = String(pl.id || '').trim();
-      const name = String(pl.name || '').trim();
-      if (!id || !name) return null;
+    const { result } = await searchAll(keyword, 'songlist', ps, offset);
+    const items = namedRows(result, ps).map((pl) => {
+      const name = String(pl.name).trim();
       return {
-        id,
-        sourceId: 'migu',
-        sourceName: '咪咕音乐',
-        name,
-        title: name,
-        coverUrl: normalizeUrl(pl.musicListPicUrl || ''),
-        creatorName: String(pl.userName || '咪咕精选'),
-        trackCount: Number(pl.musicNum || 0) || 0,
-        playCount: parsePlayCount(pl.playNum),
+        id: String(pl.id).trim(), sourceId: 'migu', sourceName: '咪咕音乐', name, title: name,
+        coverUrl: normalizeUrl(pl.musicListPicUrl || ''), creatorName: String(pl.userName || '咪咕精选'),
+        trackCount: Number(pl.musicNum || 0) || 0, playCount: parsePlayCount(pl.playNum),
       };
-    }).filter(Boolean).slice(0, ps);
+    });
     return { items, total: items.length, hasMore: false };
   }
 
