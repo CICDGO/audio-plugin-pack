@@ -6,6 +6,29 @@ const DESKTOP_APPVER = '3.0.18.203152';
 const DESKTOP_OSVER = 'Microsoft-Windows-10-Professional-build-19045-64bit';
 const EAPI_KEY = 'e82ckenh8dichen8';
 
+// 档位从低到高排列，曲目上限和当前账号允许的播放上限分别判断。
+const AUDIO_LEVELS = [
+  { id: 'standard', label: '标准音质', badge: '128k', bitrateKbps: 128 },
+  { id: 'higher', label: '较高音质', badge: '192k', bitrateKbps: 192 },
+  { id: 'exhigh', label: '极高音质', badge: '320k', bitrateKbps: 320 },
+  { id: 'lossless', label: '无损音质', badge: 'FLAC', bitrateKbps: 999, requiresVip: true },
+  { id: 'hires', label: 'Hi-Res 臻音', badge: 'Hi-Res', requiresVip: true },
+  { id: 'jymaster', label: '超清母带', badge: 'Master', requiresVip: true },
+];
+
+function audioOptions(privilege, loggedIn) {
+  const max = privilege.playMaxBrLevel || privilege.maxBrLevel;
+  const limit = AUDIO_LEVELS.findIndex((tier) => tier.id === max);
+  const allowed = AUDIO_LEVELS.findIndex((tier) => tier.id === privilege.plLevel);
+  const blocked = Number(privilege.st) < 0 || privilege.plLevel === 'none' || privilege.pl === 0;
+  return AUDIO_LEVELS.filter((_, i) => limit < 0 || i <= limit).map((tier, i) => {
+    const restricted = blocked || (allowed >= 0 && i > allowed);
+    const available = !restricted;
+    const reason = blocked ? '暂无播放权限' : loggedIn ? '当前账号无此权限' : '需登录授权';
+    return { ...tier, available, selectable: available, reason: restricted ? reason : undefined };
+  }).reverse();
+}
+
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
@@ -91,6 +114,7 @@ function parseTrack(item) {
     albumId,
     albumName,
     durationMs: dur,
+    fee: Number(item.fee || 0),
     coverUrl: neteaseCover(pic),
   };
 }
@@ -459,6 +483,69 @@ function activate(coda) {
     return { items, total: items.length, hasMore: false };
   }
 
+  async function loadPlaylistTracks(id, expected) {
+    const data = await apiGetJson('https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id)).catch(() => null);
+    let node = data && (data.result || data.playlist);
+    const tracks = new Map();
+    const order = new Set();
+    function addTracks(rows) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const song = parseTrack(row);
+        if (song) tracks.set(song.id, song);
+      }
+    }
+    function addIds(rows) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const key = String((row && row.id) || row || '');
+        if (/^[1-9]\d*$/.test(key)) order.add(key);
+      }
+    }
+    if (node) {
+      addTracks(node.tracks);
+      addIds(node.trackIds);
+    }
+    // 旧版详情有时只有首屏曲目，改用包含完整曲目索引的详情补齐。
+    const total = Number(node && node.trackCount) || Number(expected) || 0;
+    if (!node || Math.max(tracks.size, order.size) < total) {
+      const page = await apiPostFormJson('https://music.163.com/api/v6/playlist/detail', {
+        id, n: '1000', s: '0',
+      }).catch(() => null);
+      const full = page && (page.playlist || page.result);
+      if (full) {
+        node = full;
+        addTracks(full.tracks);
+        if (Array.isArray(full.trackIds) && full.trackIds.length > order.size) {
+          order.clear();
+          addIds(full.trackIds);
+        }
+      }
+    }
+    if (!node) return null;
+    for (const key of tracks.keys()) order.add(key);
+    const ids = Array.from(order);
+    const missing = ids.filter((key) => !tracks.has(key));
+    // 每次仅补缺失元数据，限制并发。按歌单次序重排，保留成功批次和可读取的曲目。
+    async function loadBatch(batch) {
+      const result = await apiPostFormJson('https://music.163.com/api/v3/song/detail', {
+        c: JSON.stringify(batch.map((key) => ({ id: Number(key) }))),
+        ids: JSON.stringify(batch.map(Number)),
+      }).catch(() => null);
+      if (result) addTracks(result.songs);
+    }
+    const batchSize = 200;
+    for (let i = 0; i < missing.length; i += batchSize * 2) {
+      const page = missing.slice(i, i + batchSize * 2);
+      const jobs = [loadBatch(page.slice(0, batchSize))];
+      if (page.length > batchSize) jobs.push(loadBatch(page.slice(batchSize)));
+      await Promise.all(jobs);
+    }
+    return {
+      node,
+      tracks: ids.map((key) => tracks.get(key)).filter(Boolean),
+      trackCount: Number(node.trackCount) || total || ids.length,
+    };
+  }
+
   async function getPlaylistDetail(entity) {
     const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
     if (!id) return null;
@@ -477,15 +564,9 @@ function activate(coda) {
         songs: tracks,
       };
     }
-    const data = await apiGetJson('https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id));
-    const node = (data && (data.result || data.playlist)) || null;
-    if (!node) return null;
-    const rawTracks = Array.isArray(node.tracks) ? node.tracks : [];
-    const tracks = [];
-    for (let i = 0; i < Math.min(rawTracks.length, 150); i++) {
-      const t = parseTrack(rawTracks[i]);
-      if (t) tracks.push(t);
-    }
+    const result = await loadPlaylistTracks(id, entity && entity.trackCount);
+    if (!result) return null;
+    const { node, tracks, trackCount } = result;
     return {
       id,
       sourceId: 'netease',
@@ -493,7 +574,7 @@ function activate(coda) {
       name: String(node.name || '歌单'),
       coverUrl: neteaseCover(node.coverImgUrl || ''),
       description: String(node.description || ''),
-      trackCount: Number(node.trackCount || tracks.length) || tracks.length,
+      trackCount,
       tracks,
       songs: tracks,
     };
@@ -656,23 +737,38 @@ function activate(coda) {
         searchPlaylists: (kw, limit, offset) => searchCatalog(kw, 'playlists', limit, offset),
       },
       'playback.audio@1': {
+        async getTrackQualities(song) {
+          const id = String((song && song.id) || '').trim();
+          if (!/^[1-9]\d*$/.test(id)) return [];
+          const data = await apiPostFormJson('https://music.163.com/api/v3/song/detail', {
+            c: JSON.stringify([{ id: Number(id) }]), ids: JSON.stringify([Number(id)]),
+          }, undefined, 1800).catch(() => null);
+          const rows = data && Array.isArray(data.privileges) ? data.privileges : [];
+          const privilege = rows.find((row) => row && String(row.id) === id);
+          return audioOptions(privilege || {}, hasLogin());
+        },
         async getAudioSource(song, quality) {
           const id = song && song.id ? String(song.id) : '';
-          if (!id) return null;
-          const map = { jymaster: 'hires', hires: 'hires', lossless: 'lossless', exhigh: 'exhigh', higher: 'higher' };
-          const level = map[quality] || 'standard';
+          if (!id) return { unavailable: true, reason: 'unavailable', message: '网易云音乐缺少有效的曲目 ID' };
+          const level = AUDIO_LEVELS.some((tier) => tier.id === quality) ? quality : 'standard';
           const data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
             ids: '[' + id + ']',
             level,
-            encodeType: 'mp3',
+            encodeType: ['jymaster', 'hires', 'lossless'].includes(level) ? 'flac' : 'mp3',
           });
           const item = data && Array.isArray(data.data) ? data.data[0] : null;
           const rawUrl = item && item.url ? String(item.url) : '';
-          if (!rawUrl) return null;
+          if (!rawUrl) {
+            const fee = Number((item && item.fee) ?? (song && song.fee) ?? 0);
+            return fee === 1
+              ? { unavailable: true, reason: 'vip_required', message: '网易云音乐该曲目需要黑胶 VIP 或购买专辑，暂无法播放' }
+              : { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐该曲目暂无版权或不可播放' };
+          }
           const br = Number(item.br || 128000) || 128000;
-          const actualLevel = item.level || (br >= 700000 ? 'lossless' : br >= 300000 ? 'exhigh' : 'standard');
+          const actualLevel = item.level || (String(item.type).toLowerCase() === 'flac' || br >= 700000
+            ? 'lossless' : br >= 300000 ? 'exhigh' : br >= 192000 ? 'higher' : 'standard');
           const returnedMs = Number(item.time || 0) || 0;
-          const isTrial = Boolean(item.freeTrialInfo) || (returnedMs > 0 && returnedMs <= 65000);
+          const isTrial = Boolean(item.freeTrialInfo) || (returnedMs > 0 && returnedMs <= 65000 && song.durationMs > 90000);
           return {
             url: normalizeUrl(rawUrl),
             quality: actualLevel,
@@ -701,12 +797,43 @@ function activate(coda) {
               }
             }
           } catch (_e) {}
-          const data = await apiGetJson('https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=1&tv=1&yv=1&rv=1', undefined, 8000);
-          const yrc = String((data && data.yrc && data.yrc.lyric) || '');
-          const lrc = String((data && data.lrc && data.lrc.lyric) || '');
+          const decodeEntities = (raw) => {
+            const s = String(raw || '');
+            if (s.indexOf('&') < 0) return s;
+            return s
+              .replace(/&nbsp;/gi, ' ')
+              .replace(/&apos;/gi, "'")
+              .replace(/&#39;/g, "'")
+              .replace(/&quot;/gi, '"')
+              .replace(/&lt;/gi, '<')
+              .replace(/&gt;/gi, '>')
+              .replace(/&amp;/gi, '&');
+          };
+          const isPureMusicText = (raw) => {
+            const lines = String(raw || '')
+              .split(/\r?\n/)
+              .map((l) => l.replace(/^\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/g, '').replace(/^\[\d+,\d+\]/, '').trim())
+              .filter(Boolean);
+            return lines.length > 0 && lines.every((l) => /^(纯音乐\s*[，,。!！\s]*请欣赏[。!！]*|此歌曲为没有填词的纯音乐.*|没有填词的纯音乐.*)$/.test(l));
+          };
+          const data = await apiGetJson(
+            'https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=-1&kv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1',
+            undefined,
+            8000
+          );
+          if (data && data.nolyric === true) {
+            return { instrumental: true, provider: '网易云音乐' };
+          }
+          const yrc = decodeEntities((data && data.yrc && data.yrc.lyric) || '');
+          const lrc = decodeEntities((data && data.lrc && data.lrc.lyric) || '');
           if (!yrc.trim() && !lrc.trim()) return null;
-          const translation = (data && data.ytlrc && data.ytlrc.lyric) || (data && data.tlyric && data.tlyric.lyric) || null;
-          const romanization = (data && data.yromalrc && data.yromalrc.lyric) || (data && data.romalrc && data.romalrc.lyric) || null;
+          const rawTrans = (data && data.ytlrc && data.ytlrc.lyric) || (data && data.tlyric && data.tlyric.lyric) || '';
+          const rawRoma = (data && data.yromalrc && data.yromalrc.lyric) || (data && data.romalrc && data.romalrc.lyric) || '';
+          const translation = rawTrans.trim() ? decodeEntities(rawTrans) : null;
+          const romanization = rawRoma.trim() ? decodeEntities(rawRoma) : null;
+          if (!translation && isPureMusicText(yrc.trim() || lrc)) {
+            return { instrumental: true, provider: '网易云音乐' };
+          }
           if (yrc.trim()) {
             return {
               main: { format: 'yrc', text: yrc },
@@ -860,18 +987,16 @@ function activate(coda) {
               groupName: isSubscribed ? '收藏的歌单' : '创建的歌单',
               groupOrder: isSubscribed ? 20 : 10,
               isSubscribed,
+              isLikedPlaylist: !isSubscribed && Number(pl.specialType) === 5,
             };
           });
         },
         async getUserLibrary() {
-          const playlists = await library.getUserPlaylists().catch(() => []);
-          let likedSongs = [];
-          if (playlists[0] && playlists[0].id) {
-            const firstDetail = await getPlaylistDetail(playlists[0].id).catch(() => null);
-            if (firstDetail && Array.isArray(firstDetail.tracks)) {
-              likedSongs = firstDetail.tracks.slice(0, 100);
-            }
-          }
+          const playlists = await library.getUserPlaylists();
+          const liked = playlists.find((pl) => pl.isLikedPlaylist)
+            || playlists.find((pl) => !pl.isSubscribed && /(^我喜欢$|喜欢的音乐$)/.test(pl.name));
+          const detail = liked && liked.id ? await getPlaylistDetail(liked) : null;
+          const likedSongs = detail ? detail.tracks : [];
           return {
             sourceId: 'netease',
             playlists,

@@ -5,7 +5,7 @@
     "zh-Hans": "网易云音乐",
     "en": "NetEase Cloud Music"
   },
-  "version": "1.0.2",
+  "version": "1.0.4",
   "author": "Community Contributors",
   "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
   "brandColor": "#E60026",
@@ -47,7 +47,22 @@
         "coda.comments@1",
         "auth@1",
         "library@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "lossless",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "jymaster", "label": "超清母带", "detail": "24bit / 192kHz", "badge": "Master", "bitrateKbps": 2400, "requiresVip": true, "selectable": true },
+          { "id": "hires", "label": "Hi-Res 臻音", "detail": "24bit / 96kHz", "badge": "Hi-Res", "bitrateKbps": 1700, "requiresVip": true, "selectable": true },
+          { "id": "lossless", "label": "无损音质", "detail": "FLAC 16bit", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
+          { "id": "exhigh", "label": "极高音质", "detail": "320 kbps", "badge": "320k", "bitrateKbps": 320, "requiresVip": false, "selectable": true },
+          { "id": "higher", "label": "较高音质", "detail": "192 kbps", "badge": "192k", "bitrateKbps": 192, "requiresVip": false, "selectable": true },
+          { "id": "standard", "label": "标准音质", "detail": "128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3", "m4a"] },
+        "lyrics": { "formats": ["ttml", "yrc", "lrc"], "supportsTranslation": true, "supportsRomanization": true, "supportsWordByWord": true, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["热歌榜", "新歌榜", "飙升榜", "精选歌单"] }
+      }
     }
   ]
 }

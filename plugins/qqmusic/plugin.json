@@ -5,9 +5,9 @@
     "zh-Hans": "QQ 音乐",
     "en": "QQ Music"
   },
-  "version": "1.1.5",
+  "version": "1.1.7",
   "author": "Community Contributors",
-  "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
+  "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
   "brandColor": "#22C55E",
   "order": 20,
   "overseas": false,
@@ -56,7 +56,19 @@
         "coda.comments@1",
         "auth@1",
         "library@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "lossless", "label": "无损音质", "detail": "FLAC 16bit（登录 VIP）", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
+          { "id": "exhigh", "label": "极高音质", "detail": "320 kbps（登录可用）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
+          { "id": "standard", "label": "标准音质", "detail": "128 kbps / M4A", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3", "m4a"] },
+        "lyrics": { "formats": ["ttml", "qrc", "lrc"], "supportsTranslation": true, "supportsRomanization": true, "supportsWordByWord": true, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["流行指数", "热歌榜", "新歌榜", "精选歌单"] }
+      }
     }
   ]
 }

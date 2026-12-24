@@ -242,39 +242,79 @@ function activate(coda) {
         },
       },
       'playback.audio@1': {
-        async getAudioSource(song) {
+        async getTrackQualities() {
+          return [
+            { id: 'higher', label: '高清音频流', detail: '优先最高可用码率', badge: 'HQ', bitrateKbps: 256, requiresVip: false, available: true, selectable: true },
+            { id: 'standard', label: '标准音频流', detail: '基础码率省流播放', badge: '标准', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, quality) {
           const id = song && song.id ? String(song.id) : '';
-          if (!id) return null;
+          if (!id) return { unavailable: true, reason: 'unavailable', message: '汽水音乐缺少有效的曲目 ID' };
           const seo = await fetchSeoTrack(id);
           const vodUrl = seo && seo.track_player && seo.track_player.url_player_info;
-          if (!vodUrl || !String(vodUrl).startsWith('http')) return null;
-          const vod = await (await coda.net.fetch(vodUrl, { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 })).json();
-          const plist = (vod && vod.Result && vod.Result.Data && vod.Result.Data.PlayInfoList) || [];
-          let best = null;
-          for (let i = 0; i < plist.length; i++) {
-            const p = plist[i];
-            if (!p || !String(p.MainPlayUrl || '').startsWith('http')) continue;
-            if (!best || (Number(p.Bitrate) || 0) > (Number(best.Bitrate) || 0)) best = p;
+          if (!vodUrl || !String(vodUrl).startsWith('http')) {
+            return { unavailable: true, reason: 'copyright_restricted', message: '汽水音乐该曲目暂未开放公开播放流' };
           }
-          if (!best) return null;
-          const br = Number(best.Bitrate || 128000) || 128000;
-          const vodDurS = Number(best.Duration || 0) || 0;
+          const vod = await (await coda.net.fetch(vodUrl, { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 })).json();
+          const plist = ((vod && vod.Result && vod.Result.Data && vod.Result.Data.PlayInfoList) || []).filter(
+            (p) => p && String(p.MainPlayUrl || '').startsWith('http')
+          );
+          if (plist.length === 0) {
+            return { unavailable: true, reason: 'unavailable', message: '汽水音乐未返回可用音频流' };
+          }
+          plist.sort((a, b) => (Number(a.Bitrate) || 0) - (Number(b.Bitrate) || 0));
+          const wantStandard = String(quality || '').toLowerCase() === 'standard';
+          const picked = wantStandard ? plist[0] : plist[plist.length - 1];
+          const br = Number(picked.Bitrate || 128000) || 128000;
+          const vodDurS = Number(picked.Duration || 0) || 0;
           const songDur = Number(song.durationMs || 0) || 0;
           const isTrial = vodDurS > 0 && vodDurS <= 45 && songDur > 90000;
-          return { url: best.MainPlayUrl, quality: br >= 250000 ? 'higher' : 'standard', bitrate: br, isTrial, resolvedBy: '汽水音乐' };
+          return {
+            url: picked.MainPlayUrl,
+            quality: br >= 200000 ? 'higher' : 'standard',
+            bitrate: br,
+            isTrial,
+            resolvedBy: '汽水音乐',
+          };
         },
       },
       'lyrics@1': {
         async getLyrics(song) {
-          const id = song && song.id ? String(song.id) : '';
+          const id = song && song.id ? String(song.id).trim() : '';
           if (!id) return null;
           const seo = await fetchSeoTrack(id);
-          const content = String((seo && seo.lyric && seo.lyric.content) || '');
+          const lyricObj = (seo && seo.lyric) || {};
+          const content = String(lyricObj.content || '');
           if (!content.trim()) return null;
-          if (content.indexOf('<') >= 0 && content.indexOf('[') >= 0) {
-            return { yrc: content, lrc: content, provider: '汽水音乐' };
+          const transMap = lyricObj.translations && typeof lyricObj.translations === 'object' ? lyricObj.translations : null;
+          let translation = '';
+          if (transMap) {
+            if (typeof transMap.cn === 'string' && transMap.cn.trim()) {
+              translation = transMap.cn;
+            } else {
+              const vals = Object.values(transMap);
+              for (let i = 0; i < vals.length; i++) {
+                if (typeof vals[i] === 'string' && vals[i].trim()) {
+                  translation = vals[i];
+                  break;
+                }
+              }
+            }
           }
-          return { lrc: content, provider: '汽水音乐' };
+          if (/\[\d+,\d+\][^[\r\n]*<\d+,\d+,\d+>/.test(content)) {
+            return {
+              main: { format: 'krc', text: content },
+              lrc: content,
+              translation: translation.trim() ? translation : null,
+              provider: '汽水音乐',
+            };
+          }
+          return {
+            lrc: content,
+            translation: translation.trim() ? translation : null,
+            provider: '汽水音乐',
+          };
         },
       },
       'coda.comments@1': {

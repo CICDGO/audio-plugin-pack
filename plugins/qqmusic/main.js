@@ -1,4 +1,4 @@
-// QQ 音乐全能力 .codaplugin 扩展：支持热榜/歌单/新碟、四类全搜索、歌手/专辑/歌单详情、AMLL 与原生歌词、热评、QQ/微信双通道与本机快捷登录及个人歌单同步。
+// QQ 音乐全能力 .codaplugin 扩展：支持热榜/歌单/新碟、四类全搜索、歌手/专辑/歌单详情、官方登录态 VIP 音频解析、AMLL 与原生歌词、热评、QQ/微信双通道与本机快捷登录及个人歌单同步。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 const QQ_OAUTH_JUMP = 'https://graph.qq.com/oauth2.0/login_jump';
@@ -7,6 +7,14 @@ const QQ_APPID = '716027609';
 const QQ_3RD_AID = '100497308';
 const WX_APPID = 'wx48db31d50e334801';
 const LOCAL_PORTS = [4301, 4300, 4302];
+const QQ_CLIENT_VERSION_CODE = 13020508;
+// 仅声明官方未加密播放档位（严禁请求或解密加密 DRM 音频格式）。
+const QQ_AUDIO_PROFILES = {
+  flac: { prefix: 'F000', ext: '.flac', quality: 'lossless', bitrate: 999000 },
+  mp3_320: { prefix: 'M800', ext: '.mp3', quality: 'exhigh', bitrate: 320000 },
+  mp3_128: { prefix: 'M500', ext: '.mp3', quality: 'standard', bitrate: 128000 },
+  m4a_96: { prefix: 'C400', ext: '.m4a', quality: 'standard', bitrate: 96000 },
+};
 
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
@@ -165,6 +173,10 @@ function parseMusicuSong(rawItem) {
   const albumMid = String((item.album && item.album.mid) || item.albummid || '');
   const interval = Number(item.interval || 0) || 0;
   const songId = item.id !== undefined && item.id !== null ? String(item.id) : String(item.songid || '');
+  const mediaMid = String((item.file && item.file.media_mid) || item.strMediaMid || item.media_mid || '').trim();
+  const extraData = {};
+  if (songId) extraData.songId = songId;
+  if (mediaMid && mediaMid !== mid) extraData.mediaMid = mediaMid;
   return {
     id: mid,
     sourceId: 'qqmusic',
@@ -177,7 +189,7 @@ function parseMusicuSong(rawItem) {
     albumName,
     durationMs: interval * 1000,
     coverUrl: qqCover(albumMid),
-    data: songId ? { songId } : undefined,
+    data: Object.keys(extraData).length > 0 ? extraData : undefined,
   };
 }
 
@@ -207,6 +219,142 @@ function activate(coda) {
     try { if (coda.log && typeof coda.log.warn === 'function') coda.log.warn(msg); } catch (_e) {}
   }
 
+  function extractAuthContext(ck) {
+    const raw = ck !== undefined ? String(ck || '') : savedCookie;
+    const uin = extractUin(raw);
+    const musicKey = getCookieValue(raw, 'qqmusic_key') || getCookieValue(raw, 'qm_keyst') || getCookieValue(raw, 'musickey');
+    const explicitType = getCookieValue(raw, 'tmeLoginType') || getCookieValue(raw, 'login_type') || getCookieValue(raw, 'loginType');
+    let loginType = explicitType;
+    if (!loginType) {
+      if (getCookieValue(raw, 'wxuin') || getCookieValue(raw, 'wxopenid') || musicKey.startsWith('W_X_')) {
+        loginType = '1';
+      } else if (uin !== '0' || musicKey.startsWith('Q_H_L_')) {
+        loginType = '2';
+      } else {
+        loginType = '0';
+      }
+    }
+    return { uin, musicKey, loginType, isLoggedIn: uin !== '0' && Boolean(musicKey) };
+  }
+
+  function requireMusicAuthorization(cookie) {
+    if (!extractAuthContext(cookie).isLoggedIn) {
+      throw new Error('QQ 音乐未完成播放授权，请在插件中心重新扫码登录');
+    }
+    return cookie;
+  }
+
+  function makeSessionGuid(uin) {
+    const seed = 'coda_qq_guid_' + (uin && uin !== '0' ? uin : 'guest');
+    return String(coda.crypto.md5(seed, 'hex')).slice(0, 16);
+  }
+
+  function buildVkeyComm(auth, ct) {
+    const comm = {
+      ct: ct || 19,
+      cv: QQ_CLIENT_VERSION_CODE,
+      v: QQ_CLIENT_VERSION_CODE,
+      format: 'json',
+      platform: 'yqq.json',
+      uin: auth.uin,
+    };
+    if (auth.uin !== '0' && auth.musicKey) {
+      comm.qq = auth.uin;
+      comm.authst = auth.musicKey;
+      if (auth.loginType && auth.loginType !== '0') comm.tmeLoginType = auth.loginType;
+    }
+    return comm;
+  }
+
+  function selectQqAudioProfiles(requestedQuality, isLoggedIn) {
+    const req = String(requestedQuality || '').toLowerCase();
+    if (!isLoggedIn) {
+      return [QQ_AUDIO_PROFILES.mp3_128, QQ_AUDIO_PROFILES.m4a_96];
+    }
+    if (req === 'jymaster' || req === 'hires' || req === 'lossless') {
+      return [QQ_AUDIO_PROFILES.flac, QQ_AUDIO_PROFILES.mp3_320, QQ_AUDIO_PROFILES.mp3_128, QQ_AUDIO_PROFILES.m4a_96];
+    }
+    if (req === 'standard') {
+      return [QQ_AUDIO_PROFILES.mp3_128, QQ_AUDIO_PROFILES.m4a_96];
+    }
+    return [QQ_AUDIO_PROFILES.mp3_320, QQ_AUDIO_PROFILES.mp3_128, QQ_AUDIO_PROFILES.m4a_96];
+  }
+
+  function isEncryptedPurl(purl, info) {
+    if (info && info.ekey) return true;
+    const lower = String(purl || '').toLowerCase().split('?')[0];
+    return lower.endsWith('.mflac') || lower.endsWith('.mgg') || lower.endsWith('.qmcflac') || lower.endsWith('.qmc0') || lower.endsWith('.qmc3');
+  }
+
+  function buildStreamUrl(rd, purl) {
+    if (String(purl).startsWith('http')) return normalizeUrl(purl);
+    const rawSip = rd && Array.isArray(rd.sip) ? rd.sip.find((s) => String(s || '').startsWith('http')) : '';
+    const sip = rawSip ? normalizeUrl(rawSip) : 'https://ws.stream.qqmusic.qq.com/';
+    return (sip.endsWith('/') ? sip : sip + '/') + String(purl).replace(/^\/+/, '');
+  }
+
+  async function resolveSongMediaMid(song) {
+    const mid = song && song.id ? String(song.id).trim() : '';
+    const cached = song && song.data && song.data.mediaMid ? String(song.data.mediaMid).trim() : '';
+    if (cached) return cached;
+    if (!mid) return '';
+    try {
+      const { data } = await postMusicu({
+        comm: { ct: 24, cv: 0 },
+        req: { module: 'music.pf_song_detail_svr', method: 'get_song_detail_yqq', param: { song_mid: mid } },
+      }, '');
+      const mediaMid = data && data.req && data.req.data && data.req.data.track_info && data.req.data.track_info.file && data.req.data.track_info.file.media_mid;
+      return String(mediaMid || mid).trim();
+    } catch (_e) {
+      return mid;
+    }
+  }
+
+  async function requestUrlGetVkeyBatch(mid, mediaMid, profiles, auth, guid) {
+    const payload = { comm: buildVkeyComm(auth, 19) };
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i];
+      payload['req_' + i] = {
+        module: 'music.vkey.GetVkey',
+        method: 'UrlGetVkey',
+        param: {
+          filename: [p.prefix + mediaMid + p.ext],
+          guid,
+          songmid: [mid],
+          songtype: [0],
+          uin: auth.uin,
+          loginflag: auth.isLoggedIn ? 1 : 0,
+          platform: '20',
+        },
+      };
+    }
+    const { data } = await postMusicu(payload);
+    let trialFallback = null;
+    let encrypted = false;
+    for (let i = 0; i < profiles.length; i++) {
+      const p = profiles[i];
+      const rd = data && data['req_' + i] && data['req_' + i].data;
+      const info = rd && Array.isArray(rd.midurlinfo) ? rd.midurlinfo[0] : null;
+      const purl = String((info && (info.purl || info.wifiurl)) || '').trim();
+      if (isEncryptedPurl(purl, info)) {
+        encrypted = true;
+        continue;
+      }
+      if (!purl) continue;
+      const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
+      const item = {
+        url: buildStreamUrl(rd, purl),
+        quality: p.quality,
+        bitrate: p.bitrate,
+        isTrial,
+        resolvedBy: 'QQ 音乐',
+      };
+      if (!isTrial) return { full: item, trial: trialFallback };
+      if (!trialFallback) trialFallback = item;
+    }
+    return { full: null, trial: trialFallback, encrypted };
+  }
+
   async function postMusicu(payload, ck) {
     const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
     const effective = ck !== undefined ? ck : savedCookie;
@@ -231,7 +379,7 @@ function activate(coda) {
       try {
         res = await coda.net.fetch(url, { method: 'GET', cookies: false, redirect: 'manual', headers, timeout: 10000 });
       } catch (err) {
-        logWarn('QQ check_sig 重定向中断: ' + String(err && err.message || err));
+        logWarn('QQ 授权重定向中断');
         break;
       }
       const extra = collectSetCookies(res);
@@ -281,6 +429,7 @@ function activate(coda) {
       const parts = [];
       if (d.musickey) { parts.push('qqmusic_key=' + d.musickey); parts.push('qm_keyst=' + d.musickey); }
       if (d.musicid > 0) parts.push('uin=' + d.musicid);
+      parts.push('tmeLoginType=2');
       if (parts.length > 0) out = mergeCookies(out, parts.join('; '));
     }
     return out;
@@ -550,6 +699,248 @@ function activate(coda) {
     };
   }
 
+  function decodeQqEntities(raw) {
+    const s = String(raw || '');
+    if (s.indexOf('&') < 0) return s;
+    return s
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&apos;/gi, "'")
+      .replace(/&#39;/g, "'")
+      .replace(/&quot;/gi, '"')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+      })
+      .replace(/&#(\d+);/g, (_, dec) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
+      })
+      .replace(/&amp;/gi, '&');
+  }
+
+  function isQqPureMusic(raw) {
+    const lines = String(raw || '')
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]/g, '').replace(/^\[\d+,\d+\]/, '').trim())
+      .filter((l) => l && !/^\[[a-zA-Z]+:/.test(l));
+    return lines.length > 0 && lines.every((l) => /^(纯音乐\s*[，,。!！\s]*请欣赏[。!！]*|此歌曲为没有填词的纯音乐.*|没有填词的纯音乐.*)$/.test(l));
+  }
+
+  // QQ 音乐 QRC 歌词专用改良 3DES 解密器（纯 JS 干净室实现，配合宿主 coda.codec.zlib.inflate 解压）
+  const QRC_SBOX = [
+    [14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+    [15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,15,12,0,1,10,6,9,11,5,0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+    [10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+    [7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,10,13,8,9,4,5,11,12,7,2,14],
+    [2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+    [12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+    [4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+    [13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11],
+  ];
+  const QRC_SHIFT = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+  const QRC_PERM_C = [56,48,40,32,24,16,8,0,57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35];
+  const QRC_PERM_D = [62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,60,52,44,36,28,20,12,4,27,19,11,3];
+  const QRC_KEY_COMP = [13,16,10,23,0,4,2,27,14,5,20,9,22,18,11,3,25,7,15,6,26,19,12,1,40,51,30,36,46,54,29,39,50,44,32,47,43,48,38,55,33,52,45,41,49,35,28,31];
+  let cachedQrcSchedule = null;
+
+  function qrcBitnum(a, b, c) {
+    return (((a[((b >> 5) << 2) + 3 - ((b & 31) >> 3)] >>> (7 - (b & 7))) & 1) << c) >>> 0;
+  }
+  function qrcBitIntr(a, b, c) {
+    return (((a >>> (31 - b)) & 1) << c) & 0xff;
+  }
+  function qrcBitIntl(a, b, c) {
+    return (((a << b) & 0x80000000) >>> c) >>> 0;
+  }
+  function qrcSboxBit(a) {
+    return (a & 0x20) | ((a & 0x1f) >>> 1) | ((a & 0x01) << 4);
+  }
+  function qrcKeySchedule(key, outSched, isDecrypt) {
+    let C = 0;
+    let D = 0;
+    for (let i = 0, j = 31; i < 28; i++, j--) C = (C | qrcBitnum(key, QRC_PERM_C[i], j)) >>> 0;
+    for (let i = 0, j = 31; i < 28; i++, j--) D = (D | qrcBitnum(key, QRC_PERM_D[i], j)) >>> 0;
+    for (let i = 0; i < 16; i++) {
+      const sh = QRC_SHIFT[i];
+      C = (((C << sh) | (C >>> (28 - sh))) & 0xfffffff0) >>> 0;
+      D = (((D << sh) | (D >>> (28 - sh))) & 0xfffffff0) >>> 0;
+      const toGen = isDecrypt ? (15 - i) : i;
+      const row = outSched[toGen];
+      for (let j = 0; j < 6; j++) row[j] = 0;
+      for (let j = 0; j < 24; j++) row[j >> 3] |= qrcBitIntr(C, QRC_KEY_COMP[j], 7 - (j & 7));
+      for (let j = 24; j < 48; j++) row[j >> 3] |= qrcBitIntr(D, QRC_KEY_COMP[j] - 27, 7 - (j & 7));
+    }
+  }
+  function getQrcDecryptSchedule() {
+    if (cachedQrcSchedule) return cachedQrcSchedule;
+    const keyBytes = coda.codec.utf8.encode('!@#)(*$%123ZXC!@!@#)(NHL');
+    const sched = [0, 1, 2].map(() => Array.from({ length: 16 }, () => new Uint8Array(6)));
+    qrcKeySchedule(keyBytes.subarray(0, 8), sched[2], true);
+    qrcKeySchedule(keyBytes.subarray(8, 16), sched[1], false);
+    qrcKeySchedule(keyBytes.subarray(16, 24), sched[0], true);
+    cachedQrcSchedule = sched;
+    return sched;
+  }
+  function qrcDesF(state, key) {
+    const t1 = (
+      qrcBitIntl(state, 31, 0) | ((state & 0xf0000000) >>> 1) | qrcBitIntl(state, 4, 5) |
+      qrcBitIntl(state, 3, 6) | ((state & 0x0f000000) >>> 3) | qrcBitIntl(state, 8, 11) |
+      qrcBitIntl(state, 7, 12) | ((state & 0x00f00000) >>> 5) | qrcBitIntl(state, 12, 17) |
+      qrcBitIntl(state, 11, 18) | ((state & 0x000f0000) >>> 7) | qrcBitIntl(state, 16, 23)
+    ) >>> 0;
+    const t2 = (
+      qrcBitIntl(state, 15, 0) | ((state & 0x0000f000) << 15) | qrcBitIntl(state, 20, 5) |
+      qrcBitIntl(state, 19, 6) | ((state & 0x00000f00) << 13) | qrcBitIntl(state, 24, 11) |
+      qrcBitIntl(state, 23, 12) | ((state & 0x000000f0) << 11) | qrcBitIntl(state, 28, 17) |
+      qrcBitIntl(state, 27, 18) | ((state & 0x0000000f) << 9) | qrcBitIntl(state, 0, 23)
+    ) >>> 0;
+    const b0 = ((t1 >>> 24) & 0xff) ^ key[0];
+    const b1 = ((t1 >>> 16) & 0xff) ^ key[1];
+    const b2 = ((t1 >>> 8) & 0xff) ^ key[2];
+    const b3 = ((t2 >>> 24) & 0xff) ^ key[3];
+    const b4 = ((t2 >>> 16) & 0xff) ^ key[4];
+    const b5 = ((t2 >>> 8) & 0xff) ^ key[5];
+    const s = (
+      (QRC_SBOX[0][qrcSboxBit(b0 >>> 2)] << 28) |
+      (QRC_SBOX[1][qrcSboxBit(((b0 & 0x03) << 4) | (b1 >>> 4))] << 24) |
+      (QRC_SBOX[2][qrcSboxBit(((b1 & 0x0f) << 2) | (b2 >>> 6))] << 20) |
+      (QRC_SBOX[3][qrcSboxBit(b2 & 0x3f)] << 16) |
+      (QRC_SBOX[4][qrcSboxBit(b3 >>> 2)] << 12) |
+      (QRC_SBOX[5][qrcSboxBit(((b3 & 0x03) << 4) | (b4 >>> 4))] << 8) |
+      (QRC_SBOX[6][qrcSboxBit(((b4 & 0x0f) << 2) | (b5 >>> 6))] << 4) |
+      QRC_SBOX[7][qrcSboxBit(b5 & 0x3f)]
+    ) >>> 0;
+    return (
+      qrcBitIntl(s, 15, 0) | qrcBitIntl(s, 6, 1) | qrcBitIntl(s, 19, 2) | qrcBitIntl(s, 20, 3) |
+      qrcBitIntl(s, 28, 4) | qrcBitIntl(s, 11, 5) | qrcBitIntl(s, 27, 6) | qrcBitIntl(s, 16, 7) |
+      qrcBitIntl(s, 0, 8) | qrcBitIntl(s, 14, 9) | qrcBitIntl(s, 22, 10) | qrcBitIntl(s, 25, 11) |
+      qrcBitIntl(s, 4, 12) | qrcBitIntl(s, 17, 13) | qrcBitIntl(s, 30, 14) | qrcBitIntl(s, 9, 15) |
+      qrcBitIntl(s, 1, 16) | qrcBitIntl(s, 7, 17) | qrcBitIntl(s, 23, 18) | qrcBitIntl(s, 13, 19) |
+      qrcBitIntl(s, 31, 20) | qrcBitIntl(s, 26, 21) | qrcBitIntl(s, 2, 22) | qrcBitIntl(s, 8, 23) |
+      qrcBitIntl(s, 18, 24) | qrcBitIntl(s, 12, 25) | qrcBitIntl(s, 29, 26) | qrcBitIntl(s, 5, 27) |
+      qrcBitIntl(s, 21, 28) | qrcBitIntl(s, 10, 29) | qrcBitIntl(s, 3, 30) | qrcBitIntl(s, 24, 31)
+    ) >>> 0;
+  }
+  function qrcDesCrypt(input, output, subkeys) {
+    let s0 = (
+      qrcBitnum(input,57,31)|qrcBitnum(input,49,30)|qrcBitnum(input,41,29)|qrcBitnum(input,33,28)|
+      qrcBitnum(input,25,27)|qrcBitnum(input,17,26)|qrcBitnum(input,9,25)|qrcBitnum(input,1,24)|
+      qrcBitnum(input,59,23)|qrcBitnum(input,51,22)|qrcBitnum(input,43,21)|qrcBitnum(input,35,20)|
+      qrcBitnum(input,27,19)|qrcBitnum(input,19,18)|qrcBitnum(input,11,17)|qrcBitnum(input,3,16)|
+      qrcBitnum(input,61,15)|qrcBitnum(input,53,14)|qrcBitnum(input,45,13)|qrcBitnum(input,37,12)|
+      qrcBitnum(input,29,11)|qrcBitnum(input,21,10)|qrcBitnum(input,13,9)|qrcBitnum(input,5,8)|
+      qrcBitnum(input,63,7)|qrcBitnum(input,55,6)|qrcBitnum(input,47,5)|qrcBitnum(input,39,4)|
+      qrcBitnum(input,31,3)|qrcBitnum(input,23,2)|qrcBitnum(input,15,1)|qrcBitnum(input,7,0)
+    ) >>> 0;
+    let s1 = (
+      qrcBitnum(input,56,31)|qrcBitnum(input,48,30)|qrcBitnum(input,40,29)|qrcBitnum(input,32,28)|
+      qrcBitnum(input,24,27)|qrcBitnum(input,16,26)|qrcBitnum(input,8,25)|qrcBitnum(input,0,24)|
+      qrcBitnum(input,58,23)|qrcBitnum(input,50,22)|qrcBitnum(input,42,21)|qrcBitnum(input,34,20)|
+      qrcBitnum(input,26,19)|qrcBitnum(input,18,18)|qrcBitnum(input,10,17)|qrcBitnum(input,2,16)|
+      qrcBitnum(input,60,15)|qrcBitnum(input,52,14)|qrcBitnum(input,44,13)|qrcBitnum(input,36,12)|
+      qrcBitnum(input,28,11)|qrcBitnum(input,20,10)|qrcBitnum(input,12,9)|qrcBitnum(input,4,8)|
+      qrcBitnum(input,62,7)|qrcBitnum(input,54,6)|qrcBitnum(input,46,5)|qrcBitnum(input,38,4)|
+      qrcBitnum(input,30,3)|qrcBitnum(input,22,2)|qrcBitnum(input,14,1)|qrcBitnum(input,6,0)
+    ) >>> 0;
+    for (let r = 0; r < 15; r++) {
+      const t = s1;
+      s1 = (qrcDesF(s1, subkeys[r]) ^ s0) >>> 0;
+      s0 = t;
+    }
+    s0 = (qrcDesF(s1, subkeys[15]) ^ s0) >>> 0;
+    output[3] = qrcBitIntr(s1,7,7)|qrcBitIntr(s0,7,6)|qrcBitIntr(s1,15,5)|qrcBitIntr(s0,15,4)|qrcBitIntr(s1,23,3)|qrcBitIntr(s0,23,2)|qrcBitIntr(s1,31,1)|qrcBitIntr(s0,31,0);
+    output[2] = qrcBitIntr(s1,6,7)|qrcBitIntr(s0,6,6)|qrcBitIntr(s1,14,5)|qrcBitIntr(s0,14,4)|qrcBitIntr(s1,22,3)|qrcBitIntr(s0,22,2)|qrcBitIntr(s1,30,1)|qrcBitIntr(s0,30,0);
+    output[1] = qrcBitIntr(s1,5,7)|qrcBitIntr(s0,5,6)|qrcBitIntr(s1,13,5)|qrcBitIntr(s0,13,4)|qrcBitIntr(s1,21,3)|qrcBitIntr(s0,21,2)|qrcBitIntr(s1,29,1)|qrcBitIntr(s0,29,0);
+    output[0] = qrcBitIntr(s1,4,7)|qrcBitIntr(s0,4,6)|qrcBitIntr(s1,12,5)|qrcBitIntr(s0,12,4)|qrcBitIntr(s1,20,3)|qrcBitIntr(s0,20,2)|qrcBitIntr(s1,28,1)|qrcBitIntr(s0,28,0);
+    output[7] = qrcBitIntr(s1,3,7)|qrcBitIntr(s0,3,6)|qrcBitIntr(s1,11,5)|qrcBitIntr(s0,11,4)|qrcBitIntr(s1,19,3)|qrcBitIntr(s0,19,2)|qrcBitIntr(s1,27,1)|qrcBitIntr(s0,27,0);
+    output[6] = qrcBitIntr(s1,2,7)|qrcBitIntr(s0,2,6)|qrcBitIntr(s1,10,5)|qrcBitIntr(s0,10,4)|qrcBitIntr(s1,18,3)|qrcBitIntr(s0,18,2)|qrcBitIntr(s1,26,1)|qrcBitIntr(s0,26,0);
+    output[5] = qrcBitIntr(s1,1,7)|qrcBitIntr(s0,1,6)|qrcBitIntr(s1,9,5)|qrcBitIntr(s0,9,4)|qrcBitIntr(s1,17,3)|qrcBitIntr(s0,17,2)|qrcBitIntr(s1,25,1)|qrcBitIntr(s0,25,0);
+    output[4] = qrcBitIntr(s1,0,7)|qrcBitIntr(s0,0,6)|qrcBitIntr(s1,8,5)|qrcBitIntr(s0,8,4)|qrcBitIntr(s1,16,3)|qrcBitIntr(s0,16,2)|qrcBitIntr(s1,24,1)|qrcBitIntr(s0,24,0);
+  }
+  function decryptQrcHex(hexStr) {
+    const clean = String(hexStr || '').trim();
+    if (!clean || (clean.length & 1) !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) return '';
+    if (!coda.codec || !coda.codec.zlib || typeof coda.codec.zlib.inflate !== 'function') return '';
+    const enc = coda.codec.hex.decode(clean);
+    if (!enc || enc.length < 8) return '';
+    const out = new Uint8Array(enc.length);
+    const sched = getQrcDecryptSchedule();
+    const blk = new Uint8Array(8);
+    for (let i = 0; i + 8 <= enc.length; i += 8) {
+      qrcDesCrypt(enc.subarray(i, i + 8), blk, sched[0]);
+      qrcDesCrypt(blk, blk, sched[1]);
+      qrcDesCrypt(blk, blk, sched[2]);
+      out.set(blk, i);
+    }
+    const inflated = coda.codec.zlib.inflate(out, 'zlib');
+    return coda.codec.utf8.decode(inflated);
+  }
+  function extractXmlTagInner(xml, tag) {
+    const re = new RegExp('<' + tag + '\\b[^>]*>([\\s\\S]*?)</' + tag + '>', 'i');
+    const m = re.exec(xml);
+    if (!m) return '';
+    return String(m[1] || '').replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, '').trim();
+  }
+  function extractQrcLyricContent(decoded) {
+    const clean = String(decoded || '').replace(/^[\u0000\uFEFF]+/, '').trim();
+    if (!clean) return '';
+    const attrRe = /LyricContent\s*=\s*"/i;
+    const m = attrRe.exec(clean);
+    if (m) {
+      const start = m.index + m[0].length;
+      const tail = clean.slice(start);
+      let endIdx = tail.search(/"\s*\/>/);
+      if (endIdx < 0) endIdx = tail.lastIndexOf('"');
+      if (endIdx > 0) return decodeQqEntities(tail.slice(0, endIdx)).trim();
+    }
+    return decodeQqEntities(clean).trim();
+  }
+  async function fetchQrcLyrics(song) {
+    const songId = await resolveSongNumericId(song);
+    if (!songId) return null;
+    const res = await coda.net.fetch('https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg', {
+      method: 'POST',
+      cookies: false,
+      headers: { 'User-Agent': UA, Referer: 'https://c.y.qq.com/' },
+      form: { version: '15', miniversion: '82', lrctype: '4', musicid: songId },
+      timeout: 8000,
+    });
+    const xmlText = await res.text();
+    if (!xmlText || xmlText.indexOf('<content') < 0) return null;
+    const decodeField = (tag) => {
+      const raw = extractXmlTagInner(xmlText, tag);
+      if (!raw) return '';
+      if ((raw.length & 1) === 0 && /^[0-9a-fA-F]+$/.test(raw)) {
+        try { return extractQrcLyricContent(decryptQrcHex(raw)); } catch (_e) { return ''; }
+      }
+      return extractQrcLyricContent(raw);
+    };
+    const orig = decodeField('content');
+    if (!orig) return null;
+    const trans = decodeField('contentts');
+    const roma = decodeField('contentroma');
+    if (!trans && isQqPureMusic(orig)) {
+      return { instrumental: true, provider: 'QQ 音乐' };
+    }
+    if (/\[\d+,\d+\][^\r\n]+\(\d+,\d+\)/.test(orig)) {
+      return {
+        main: { format: 'qrc', text: orig },
+        lrc: orig,
+        translation: trans || null,
+        romanization: roma || null,
+        provider: 'QQ 音乐',
+      };
+    }
+    return {
+      lrc: orig,
+      translation: trans || null,
+      romanization: roma || null,
+      provider: 'QQ 音乐',
+    };
+  }
+
   async function resolveSongNumericId(song) {
     const cached = song && song.data && song.data.songId ? String(song.data.songId).trim() : '';
     if (cached && /^\d+$/.test(cached)) return cached;
@@ -694,26 +1085,83 @@ function activate(coda) {
       },
       'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
       'playback.audio@1': {
-        async getAudioSource(song) {
-          const mid = song && song.id ? String(song.id) : '';
-          if (!mid) return null;
-          const uin = extractUin(savedCookie);
-          const { data } = await postMusicu({
-            comm: { uin, format: 'json', ct: 24, cv: 0 },
-            req: {
-              module: 'vkey.GetVkeyServer', method: 'CgiGetVkey',
-              param: { guid: 'codaomni001', songmid: [mid], songtype: [0], uin, loginflag: uin !== '0' ? 1 : 0, platform: '20' },
-            },
-          });
-          const rd = data && data.req && data.req.data;
-          const purl = rd && Array.isArray(rd.midurlinfo) && rd.midurlinfo[0] && rd.midurlinfo[0].purl;
-          if (!purl) return null;
-          const sip = (rd && Array.isArray(rd.sip) && rd.sip[0] && String(rd.sip[0]).startsWith('http')) ? rd.sip[0] : 'https://ws.stream.qqmusic.qq.com/';
-          return {
-            url: String(purl).startsWith('http') ? purl : sip + purl,
-            quality: 'higher',
-            resolvedBy: 'QQ 音乐',
-          };
+        async getTrackQualities() {
+          const auth = extractAuthContext(savedCookie);
+          return [
+            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true, reason: auth.isLoggedIn ? undefined : '需登录 QQ 音乐绿钻' },
+            { id: 'exhigh', label: '极高音质', detail: '320 kbps（登录可用）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable: true, reason: auth.isLoggedIn ? undefined : '需登录 QQ 音乐账号' },
+            { id: 'standard', label: '标准音质', detail: '128 kbps / M4A', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
+          ];
+        },
+        async getAudioSource(song, quality) {
+          const mid = song && song.id ? String(song.id).trim() : '';
+          if (!mid) return { unavailable: true, reason: 'unavailable', message: 'QQ 音乐缺少有效的曲目 MID' };
+          const auth = extractAuthContext(savedCookie);
+          const guid = makeSessionGuid(auth.uin);
+          const profiles = selectQqAudioProfiles(quality, auth.isLoggedIn);
+          const cachedMediaMid = song && song.data && song.data.mediaMid ? String(song.data.mediaMid).trim() : '';
+          let trialFallback = null;
+          let encrypted = false;
+          let received = false;
+          try {
+            const first = await requestUrlGetVkeyBatch(mid, cachedMediaMid || mid, profiles, auth, guid);
+            received = true;
+            encrypted = first.encrypted;
+            if (first.full) return first.full;
+            if (first.trial) trialFallback = first.trial;
+          } catch (_e) {}
+          if (!cachedMediaMid) {
+            const resolvedMediaMid = await resolveSongMediaMid(song);
+            if (resolvedMediaMid && resolvedMediaMid !== mid) {
+              try {
+                const second = await requestUrlGetVkeyBatch(mid, resolvedMediaMid, profiles, auth, guid);
+                received = true;
+                encrypted = encrypted || second.encrypted;
+                if (second.full) return second.full;
+                if (second.trial && !trialFallback) trialFallback = second.trial;
+              } catch (_e) {}
+            }
+          }
+          try {
+            const { data } = await postMusicu({
+              comm: buildVkeyComm(auth, 24),
+              req: {
+                module: 'vkey.GetVkeyServer',
+                method: 'CgiGetVkey',
+                param: { guid, songmid: [mid], songtype: [0], uin: auth.uin, loginflag: auth.isLoggedIn ? 1 : 0, platform: '20' },
+              },
+            });
+            const rd = data && data.req && data.req.data;
+            const info = rd && Array.isArray(rd.midurlinfo) ? rd.midurlinfo[0] : null;
+            const purl = String((info && (info.purl || info.wifiurl)) || '').trim();
+            received = true;
+            if (isEncryptedPurl(purl, info)) {
+              encrypted = true;
+            } else if (purl) {
+              const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
+              const legacy = {
+                url: buildStreamUrl(rd, purl),
+                quality: 'higher',
+                isTrial,
+                resolvedBy: 'QQ 音乐',
+              };
+              if (!isTrial) return legacy;
+              if (!trialFallback) trialFallback = legacy;
+            }
+          } catch (_e) {}
+          if (savedCookie && !auth.isLoggedIn) {
+            return { unavailable: true, reason: 'login_required', message: 'QQ 音乐缺少播放授权，请在插件中心重新扫码登录' };
+          }
+          if (trialFallback) return trialFallback;
+          if (encrypted) {
+            return { unavailable: true, reason: 'drm_protected', message: 'QQ 音乐仅提供加密音频，请使用官方客户端播放' };
+          }
+          if (!received) {
+            return { unavailable: true, reason: 'network_error', message: 'QQ 音乐播放服务暂时无法连接，请稍后重试' };
+          }
+          return !auth.isLoggedIn && Number(song && song.fee) === 1
+            ? { unavailable: true, reason: 'vip_required', message: '该曲目需要会员或单独购买，请登录有权限的 QQ 音乐账号' }
+            : { unavailable: true, reason: 'unavailable', message: 'QQ 音乐未为当前账号返回可播放的音频，请检查授权与曲目权限' };
         },
       },
       'lyrics@1': {
@@ -731,6 +1179,12 @@ function activate(coda) {
               }
             }
           } catch (_e) {}
+
+          try {
+            const qrcResult = await fetchQrcLyrics(song);
+            if (qrcResult) return qrcResult;
+          } catch (_e) {}
+
           const res = await coda.net.fetch('https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + encodeURIComponent(mid) + '&format=json&nobase64=0', {
             cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 8000,
           });
@@ -738,11 +1192,14 @@ function activate(coda) {
           const decodeB64 = (raw) => {
             const s = String(raw || '').trim();
             if (!s) return '';
-            try { return coda.codec.utf8.decode(coda.codec.base64.decode(s)); } catch (_e) { return ''; }
+            try { return decodeQqEntities(coda.codec.utf8.decode(coda.codec.base64.decode(s))); } catch (_e) { return ''; }
           };
           const lrc = decodeB64(data && data.lyric);
           if (!lrc.trim()) return null;
           const trans = decodeB64(data && data.trans);
+          if (!trans.trim() && isQqPureMusic(lrc)) {
+            return { instrumental: true, provider: 'QQ 音乐' };
+          }
           return { lrc, translation: trans.trim() ? trans : null, provider: 'QQ 音乐' };
         },
       },
@@ -845,8 +1302,9 @@ function activate(coda) {
               const extra = [];
               if (d && d.musickey) { extra.push('qqmusic_key=' + d.musickey); extra.push('qm_keyst=' + d.musickey); }
               if (d && d.musicid > 0) { extra.push('uin=' + d.musicid); extra.push('wxuin=' + d.musicid); }
+              extra.push('tmeLoginType=1');
               if (extra.length > 0) cookies = mergeCookies(cookies, extra.join('; '));
-              savedCookie = cookies;
+              savedCookie = requireMusicAuthorization(cookies);
               return { status: 'confirmed', nickname: (d && d.nick) || 'QQ 音乐听友', avatarUrl: normalizeUrl((d && d.headimgurl) || ''), message: '登录成功', credentials: { cookie: cookies } };
             }
             return { status: 'waiting', message: '等待扫码确认' };
@@ -871,7 +1329,7 @@ function activate(coda) {
             let collected = mergeCookies(cookieHdr, collectSetCookies(res));
             if (checkUrl.startsWith('http')) collected = await followCheckSig(checkUrl, collected);
             const oauthCookies = await exchangeQqOauth(collected).catch((err) => {
-              logWarn('QQ OAuth 换取 music_key 失败: ' + String(err && err.message || err));
+              logWarn('QQ 音乐授权未完成');
               return '';
             });
             if (oauthCookies) collected = mergeCookies(collected, oauthCookies);
@@ -880,7 +1338,7 @@ function activate(coda) {
               collected = mergeCookies(collected, 'uin=' + uin);
             }
             const nickname = (fields[5] || '').trim() || extractPtNick(collected, uin, coda) || (uin !== '0' ? 'QQ 听友 (' + uin + ')' : 'QQ 音乐听友');
-            savedCookie = collected;
+            savedCookie = requireMusicAuthorization(collected);
             return { status: 'confirmed', nickname, avatarUrl: qqUserAvatar(uin), message: '登录成功', credentials: { cookie: collected } };
           }
           return { status: 'waiting', message: '等待扫码确认' };
@@ -938,12 +1396,9 @@ function activate(coda) {
           let collected = await followCheckSig(jumpUrl, baseCk);
           const oauthCk = await exchangeQqOauth(collected).catch(() => '');
           if (oauthCk) collected = mergeCookies(collected, oauthCk);
-          if (collected.indexOf('p_skey=') < 0 && collected.indexOf('qqmusic_key=') < 0) {
-            throw new Error('QQ 快捷票据换取登录态未完成，请使用下方扫码登录');
-          }
           if (!getCookieValue(collected, 'uin')) collected = mergeCookies(collected, 'uin=' + cleanUin);
           const matched = (sess.accounts || []).find((a) => a.uin === cleanUin);
-          savedCookie = collected;
+          savedCookie = requireMusicAuthorization(collected);
           return {
             ok: true,
             nickname: (matched && matched.nickname) || extractPtNick(collected, cleanUin, coda) || ('QQ 听友 (' + cleanUin + ')'),
@@ -972,7 +1427,24 @@ function activate(coda) {
             avatarUrl,
           };
         },
-        getMembership() { return null; },
+        async getMembership(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          const uin = extractUin(ck);
+          if (uin === '0' || !ck) return null;
+          try {
+            const d = await fetchHomepageData(uin, ck);
+            const creator = d && d.creator;
+            const lvList = (creator && Array.isArray(creator.lvinfo) ? creator.lvinfo : []);
+            const hasVipIcon = lvList.some((it) => {
+              const icon = String((it && (it.iconurl || it.icon)) || '').toLowerCase();
+              return icon.indexOf('vip') >= 0 || icon.indexOf('svip') >= 0 || icon.indexOf('green') >= 0;
+            });
+            if (hasVipIcon || Number((creator && (creator.is_vip || creator.vip)) || 0) > 0) {
+              return { isVip: true, label: 'QQ 音乐绿钻' };
+            }
+          } catch (_e) {}
+          return null;
+        },
         logout() { savedCookie = ''; },
       },
       'library@1': {

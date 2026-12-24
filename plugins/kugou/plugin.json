@@ -5,9 +5,9 @@
     "zh-Hans": "酷狗音乐",
     "en": "Kugou Music"
   },
-  "version": "1.1.2",
+  "version": "1.1.4",
   "author": "Community Contributors",
-  "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词及云端个人歌单同步；支持官方扫码与手机验证码登录",
+  "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词、云端个人歌单同步及官方登录态 VIP 音频解析；支持官方扫码与手机验证码登录",
   "brandColor": "#0088FF",
   "order": 30,
   "overseas": false,
@@ -19,6 +19,8 @@
     "mobilecdn.kugou.com",
     "m.kugou.com",
     "gateway.kugou.com",
+    "kugouvip.kugou.com",
+    "userservice.kugou.com",
     "krcs.kugou.com",
     "lyrics.kugou.com",
     "login-user.kugou.com",
@@ -49,7 +51,19 @@
         "explore@1",
         "auth@1",
         "library@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "lossless", "label": "无损音质", "detail": "FLAC 16bit（登录 VIP）", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
+          { "id": "exhigh", "label": "极高音质", "detail": "320 kbps（登录可用）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
+          { "id": "standard", "label": "标准音质", "detail": "128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3"] },
+        "lyrics": { "formats": ["lrc"], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["酷狗TOP500", "飙升榜", "精选歌单"] }
+      }
     }
   ]
 }

@@ -5,7 +5,7 @@
     "zh-Hans": "汽水音乐",
     "en": "Soda Music"
   },
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "Community Contributors",
   "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页",
   "brandColor": "#10B981",
@@ -41,7 +41,18 @@
         "explore@1",
         "coda.comments@1",
         "auth@1"
-      ]
+      ],
+      "profile": {
+        "defaultQuality": "higher",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          { "id": "higher", "label": "高清音频流", "detail": "优先最高可用码率", "badge": "HQ", "bitrateKbps": 256, "requiresVip": false, "selectable": true },
+          { "id": "standard", "label": "标准音频流", "detail": "基础码率省流播放", "badge": "标准", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["m4a", "aac"] },
+        "lyrics": { "formats": ["krc", "yrc", "lrc"], "supportsTranslation": true, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": true },
+        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["热歌榜", "新歌榜", "潮流歌单"] }
+      }
     }
   ]
 }
