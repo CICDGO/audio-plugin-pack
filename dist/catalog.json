@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798048621111,
+  "updatedAt": 1798101352486,
   "plugins": [
     {
       "id": "itunes",
@@ -96,7 +96,7 @@
       "sourceId": "netease",
       "name": "网易云音乐",
       "shortName": "网易云",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "author": "Community Contributors",
       "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
       "brandColor": "#E60026",
@@ -228,15 +228,15 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "ab62790ebdb1cbf0af04ebc668e414b677320b31aa931a8ca8987681de909af5",
-      "sizeBytes": 25471
+      "sha256": "6e6f95f3327cbfdd02da028037365a100fe0d4aad2fdefea616cd816b7b250c0",
+      "sizeBytes": 26236
     },
     {
       "id": "qqmusic",
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.6",
+      "version": "1.1.7",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -341,15 +341,15 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "e5dc073f56a5624dd9a58df9b92342f7482dfd7f068dc8c195b420dc1fe8e322",
-      "sizeBytes": 37867
+      "sha256": "f22b56573e75ff53b8a49ec7bd2c705e30708df8c86aa86f5f092e11c3cfd491",
+      "sizeBytes": 38111
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.1.3",
+      "version": "1.1.4",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词、云端个人歌单同步及官方登录态 VIP 音频解析；支持官方扫码与手机验证码登录",
       "brandColor": "#0088FF",
@@ -448,8 +448,8 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "31ff61e9b76ccd861de8fdc4ecb24d85e2641b40474ef5584c4fb96d38ed200c",
-      "sizeBytes": 25174
+      "sha256": "7ba994c79a54a5eabe6e078499501062cf6e0da83954e424bb5b37b55dd61aa0",
+      "sizeBytes": 27630
     },
     {
       "id": "migu",

@@ -9,6 +9,8 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { verifySearchFallback } from './verify_search_fallback.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
+import { verifyNeteaseLibrary } from './verify_netease_library.mjs';
+import { verifyPlaybackSessions } from './verify_playback_sessions.mjs';
 import { verifyVipPlayback } from './verify_vip_playback.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -463,7 +465,7 @@ async function runAuthSmoke(id, caps, cookie) {
   auth.restoreSession({ cookie });
   const prof = await auth.getProfile({ cookie });
   const summary = {
-    nick: prof?.nickname || '(无昵称)',
+    hasNickname: Boolean(prof?.nickname),
     hasRealId: Boolean(prof?.id && String(prof.id) !== '0'),
     hasAvatar: Boolean(prof?.avatarUrl),
     playlists: null,
@@ -544,6 +546,7 @@ async function main() {
     if (id === 'kugou' || id === 'qqmusic' || id === 'migu') {
       try {
         await verifyVipPlayback(id, () => loadPluginInSandbox(pluginDir, manifest));
+        await verifyPlaybackSessions(id, () => loadPluginInSandbox(pluginDir, manifest));
       } catch (err) {
         errors.push(`${id}: VIP 鉴权播放离线测试失败 ${err.message}`);
       }
@@ -551,6 +554,7 @@ async function main() {
     if (caps['library@1']) {
       try {
         await verifyLibrarySummary(id, loadPluginInSandbox(pluginDir, manifest));
+        if (id === 'netease') await verifyNeteaseLibrary(loadPluginInSandbox(pluginDir, manifest));
       } catch (err) {
         errors.push(`${id}: 歌单摘要离线测试失败 ${err.message}`);
       }

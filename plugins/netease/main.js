@@ -459,6 +459,69 @@ function activate(coda) {
     return { items, total: items.length, hasMore: false };
   }
 
+  async function loadPlaylistTracks(id, expected) {
+    const data = await apiGetJson('https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id)).catch(() => null);
+    let node = data && (data.result || data.playlist);
+    const tracks = new Map();
+    const order = new Set();
+    function addTracks(rows) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const song = parseTrack(row);
+        if (song) tracks.set(song.id, song);
+      }
+    }
+    function addIds(rows) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const key = String((row && row.id) || row || '');
+        if (/^[1-9]\d*$/.test(key)) order.add(key);
+      }
+    }
+    if (node) {
+      addTracks(node.tracks);
+      addIds(node.trackIds);
+    }
+    // 旧版详情有时只有首屏曲目，改用包含完整曲目索引的详情补齐。
+    const total = Number(node && node.trackCount) || Number(expected) || 0;
+    if (!node || Math.max(tracks.size, order.size) < total) {
+      const page = await apiPostFormJson('https://music.163.com/api/v6/playlist/detail', {
+        id, n: '1000', s: '0',
+      }).catch(() => null);
+      const full = page && (page.playlist || page.result);
+      if (full) {
+        node = full;
+        addTracks(full.tracks);
+        if (Array.isArray(full.trackIds) && full.trackIds.length > order.size) {
+          order.clear();
+          addIds(full.trackIds);
+        }
+      }
+    }
+    if (!node) return null;
+    for (const key of tracks.keys()) order.add(key);
+    const ids = Array.from(order);
+    const missing = ids.filter((key) => !tracks.has(key));
+    // 每次仅补缺失元数据，限制并发。按歌单次序重排，保留成功批次和可读取的曲目。
+    async function loadBatch(batch) {
+      const result = await apiPostFormJson('https://music.163.com/api/v3/song/detail', {
+        c: JSON.stringify(batch.map((key) => ({ id: Number(key) }))),
+        ids: JSON.stringify(batch.map(Number)),
+      }).catch(() => null);
+      if (result) addTracks(result.songs);
+    }
+    const batchSize = 200;
+    for (let i = 0; i < missing.length; i += batchSize * 2) {
+      const page = missing.slice(i, i + batchSize * 2);
+      const jobs = [loadBatch(page.slice(0, batchSize))];
+      if (page.length > batchSize) jobs.push(loadBatch(page.slice(batchSize)));
+      await Promise.all(jobs);
+    }
+    return {
+      node,
+      tracks: ids.map((key) => tracks.get(key)).filter(Boolean),
+      trackCount: Number(node.trackCount) || total || ids.length,
+    };
+  }
+
   async function getPlaylistDetail(entity) {
     const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
     if (!id) return null;
@@ -477,15 +540,9 @@ function activate(coda) {
         songs: tracks,
       };
     }
-    const data = await apiGetJson('https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id));
-    const node = (data && (data.result || data.playlist)) || null;
-    if (!node) return null;
-    const rawTracks = Array.isArray(node.tracks) ? node.tracks : [];
-    const tracks = [];
-    for (let i = 0; i < Math.min(rawTracks.length, 150); i++) {
-      const t = parseTrack(rawTracks[i]);
-      if (t) tracks.push(t);
-    }
+    const result = await loadPlaylistTracks(id, entity && entity.trackCount);
+    if (!result) return null;
+    const { node, tracks, trackCount } = result;
     return {
       id,
       sourceId: 'netease',
@@ -493,7 +550,7 @@ function activate(coda) {
       name: String(node.name || '歌单'),
       coverUrl: neteaseCover(node.coverImgUrl || ''),
       description: String(node.description || ''),
-      trackCount: Number(node.trackCount || tracks.length) || tracks.length,
+      trackCount,
       tracks,
       songs: tracks,
     };
@@ -908,18 +965,16 @@ function activate(coda) {
               groupName: isSubscribed ? '收藏的歌单' : '创建的歌单',
               groupOrder: isSubscribed ? 20 : 10,
               isSubscribed,
+              isLikedPlaylist: !isSubscribed && Number(pl.specialType) === 5,
             };
           });
         },
         async getUserLibrary() {
-          const playlists = await library.getUserPlaylists().catch(() => []);
-          let likedSongs = [];
-          if (playlists[0] && playlists[0].id) {
-            const firstDetail = await getPlaylistDetail(playlists[0].id).catch(() => null);
-            if (firstDetail && Array.isArray(firstDetail.tracks)) {
-              likedSongs = firstDetail.tracks.slice(0, 100);
-            }
-          }
+          const playlists = await library.getUserPlaylists();
+          const liked = playlists.find((pl) => pl.isLikedPlaylist)
+            || playlists.find((pl) => !pl.isSubscribed && /(^我喜欢$|喜欢的音乐$)/.test(pl.name));
+          const detail = liked && liked.id ? await getPlaylistDetail(liked) : null;
+          const likedSongs = detail ? detail.tracks : [];
           return {
             sourceId: 'netease',
             playlists,

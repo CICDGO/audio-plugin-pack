@@ -237,6 +237,13 @@ function activate(coda) {
     return { uin, musicKey, loginType, isLoggedIn: uin !== '0' && Boolean(musicKey) };
   }
 
+  function requireMusicAuthorization(cookie) {
+    if (!extractAuthContext(cookie).isLoggedIn) {
+      throw new Error('QQ 音乐未完成播放授权，请在插件中心重新扫码登录');
+    }
+    return cookie;
+  }
+
   function makeSessionGuid(uin) {
     const seed = 'coda_qq_guid_' + (uin && uin !== '0' ? uin : 'guest');
     return String(coda.crypto.md5(seed, 'hex')).slice(0, 16);
@@ -316,19 +323,24 @@ function activate(coda) {
           songmid: [mid],
           songtype: [0],
           uin: auth.uin,
-          loginflag: auth.uin !== '0' ? 1 : 0,
+          loginflag: auth.isLoggedIn ? 1 : 0,
           platform: '20',
         },
       };
     }
     const { data } = await postMusicu(payload);
     let trialFallback = null;
+    let encrypted = false;
     for (let i = 0; i < profiles.length; i++) {
       const p = profiles[i];
       const rd = data && data['req_' + i] && data['req_' + i].data;
       const info = rd && Array.isArray(rd.midurlinfo) ? rd.midurlinfo[0] : null;
       const purl = String((info && (info.purl || info.wifiurl)) || '').trim();
-      if (!purl || isEncryptedPurl(purl, info)) continue;
+      if (isEncryptedPurl(purl, info)) {
+        encrypted = true;
+        continue;
+      }
+      if (!purl) continue;
       const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
       const item = {
         url: buildStreamUrl(rd, purl),
@@ -340,7 +352,7 @@ function activate(coda) {
       if (!isTrial) return { full: item, trial: trialFallback };
       if (!trialFallback) trialFallback = item;
     }
-    return { full: null, trial: trialFallback };
+    return { full: null, trial: trialFallback, encrypted };
   }
 
   async function postMusicu(payload, ck) {
@@ -367,7 +379,7 @@ function activate(coda) {
       try {
         res = await coda.net.fetch(url, { method: 'GET', cookies: false, redirect: 'manual', headers, timeout: 10000 });
       } catch (err) {
-        logWarn('QQ check_sig 重定向中断: ' + String(err && err.message || err));
+        logWarn('QQ 授权重定向中断');
         break;
       }
       const extra = collectSetCookies(res);
@@ -1089,8 +1101,12 @@ function activate(coda) {
           const profiles = selectQqAudioProfiles(quality, auth.isLoggedIn);
           const cachedMediaMid = song && song.data && song.data.mediaMid ? String(song.data.mediaMid).trim() : '';
           let trialFallback = null;
+          let encrypted = false;
+          let received = false;
           try {
             const first = await requestUrlGetVkeyBatch(mid, cachedMediaMid || mid, profiles, auth, guid);
+            received = true;
+            encrypted = first.encrypted;
             if (first.full) return first.full;
             if (first.trial) trialFallback = first.trial;
           } catch (_e) {}
@@ -1099,6 +1115,8 @@ function activate(coda) {
             if (resolvedMediaMid && resolvedMediaMid !== mid) {
               try {
                 const second = await requestUrlGetVkeyBatch(mid, resolvedMediaMid, profiles, auth, guid);
+                received = true;
+                encrypted = encrypted || second.encrypted;
                 if (second.full) return second.full;
                 if (second.trial && !trialFallback) trialFallback = second.trial;
               } catch (_e) {}
@@ -1110,13 +1128,16 @@ function activate(coda) {
               req: {
                 module: 'vkey.GetVkeyServer',
                 method: 'CgiGetVkey',
-                param: { guid, songmid: [mid], songtype: [0], uin: auth.uin, loginflag: auth.uin !== '0' ? 1 : 0, platform: '20' },
+                param: { guid, songmid: [mid], songtype: [0], uin: auth.uin, loginflag: auth.isLoggedIn ? 1 : 0, platform: '20' },
               },
             });
             const rd = data && data.req && data.req.data;
             const info = rd && Array.isArray(rd.midurlinfo) ? rd.midurlinfo[0] : null;
             const purl = String((info && (info.purl || info.wifiurl)) || '').trim();
-            if (purl && !isEncryptedPurl(purl, info)) {
+            received = true;
+            if (isEncryptedPurl(purl, info)) {
+              encrypted = true;
+            } else if (purl) {
               const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
               const legacy = {
                 url: buildStreamUrl(rd, purl),
@@ -1128,10 +1149,19 @@ function activate(coda) {
               if (!trialFallback) trialFallback = legacy;
             }
           } catch (_e) {}
+          if (savedCookie && !auth.isLoggedIn) {
+            return { unavailable: true, reason: 'login_required', message: 'QQ 音乐缺少播放授权，请在插件中心重新扫码登录' };
+          }
           if (trialFallback) return trialFallback;
-          return Number(song && song.fee) === 1
-            ? { unavailable: true, reason: 'vip_required', message: 'QQ 音乐该曲目受绿钻会员或版权/DRM 限制，请登录对应账号后重试' }
-            : { unavailable: true, reason: 'drm_protected', message: 'QQ 音乐未返回可播放明文音频流（可能受版权或 DRM 保护）' };
+          if (encrypted) {
+            return { unavailable: true, reason: 'drm_protected', message: 'QQ 音乐仅提供加密音频，请使用官方客户端播放' };
+          }
+          if (!received) {
+            return { unavailable: true, reason: 'network_error', message: 'QQ 音乐播放服务暂时无法连接，请稍后重试' };
+          }
+          return !auth.isLoggedIn && Number(song && song.fee) === 1
+            ? { unavailable: true, reason: 'vip_required', message: '该曲目需要会员或单独购买，请登录有权限的 QQ 音乐账号' }
+            : { unavailable: true, reason: 'unavailable', message: 'QQ 音乐未为当前账号返回可播放的音频，请检查授权与曲目权限' };
         },
       },
       'lyrics@1': {
@@ -1274,7 +1304,7 @@ function activate(coda) {
               if (d && d.musicid > 0) { extra.push('uin=' + d.musicid); extra.push('wxuin=' + d.musicid); }
               extra.push('tmeLoginType=1');
               if (extra.length > 0) cookies = mergeCookies(cookies, extra.join('; '));
-              savedCookie = cookies;
+              savedCookie = requireMusicAuthorization(cookies);
               return { status: 'confirmed', nickname: (d && d.nick) || 'QQ 音乐听友', avatarUrl: normalizeUrl((d && d.headimgurl) || ''), message: '登录成功', credentials: { cookie: cookies } };
             }
             return { status: 'waiting', message: '等待扫码确认' };
@@ -1299,7 +1329,7 @@ function activate(coda) {
             let collected = mergeCookies(cookieHdr, collectSetCookies(res));
             if (checkUrl.startsWith('http')) collected = await followCheckSig(checkUrl, collected);
             const oauthCookies = await exchangeQqOauth(collected).catch((err) => {
-              logWarn('QQ OAuth 换取 music_key 失败: ' + String(err && err.message || err));
+              logWarn('QQ 音乐授权未完成');
               return '';
             });
             if (oauthCookies) collected = mergeCookies(collected, oauthCookies);
@@ -1308,7 +1338,7 @@ function activate(coda) {
               collected = mergeCookies(collected, 'uin=' + uin);
             }
             const nickname = (fields[5] || '').trim() || extractPtNick(collected, uin, coda) || (uin !== '0' ? 'QQ 听友 (' + uin + ')' : 'QQ 音乐听友');
-            savedCookie = collected;
+            savedCookie = requireMusicAuthorization(collected);
             return { status: 'confirmed', nickname, avatarUrl: qqUserAvatar(uin), message: '登录成功', credentials: { cookie: collected } };
           }
           return { status: 'waiting', message: '等待扫码确认' };
@@ -1366,12 +1396,9 @@ function activate(coda) {
           let collected = await followCheckSig(jumpUrl, baseCk);
           const oauthCk = await exchangeQqOauth(collected).catch(() => '');
           if (oauthCk) collected = mergeCookies(collected, oauthCk);
-          if (collected.indexOf('p_skey=') < 0 && collected.indexOf('qqmusic_key=') < 0) {
-            throw new Error('QQ 快捷票据换取登录态未完成，请使用下方扫码登录');
-          }
           if (!getCookieValue(collected, 'uin')) collected = mergeCookies(collected, 'uin=' + cleanUin);
           const matched = (sess.accounts || []).find((a) => a.uin === cleanUin);
-          savedCookie = collected;
+          savedCookie = requireMusicAuthorization(collected);
           return {
             ok: true,
             nickname: (matched && matched.nickname) || extractPtNick(collected, cleanUin, coda) || ('QQ 听友 (' + cleanUin + ')'),

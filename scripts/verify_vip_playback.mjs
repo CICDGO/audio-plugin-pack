@@ -115,7 +115,7 @@ async function verifyKugouVipPlayback(loadPlugin) {
         assert.equal(body.token, 'kg_token_demo');
         assert.equal(body.vip, 6);
         assert.equal(body.tracker_param.viptoken, 'svip_tok_xyz');
-        assert.equal(body.resource.album_audio_id, 556677);
+        assert.equal(body.resource.album_audio_id, '556677');
         const expectedPrivKey = md5Hex(`${body.resource.hash}${KG_PRIV_KEY_SALT}1005${u.searchParams.get('mid')}880011`);
         assert.equal(body.tracker_param.key, expectedPrivKey);
         return {
@@ -159,7 +159,7 @@ async function verifyKugouVipPlayback(loadPlugin) {
     assert.equal(seenPaths.filter((p) => p === '/v1/get_union_vip').length, 1);
   }
 
-  // 3. 未登录游客：不请求 /v5/url 和 /v6/priv_url，直接走公开 H5 兜底
+  // 3. 未登录游客：公开 H5 已返回有效地址时，不再请求其他网关
   {
     const { coda, registered } = loadPlugin();
     const caps = registered.get('kugou').capabilities;

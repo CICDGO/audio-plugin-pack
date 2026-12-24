@@ -1,0 +1,77 @@
+// 用本地响应核对红心歌单识别、长歌单缺失详情补齐、顺序与部分请求失败。
+
+import assert from 'node:assert/strict';
+
+export async function verifyNeteaseLibrary({ coda, registered }) {
+  const caps = registered.get('netease').capabilities;
+  const { getUserPlaylists, getUserLibrary, getLikedSongs } = caps['library@1'];
+  const { getPlaylistDetail } = caps['catalog@1'];
+  const ids = Array.from({ length: 506 }, (_, i) => 9000 - i);
+  const song = (id) => ({ id, name: '模拟曲目' + id });
+  const liked = { id: 7, name: '红心', specialType: 5, trackCount: ids.length };
+  const ordinary = { id: 8, name: '普通自建歌单' };
+  let playlists = [{ ...liked, id: 9, subscribed: true }, ordinary, liked];
+  let first = { trackCount: ids.length, tracks: ids.slice(0, 10).map(song) };
+  let rejectBatch = false;
+  const calls = [];
+  const batches = [];
+  let active = 0;
+  let peak = 0;
+  const respond = (data) => ({ ok: true, status: 200, json: async () => data });
+  coda.net.fetch = async (input, options) => {
+    const url = new URL(input);
+    calls.push(url.pathname);
+    switch (url.pathname) {
+      case '/api/nuser/account/get':
+        return respond({ profile: { userId: 1 } });
+      case '/api/user/playlist':
+        return respond({ playlist: playlists });
+      case '/api/playlist/detail':
+        assert.equal(url.searchParams.get('id'), '7');
+        return respond({ result: first });
+      case '/api/v6/playlist/detail':
+        assert.equal(options.form.id, '7');
+        return respond({ playlist: { trackCount: ids.length, trackIds: ids.map((id) => ({ id })) } });
+      case '/api/v3/song/detail': {
+        const batch = JSON.parse(options.form.c).map((entry) => entry.id);
+        assert.deepEqual(batch, JSON.parse(options.form.ids));
+        batches.push(batch);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        if (rejectBatch && batch.includes(ids[10])) throw new Error('模拟批次超时');
+        return respond({ songs: batch.reverse().map(song) });
+      }
+      default:
+        throw new Error('意外请求 ' + url.pathname);
+    }
+  };
+  await caps['auth@1'].restoreSession({ cookie: 'MUSIC_U=offline' });
+  const summary = await getUserPlaylists();
+  assert.equal(calls.length, 2);
+  assert.equal(summary.find((pl) => pl.isLikedPlaylist).id, '7');
+  const full = await getUserLibrary();
+  assert.deepEqual(Array.from(full.likedSongs, (track) => Number(track.id)), ids);
+  assert.equal(peak, 2);
+  assert.deepEqual(batches.map((page) => page.length), [200, 200, 96]);
+  assert.deepEqual(batches.flat().sort((a, b) => b - a), ids.slice(10));
+
+  rejectBatch = true;
+  const partial = await getPlaylistDetail('7');
+  assert.equal(partial.trackCount, 506);
+  assert.deepEqual(Array.from(partial.tracks, (track) => Number(track.id)), [...ids.slice(0, 10), ...ids.slice(210)]);
+  rejectBatch = false;
+
+  first = { trackCount: ids.length, tracks: ids.map(song) };
+  playlists = [{ id: 7, name: '测试听友喜欢的音乐' }];
+  calls.length = 0;
+  assert.equal((await getLikedSongs()).length, 506);
+  assert.equal(calls.length, 3, '完整响应无需补查');
+  const detail = await getPlaylistDetail({ id: '7' });
+  assert.equal(detail.songs.length, 506);
+  assert.equal(detail.tracks.at(-1).id, String(ids.at(-1)));
+  playlists = [ordinary];
+  calls.length = 0;
+  assert.equal((await getLikedSongs()).length, 0, '普通歌单不应被导入红心');
+  assert.equal(calls.length, 2);
+}
