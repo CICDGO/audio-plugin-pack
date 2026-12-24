@@ -74,4 +74,32 @@ export async function verifyNeteaseLibrary({ coda, registered }) {
   calls.length = 0;
   assert.equal((await getLikedSongs()).length, 0, '普通歌单不应被导入红心');
   assert.equal(calls.length, 2);
+
+  const playback = caps['playback.audio@1'];
+  const track = { id: '7', durationMs: 257000 };
+  let privilege = { id: 7, playMaxBrLevel: 'higher', plLevel: 'standard' };
+  const formats = [];
+  coda.net.fetch = async (input, options) => {
+    const url = new URL(input);
+    if (url.pathname === '/api/v3/song/detail') {
+      assert.equal(options.form.ids, '[7]');
+      return respond({ privileges: [{ id: 1, st: -1 }, privilege] });
+    }
+    formats.push(options.form.encodeType);
+    return respond({ data: [{ br: 192000, url: 'https://audio.invalid/demo', time: 257000 }] });
+  };
+  let tiers = await playback.getTrackQualities(track);
+  assert.deepEqual(Array.from(tiers, (t) => t.id), ['higher', 'standard']);
+  assert.equal(tiers[0].selectable, false);
+  assert.equal(tiers[1].selectable, true);
+  privilege = { id: 7, playMaxBrLevel: 'jymaster', plLevel: 'exhigh' };
+  tiers = await playback.getTrackQualities(track);
+  assert.equal(tiers.length, 6);
+  assert.deepEqual(Array.from(tiers.filter((t) => t.available), (t) => t.id), ['exhigh', 'higher', 'standard']);
+  privilege = { id: 7, st: -1, plLevel: 'none' };
+  assert.ok((await playback.getTrackQualities(track)).every((t) => !t.selectable));
+  const audio = await playback.getAudioSource(track, 'lossless');
+  assert.equal(audio.quality, 'higher');
+  await playback.getAudioSource(track, 'standard');
+  assert.deepEqual(formats, ['flac', 'mp3']);
 }

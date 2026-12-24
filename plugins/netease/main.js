@@ -6,6 +6,29 @@ const DESKTOP_APPVER = '3.0.18.203152';
 const DESKTOP_OSVER = 'Microsoft-Windows-10-Professional-build-19045-64bit';
 const EAPI_KEY = 'e82ckenh8dichen8';
 
+// 档位从低到高排列，曲目上限和当前账号允许的播放上限分别判断。
+const AUDIO_LEVELS = [
+  { id: 'standard', label: '标准音质', badge: '128k', bitrateKbps: 128 },
+  { id: 'higher', label: '较高音质', badge: '192k', bitrateKbps: 192 },
+  { id: 'exhigh', label: '极高音质', badge: '320k', bitrateKbps: 320 },
+  { id: 'lossless', label: '无损音质', badge: 'FLAC', bitrateKbps: 999, requiresVip: true },
+  { id: 'hires', label: 'Hi-Res 臻音', badge: 'Hi-Res', requiresVip: true },
+  { id: 'jymaster', label: '超清母带', badge: 'Master', requiresVip: true },
+];
+
+function audioOptions(privilege, loggedIn) {
+  const max = privilege.playMaxBrLevel || privilege.maxBrLevel;
+  const limit = AUDIO_LEVELS.findIndex((tier) => tier.id === max);
+  const allowed = AUDIO_LEVELS.findIndex((tier) => tier.id === privilege.plLevel);
+  const blocked = Number(privilege.st) < 0 || privilege.plLevel === 'none' || privilege.pl === 0;
+  return AUDIO_LEVELS.filter((_, i) => limit < 0 || i <= limit).map((tier, i) => {
+    const restricted = blocked || (allowed >= 0 && i > allowed);
+    const available = !restricted;
+    const reason = blocked ? '暂无播放权限' : loggedIn ? '当前账号无此权限' : '需登录授权';
+    return { ...tier, available, selectable: available, reason: restricted ? reason : undefined };
+  }).reverse();
+}
+
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
@@ -91,6 +114,7 @@ function parseTrack(item) {
     albumId,
     albumName,
     durationMs: dur,
+    fee: Number(item.fee || 0),
     coverUrl: neteaseCover(pic),
   };
 }
@@ -714,26 +738,23 @@ function activate(coda) {
       },
       'playback.audio@1': {
         async getTrackQualities(song) {
-          const isVip = Number(song && song.fee) === 1;
-          const loggedIn = Boolean(savedCookie);
-          return [
-            { id: 'jymaster', label: '超清母带', detail: '24bit / 192kHz', badge: 'Master', bitrateKbps: 2400, requiresVip: true, available: true, selectable: true, reason: isVip && !loggedIn ? '需登录网易云会员' : undefined },
-            { id: 'hires', label: 'Hi-Res 臻音', detail: '24bit / 96kHz', badge: 'Hi-Res', bitrateKbps: 1700, requiresVip: true, available: true, selectable: true },
-            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true },
-            { id: 'exhigh', label: '极高音质', detail: '320 kbps', badge: '320k', bitrateKbps: 320, requiresVip: false, available: true, selectable: true },
-            { id: 'higher', label: '较高音质', detail: '192 kbps', badge: '192k', bitrateKbps: 192, requiresVip: false, available: true, selectable: true },
-            { id: 'standard', label: '标准音质', detail: '128 kbps', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
-          ];
+          const id = String((song && song.id) || '').trim();
+          if (!/^[1-9]\d*$/.test(id)) return [];
+          const data = await apiPostFormJson('https://music.163.com/api/v3/song/detail', {
+            c: JSON.stringify([{ id: Number(id) }]), ids: JSON.stringify([Number(id)]),
+          }, undefined, 1800).catch(() => null);
+          const rows = data && Array.isArray(data.privileges) ? data.privileges : [];
+          const privilege = rows.find((row) => row && String(row.id) === id);
+          return audioOptions(privilege || {}, hasLogin());
         },
         async getAudioSource(song, quality) {
           const id = song && song.id ? String(song.id) : '';
           if (!id) return { unavailable: true, reason: 'unavailable', message: '网易云音乐缺少有效的曲目 ID' };
-          const map = { jymaster: 'jymaster', hires: 'hires', lossless: 'lossless', exhigh: 'exhigh', higher: 'higher', standard: 'standard' };
-          const level = map[quality] || 'standard';
+          const level = AUDIO_LEVELS.some((tier) => tier.id === quality) ? quality : 'standard';
           const data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
             ids: '[' + id + ']',
             level,
-            encodeType: 'mp3',
+            encodeType: ['jymaster', 'hires', 'lossless'].includes(level) ? 'flac' : 'mp3',
           });
           const item = data && Array.isArray(data.data) ? data.data[0] : null;
           const rawUrl = item && item.url ? String(item.url) : '';
@@ -744,9 +765,10 @@ function activate(coda) {
               : { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐该曲目暂无版权或不可播放' };
           }
           const br = Number(item.br || 128000) || 128000;
-          const actualLevel = item.level || (br >= 700000 ? 'lossless' : br >= 300000 ? 'exhigh' : 'standard');
+          const actualLevel = item.level || (String(item.type).toLowerCase() === 'flac' || br >= 700000
+            ? 'lossless' : br >= 300000 ? 'exhigh' : br >= 192000 ? 'higher' : 'standard');
           const returnedMs = Number(item.time || 0) || 0;
-          const isTrial = Boolean(item.freeTrialInfo) || (returnedMs > 0 && returnedMs <= 65000);
+          const isTrial = Boolean(item.freeTrialInfo) || (returnedMs > 0 && returnedMs <= 65000 && song.durationMs > 90000);
           return {
             url: normalizeUrl(rawUrl),
             quality: actualLevel,

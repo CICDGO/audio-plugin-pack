@@ -5,7 +5,7 @@
     "zh-Hans": "Apple Music",
     "en": "Apple Music"
   },
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "Community Contributors",
   "description": "Apple 官方榜单、精选歌单与高清封面；支持配置 MusicKit 授权后同步资料库",
   "brandColor": "#FA2D48",

@@ -1,14 +1,14 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798101352486,
+  "updatedAt": 1798101763027,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "author": "Community Contributors",
       "description": "Apple 官方榜单、精选歌单与高清封面；支持配置 MusicKit 授权后同步资料库",
       "brandColor": "#FA2D48",
@@ -88,15 +88,15 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "e2de43d2e8df0fd685f7bf7ae77c5dc0162cf60a3b52751b013cef8a533aa991",
-      "sizeBytes": 18563
+      "sha256": "14ae80b54d3baf3ce23a8b28c01e3390a587c87fac1150816646d68210bb7d82",
+      "sizeBytes": 18564
     },
     {
       "id": "netease",
       "sourceId": "netease",
       "name": "网易云音乐",
       "shortName": "网易云",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "author": "Community Contributors",
       "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
       "brandColor": "#E60026",
@@ -228,8 +228,8 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "6e6f95f3327cbfdd02da028037365a100fe0d4aad2fdefea616cd816b7b250c0",
-      "sizeBytes": 26236
+      "sha256": "994c212c7faf68183feaf569918d8421fa34c45bd94536c233e3b740fbe73699",
+      "sizeBytes": 26596
     },
     {
       "id": "qqmusic",
@@ -560,7 +560,7 @@
       "sourceId": "kuwo",
       "name": "酷我音乐",
       "shortName": "酷我",
-      "version": "1.1.2",
+      "version": "1.1.3",
       "author": "Community Contributors",
       "description": "酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、高码公开流、同步歌词与听友热评；支持官方网页登录与 Cookie 导入",
       "brandColor": "#F59E0B",
@@ -648,7 +648,7 @@
       },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "a42abb5e7792afe41766e63e9aa8d551ae0f46b79b275734b11c51743bbb9599",
+      "sha256": "acb2a9c47c2240d74ae7517a34d50f654859dc6027152e975bb0aaffd800f6bb",
       "sizeBytes": 34800
     },
     {
@@ -656,7 +656,7 @@
       "sourceId": "qishui",
       "name": "汽水音乐",
       "shortName": "汽水",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Community Contributors",
       "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页",
       "brandColor": "#10B981",
@@ -747,7 +747,7 @@
       },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "7a22c30b84502aa4e46494e1ac876d14b065efb0c7d1467cc14d940035f4d7ac",
+      "sha256": "58cd34dec3c8cb3da61648f286c424765891df806bf5e293c2ea7759478fd089",
       "sizeBytes": 24798
     },
     {
@@ -755,7 +755,7 @@
       "sourceId": "bilibili",
       "name": "哔哩哔哩音乐",
       "shortName": "B站音乐",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "author": "Community Contributors",
       "description": "B 站音乐区排行榜、UP 主与音乐搜索、高清音频流直连与视频热评；支持 B 站官方扫码与收藏夹同步",
       "brandColor": "#FB7299",
@@ -850,7 +850,7 @@
       },
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "0617648c235a877c431f45acab6683c40d9b5ca480bebd6f982fc3fc2818550f",
+      "sha256": "5c387bbd3c7e878cc0d05da5078f7b256c9d147fa9652688ef026248f450b514",
       "sizeBytes": 19012
     }
   ]
