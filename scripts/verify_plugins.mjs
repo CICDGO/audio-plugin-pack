@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { verifySearchFallback } from './verify_search_fallback.mjs';
+import { verifyMiguSearch } from './verify_migu_search.mjs';
 import { verifyLibrarySummary } from './verify_library_summary.mjs';
 import { verifyNeteaseLibrary } from './verify_netease_library.mjs';
 import { verifyPlaybackSessions } from './verify_playback_sessions.mjs';
@@ -543,7 +544,8 @@ async function main() {
 
     const caps = srcDef.capabilities;
     if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
-    if (id === 'kugou' || id === 'qqmusic') {
+    if (id === 'migu') await verifyMiguSearch((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
+    if (id === 'kugou' || id === 'qqmusic' || id === 'migu') {
       try {
         await verifyVipPlayback(id, () => loadPluginInSandbox(pluginDir, manifest));
         await verifyPlaybackSessions(id, () => loadPluginInSandbox(pluginDir, manifest));

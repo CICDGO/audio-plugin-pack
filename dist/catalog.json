@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798102449569,
+  "updatedAt": 1798102695308,
   "plugins": [
     {
       "id": "itunes",
@@ -450,6 +450,110 @@
       "url": "packages/kugou.codaplugin",
       "sha256": "7ba994c79a54a5eabe6e078499501062cf6e0da83954e424bb5b37b55dd61aa0",
       "sizeBytes": 27630
+    },
+    {
+      "id": "migu",
+      "sourceId": "migu",
+      "name": "咪咕音乐",
+      "shortName": "咪咕",
+      "version": "1.0.0",
+      "author": "Community Contributors",
+      "description": "咪咕尖叫热榜、精选歌单、全网单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方公开与登录态音质直链、同步歌词；支持官方网页登录与 Cookie 导入",
+      "brandColor": "#E11D48",
+      "palette": [
+        "#E11D48",
+        "#FB7185",
+        "#3B0A1A",
+        "#1C050D"
+      ],
+      "glyph": "M",
+      "order": 35,
+      "overseas": false,
+      "authBadges": [
+        "官方网页",
+        "Cookie"
+      ],
+      "capabilities": [
+        "recommendations@1",
+        "search@1",
+        "playback.audio@1",
+        "lyrics@1",
+        "catalog@1",
+        "explore@1",
+        "auth@1"
+      ],
+      "profile": {
+        "defaultQuality": "exhigh",
+        "supportsQualitySwitch": true,
+        "qualities": [
+          {
+            "id": "lossless",
+            "label": "无损音质",
+            "detail": "SQ FLAC（登录 VIP）",
+            "badge": "FLAC",
+            "bitrateKbps": 999,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "exhigh",
+            "label": "极高音质",
+            "detail": "HQ 320 kbps（登录可用）",
+            "badge": "320k",
+            "bitrateKbps": 320,
+            "requiresVip": true,
+            "selectable": true
+          },
+          {
+            "id": "standard",
+            "label": "标准音质",
+            "detail": "PQ 128 kbps",
+            "badge": "128k",
+            "bitrateKbps": 128,
+            "requiresVip": false,
+            "selectable": true
+          }
+        ],
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": [
+            "flac",
+            "mp3"
+          ]
+        },
+        "lyrics": {
+          "formats": [
+            "lrc"
+          ],
+          "supportsTranslation": false,
+          "supportsRomanization": false,
+          "supportsWordByWord": false,
+          "allowCommunityFallback": true
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "尖叫热榜",
+            "精选歌单"
+          ]
+        }
+      },
+      "iconUrl": "icons/migu.png",
+      "url": "packages/migu.codaplugin",
+      "sha256": "44a41dc8dd3fd23c599be72270b25c31b820a2cb1894401e169141347c562a29",
+      "sizeBytes": 19912
     },
     {
       "id": "kuwo",
