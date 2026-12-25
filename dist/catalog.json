@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798166920633,
+  "updatedAt": 1798168383083,
   "plugins": [
     {
       "id": "itunes",
@@ -96,7 +96,7 @@
       "sourceId": "netease",
       "name": "网易云音乐",
       "shortName": "网易云",
-      "version": "1.0.4",
+      "version": "1.0.5",
       "author": "Community Contributors",
       "description": "热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单",
       "brandColor": "#E60026",
@@ -228,7 +228,7 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "202ffc001b3732ec54e0396e8200d64726a742ce09ec4b7bb4dbbe77e54b2add",
+      "sha256": "141c377429904f436443c3cbf068dab342ce97cfc7fe5666e3b473118fe07b6b",
       "sizeBytes": 27685
     },
     {
@@ -236,7 +236,7 @@
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.7",
+      "version": "1.1.8",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -341,15 +341,15 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "3c0c2aeacf32e64947a72624d66e27369f61784dc2e802d5edccc1e78e5e5fb8",
-      "sizeBytes": 38614
+      "sha256": "dd2b3ac63fc1b38f0732b909c4018f96e4f6dba980487fb55ad480ad8ff99796",
+      "sizeBytes": 38613
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.1.4",
+      "version": "1.1.5",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词、云端个人歌单同步及官方登录态 VIP 音频解析；支持官方扫码与手机验证码登录",
       "brandColor": "#0088FF",
@@ -448,15 +448,15 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "10b693498fc311797dd12f6342094d9682c3d1f3b82881dc7c987fd8f7f7a4d2",
-      "sizeBytes": 31079
+      "sha256": "aa44946c4bb8ae47b2b42a98cf2b62b3876f4f2166f88a2eaea45a908678cd41",
+      "sizeBytes": 31080
     },
     {
       "id": "migu",
       "sourceId": "migu",
       "name": "咪咕音乐",
       "shortName": "咪咕",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Community Contributors",
       "description": "咪咕尖叫热榜、精选歌单、全网单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方公开与登录态音质直链、同步歌词；支持官方网页登录与 Cookie 导入",
       "brandColor": "#E11D48",
@@ -552,7 +552,7 @@
       },
       "iconUrl": "icons/migu.png",
       "url": "packages/migu.codaplugin",
-      "sha256": "eda7f93291b01a1c471f635de381dcf6dcbe2bceaf6beb996115263dd46d7041",
+      "sha256": "71c2e3b34a771a496a9591386b7776d7be4211850dafe85545609eb1b018c50f",
       "sizeBytes": 19953
     },
     {
