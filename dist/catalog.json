@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798102695308,
+  "updatedAt": 1798163634031,
   "plugins": [
     {
       "id": "itunes",
@@ -228,8 +228,8 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "994c212c7faf68183feaf569918d8421fa34c45bd94536c233e3b740fbe73699",
-      "sizeBytes": 26596
+      "sha256": "202ffc001b3732ec54e0396e8200d64726a742ce09ec4b7bb4dbbe77e54b2add",
+      "sizeBytes": 27685
     },
     {
       "id": "qqmusic",
@@ -341,8 +341,8 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "f22b56573e75ff53b8a49ec7bd2c705e30708df8c86aa86f5f092e11c3cfd491",
-      "sizeBytes": 38111
+      "sha256": "3c0c2aeacf32e64947a72624d66e27369f61784dc2e802d5edccc1e78e5e5fb8",
+      "sizeBytes": 38614
     },
     {
       "id": "kugou",
@@ -448,8 +448,8 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "7ba994c79a54a5eabe6e078499501062cf6e0da83954e424bb5b37b55dd61aa0",
-      "sizeBytes": 27630
+      "sha256": "10b693498fc311797dd12f6342094d9682c3d1f3b82881dc7c987fd8f7f7a4d2",
+      "sizeBytes": 31079
     },
     {
       "id": "migu",
