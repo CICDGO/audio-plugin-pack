@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798163634031,
+  "updatedAt": 1798166920633,
   "plugins": [
     {
       "id": "itunes",
@@ -552,8 +552,8 @@
       },
       "iconUrl": "icons/migu.png",
       "url": "packages/migu.codaplugin",
-      "sha256": "44a41dc8dd3fd23c599be72270b25c31b820a2cb1894401e169141347c562a29",
-      "sizeBytes": 19912
+      "sha256": "eda7f93291b01a1c471f635de381dcf6dcbe2bceaf6beb996115263dd46d7041",
+      "sizeBytes": 19953
     },
     {
       "id": "kuwo",
