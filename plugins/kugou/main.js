@@ -83,6 +83,15 @@ function getCookieVal(cookie, key) {
   return '';
 }
 
+// 曲库标识可能超过安全整数范围，空值和占位的 0 不应遮住下一项。
+function numericId(...values) {
+  for (const value of values) {
+    const id = String(value || '').trim();
+    if (/^\d+$/.test(id) && !/^0+$/.test(id)) return id;
+  }
+  return '';
+}
+
 function parseKugouRow(item) {
   if (!item) return null;
   const hash = String(item.hash || item.filehash || '').trim();
@@ -97,14 +106,14 @@ function parseKugouRow(item) {
   const artist = String(item.singername || '').trim() || singerInfo.map((x) => x && x.name).filter(Boolean).join(' / ') || fbArtist;
   const artistId = String((singerInfo[0] && singerInfo[0].id) || item.singerid || '');
   const album = String(item.album_name || (item.albuminfo && item.albuminfo.name) || '');
-  const albumId = String(item.album_id || (item.albuminfo && item.albuminfo.id) || '');
+  const albumId = numericId(item.album_id, item.albumid, item.albuminfo && item.albuminfo.id);
   const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.duration || 0) || 0) * 1000;
   const rawCover = String(item.cover || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
-  const albumAudioId = String(item.album_audio_id || item.audio_id || item.MixSongID || '').trim();
+  const albumAudioId = numericId(item.album_audio_id, item.audio_id, item.MixSongID);
   const hqHash = String(item['320hash'] || item.hqhash || '').trim();
   const sqHash = String(item.sqhash || item.flac_hash || '').trim();
   const extraData = {};
-  if (albumAudioId && /^\d+$/.test(albumAudioId) && albumAudioId !== '0') extraData.albumAudioId = albumAudioId;
+  if (albumAudioId) extraData.albumAudioId = albumAudioId;
   if (hqHash && hqHash.toLowerCase() !== hash.toLowerCase()) extraData.hqHash = hqHash;
   if (sqHash && sqHash.toLowerCase() !== hash.toLowerCase()) extraData.sqHash = sqHash;
   return {
@@ -117,6 +126,7 @@ function parseKugouRow(item) {
     album: { id: albumId, name: album },
     albumId,
     albumName: album,
+    fee: item.fee == null ? undefined : Number(item.fee) || 0,
     durationMs: durMs,
     coverUrl: formatKugouImg(rawCover, 400),
     data: Object.keys(extraData).length > 0 ? extraData : undefined,
@@ -138,8 +148,29 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let likedCollectionMeta = null;
   let vipCache = null;
   const qrSessions = Object.create(null);
+  let smsSession = null;
+
+  function domesticMobile(params) {
+    const region = String((params && params.countryCode) || '86').trim().replace(/^\+/, '');
+    const phone = String((params && params.phone) || '').replace(/[\s()-]/g, '')
+      .replace(/^(?:\+86|0086|86)(?=1\d{10}$)/, '');
+    if (region !== '86' || !/^1[3-9]\d{9}$/.test(phone)) throw new Error('请输入正确的 11 位手机号');
+    return phone;
+  }
+
+  function checkSmsResponse(res, data, action) {
+    const code = Number(data && (data.error_code || data.errcode || data.err_code) || 0);
+    if (res.ok !== false && data && Number(data.status) === 1 && !code) return;
+    if ([20017, 20028, 20035].includes(code)) {
+      throw new Error('酷狗要求在手机端完成安全验证（' + code + '），请切换到「扫码登录」');
+    }
+    if (code === 20010) throw new Error('酷狗未接受本次' + action + '请求（20010），请核对手机号或切换到「扫码登录」');
+    const reason = code || Number(res.status) >= 400 && Number(res.status);
+    throw new Error('酷狗' + action + '失败' + (reason ? '（错误码 ' + reason + '）' : '') + '，请稍后重试');
+  }
 
   function buildSignedQuery(params, isAndroid, bodyStr) {
     const keys = Object.keys(params).sort();
@@ -163,7 +194,7 @@ function activate(coda) {
     return hexToDecimalString(hex);
   }
 
-  // 只在用户发起扫码时注册设备，凭据与设备信息随同一次授权保存。
+  // 只在用户主动发起登录时注册设备，凭据与设备信息随同一次授权保存。
   async function registerDeviceDfid(mid, uid, uuidSeed) {
     const cleanMid = String(mid || makeDeviceMid(uid || 'guest')).trim();
     const cleanUid = String(uid || '0').trim() || '0';
@@ -197,7 +228,10 @@ function activate(coda) {
 
   function getAuthPair(ck) {
     const raw = ck !== undefined ? String(ck || '') : savedCookie;
-    const uid = getCookieVal(raw, 'userid') || getCookieVal(raw, 'KugooID');
+    const userid = getCookieVal(raw, 'userid');
+    const kugooId = getCookieVal(raw, 'KugooID');
+    const rawUid = userid && userid !== '0' ? userid : kugooId;
+    const uid = rawUid === '0' ? '' : rawUid;
     const token = getCookieVal(raw, 'token') || getCookieVal(raw, 't');
     const mid = getCookieVal(raw, 'KUGOU_API_MID') || getCookieVal(raw, 'kg_mid') || getCookieVal(raw, 'mid') || makeDeviceMid(uid);
     const cookieDfid = getCookieVal(raw, 'dfid') || getCookieVal(raw, 'kg_dfid');
@@ -208,14 +242,37 @@ function activate(coda) {
     return { uid, token, mid, dfid, vipToken, vipType, appScope };
   }
 
-  function rejectedSession(payload) {
-    const code = Number(payload && (payload.error_code || payload.errcode || payload.err_code));
-    return code === 20017 || code === 20018;
+  function responseError(payload) {
+    return Number(payload && (payload.error_code || payload.errcode || payload.err_code)) || 0;
+  }
+
+  // 保留明确的授权拒绝，网关故障不能当成一次有效的会员或版权查询。
+  async function readPlaybackReply(res) {
+    if (Number(res.status) === 401) return null;
+    const payload = await res.json();
+    const code = responseError(payload);
+    if (code === 20017 || code === 20018) return null;
+    if (res.ok === false || Number(res.status) >= 400 || !payload || typeof payload !== 'object'
+      || Array.isArray(payload) || !Object.keys(payload).length) {
+      throw new Error('酷狗播放服务响应异常');
+    }
+    return payload;
+  }
+
+  function unsuccessful(payload) {
+    return responseError(payload) !== 0 || Number(payload.status) === 0;
+  }
+
+  // /v6/priv_url 单曲条目及 relate_goods 在正常响应中也会携带 status: 0，不能与顶层接口失败混淆。
+  function rowUnsuccessful(entry) {
+    return responseError(entry) !== 0
+      || Number(entry._errno || 0) !== 0
+      || (entry.status != null && Number(entry.status) < 0);
   }
 
   function requireSession(cookie) {
     const auth = getAuthPair(cookie);
-    if (!auth.uid || auth.uid === '0' || !auth.token) {
+    if (!auth.uid || !auth.token) {
       throw new Error('酷狗未返回完整的账号授权，请重新登录');
     }
     return cookie;
@@ -235,7 +292,7 @@ function activate(coda) {
   }
 
   // 查询已登录用户的官方会员状态与 vip_token（供 /v6/priv_url 与会员徽章使用，按会话缓存 10 分钟）。
-  async function fetchVipInfo(ck, resolvedAuth) {
+  async function fetchVipInfo(ck, resolvedAuth, timeoutMs) {
     const auth = resolvedAuth || getAuthPair(ck);
     if (!auth.uid || !auth.token) return { isVip: false, vipType: 0, vipToken: '' };
     const cacheKey = auth.uid + ':' + auth.token;
@@ -259,16 +316,22 @@ function activate(coda) {
       const res = await coda.net.fetch('https://kugouvip.kugou.com/v1/get_union_vip?' + q, {
         cookies: false,
         headers: buildAndroidHeaders(auth, clienttime),
-        timeout: 6000,
+        timeout: timeoutMs || 2500,
       });
-      const payload = await res.json();
-      if (rejectedSession(payload)) {
+      const payload = await readPlaybackReply(res);
+      if (!payload) {
         return { isVip: false, vipType: 0, vipToken: '', authRejected: true };
       }
-      const d = (payload && payload.data) || {};
-      const busiList = Array.isArray(d.busi_vip) ? d.busi_vip : [];
-      const activeBusi = busiList.find((x) => x && (Number(x.is_vip || 0) === 1 || Number(x.vip_type || 0) > 0)) || busiList[0] || {};
+      if (unsuccessful(payload)) return { isVip: false, vipType: 0, vipToken: '' };
+      const d = payload.data || {};
+      const busiList = Array.isArray(d.busi_vip) ? d.busi_vip.filter(Boolean) : [];
+      const activeBusi = busiList.find((x) => Number(x.is_vip) === 1)
+        || busiList.find((x) => x.is_vip == null && Number(x.vip_type) > 0)
+        || busiList[0] || {};
       const reported = d.is_vip != null ? d.is_vip : activeBusi.is_vip;
+      if (reported == null && d.vip_type == null && activeBusi.vip_type == null) {
+        return { isVip: false, vipType: 0, vipToken: '' };
+      }
       const tier = Number(d.vip_type || activeBusi.vip_type || 0) || 0;
       const isVip = reported != null ? Number(reported) === 1 : tier > 0;
       const vipType = isVip ? tier : 0;
@@ -277,7 +340,7 @@ function activate(coda) {
       vipCache = { key: cacheKey, info, expires: Date.now() + 600000 };
       return info;
     } catch (_e) {
-      return fallback;
+      return { isVip: false, vipType: 0, vipToken: '' };
     }
   }
 
@@ -287,9 +350,9 @@ function activate(coda) {
     return n < 5000 ? n * 1000 : n;
   }
 
-  function qualityLabelFrom(br, extName) {
+  function qualityLabelFrom(br, extName, hasBitrate) {
     const ext = String(extName || '').toLowerCase();
-    if (ext === 'flac' || br >= 700000) return 'lossless';
+    if (br >= 700000 || (!hasBitrate && ext === 'flac')) return 'lossless';
     if (br >= 300000) return 'exhigh';
     if (br >= 192000) return 'higher';
     return 'standard';
@@ -335,20 +398,28 @@ function activate(coda) {
     return out;
   }
 
+  function markedTrial(data) {
+    return Number(data.is_free_part) === 1
+      || Number(data.free_part) === 1
+      || String(data.tracker_type || '').toLowerCase() === 'part';
+  }
+
   function parseV5AudioResponse(data, song) {
-    if (!data || typeof data !== 'object') return null;
+    if (unsuccessful(data)) return null;
     const url = pickFirstHttpUrl(data.url) || pickFirstHttpUrl(data.backupUrl) || pickFirstHttpUrl(data.backup_url);
     if (!url) return null;
-    const br = normalizeBitrate(data.bitRate || data.bitrate || 128);
+    const rawBr = Number(data.bitRate || data.bitrate || 0) || 0;
+    const ext = String(data.extName || data.extname || '').toLowerCase();
+    const br = rawBr > 0 ? normalizeBitrate(rawBr) : (ext === 'flac' ? 0 : 128000);
     const timeLenSec = Number(data.timeLength || data.duration || 0) || 0;
     const durationMs = timeLenSec > 10000 ? timeLenSec : timeLenSec * 1000;
     const songDur = Number((song && song.durationMs) || 0) || 0;
-    const isTrial = Number(data.is_free_part || data.free_part || 0) === 1
+    const isTrial = markedTrial(data)
       || isKugouTrialUrl(url)
       || (durationMs > 0 && durationMs <= 65000 && songDur > 90000);
     return {
       url,
-      quality: qualityLabelFrom(br, data.extName || data.extname),
+      quality: qualityLabelFrom(br, data.extName || data.extname, rawBr > 0),
       bitrate: br,
       durationMs: durationMs || undefined,
       isTrial,
@@ -356,46 +427,46 @@ function activate(coda) {
     };
   }
 
-  function parsePrivV6AudioResponse(payload, song) {
-    const list = payload && Array.isArray(payload.data) ? payload.data : [];
+  function parsePrivV6AudioResponse(payload, song, quality) {
+    if (unsuccessful(payload) || !Array.isArray(payload.data)) return null;
     const songDur = Number((song && song.durationMs) || 0) || 0;
     let trialCandidate = null;
     const nodes = [];
-    for (let i = 0; i < list.length; i++) {
-      const entry = list[i];
-      if (!entry || typeof entry !== 'object') continue;
-      nodes.push(entry);
-      if (entry.info && typeof entry.info === 'object') nodes.push(Object.assign({}, entry, entry.info));
-      if (Array.isArray(entry.relate_goods)) {
-        for (let j = 0; j < entry.relate_goods.length; j++) {
-          const rg = entry.relate_goods[j];
-          if (rg && typeof rg === 'object') {
-            nodes.push(rg);
-            if (rg.info && typeof rg.info === 'object') nodes.push(Object.assign({}, rg, rg.info));
-          }
-        }
+    // 地址与权限可能分布在同一条记录及其 info，不能先把裸地址当成完整曲目。
+    function addNode(entry, parentTrial, includeRelated) {
+      if (!entry || typeof entry !== 'object' || rowUnsuccessful(entry)) return;
+      const details = entry.info && typeof entry.info === 'object' ? entry.info : {};
+      if (rowUnsuccessful(details)) return;
+      const trial = parentTrial || markedTrial(entry) || markedTrial(details);
+      nodes.push({ data: Object.assign({}, entry, details), trial });
+      if (includeRelated && Array.isArray(entry.relate_goods)) {
+        for (const row of entry.relate_goods) addNode(row, trial, false);
       }
     }
+    for (const entry of payload.data) addNode(entry, markedTrial(payload), true);
     let bestFull = null;
     for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
+      const n = nodes[i].data;
       const url = pickFirstHttpUrl(n.tracker_url) || pickFirstHttpUrl(n.url) || pickFirstHttpUrl(n.backup_url) || pickFirstHttpUrl(n.backupUrl);
       if (!url) continue;
-      const br = normalizeBitrate(n.bitrate || n.bitRate || 128);
+      const rawBr = Number(n.bitrate || n.bitRate || 0) || 0;
+      const ext = String(n.extname || n.extName || '').toLowerCase();
+      const br = rawBr > 0 ? normalizeBitrate(rawBr) : (ext === 'flac' ? 0 : 128000);
       const rawDur = Number(n.duration || n.timeLength || 0) || 0;
       const durationMs = rawDur > 10000 ? rawDur : rawDur * 1000;
-      const isTrial = Number(n.is_free_part || n.free_part || 0) === 1
+      const isTrial = nodes[i].trial
         || isKugouTrialUrl(url)
         || (durationMs > 0 && durationMs <= 65000 && songDur > 90000);
       const item = {
         url,
-        quality: qualityLabelFrom(br, n.extname || n.extName),
+        quality: qualityLabelFrom(br, n.extname || n.extName, rawBr > 0),
         bitrate: br,
         durationMs: durationMs || undefined,
         isTrial,
         resolvedBy: '酷狗音乐',
       };
       if (!isTrial) {
+        if (item.quality === quality) return item;
         if (!bestFull || item.bitrate > bestFull.bitrate) bestFull = item;
       } else if (!trialCandidate) {
         trialCandidate = item;
@@ -404,13 +475,13 @@ function activate(coda) {
     return bestFull || trialCandidate;
   }
 
-  async function fetchV5Url(song, hash, kgQuality, auth) {
+  async function fetchV5Url(song, hash, kgQuality, auth, timeoutMs) {
     const clienttime = String(Math.floor(Date.now() / 1000));
-    const albumId = Number((song && (song.albumId || (song.album && song.album.id))) || 0) || 0;
-    const albumAudioId = String((song && song.data && song.data.albumAudioId) || '0').trim();
+    const albumId = numericId(song.albumId, song.album && song.album.id) || '0';
+    const albumAudioId = numericId(song.data && song.data.albumAudioId) || '0';
     const params = {
-      album_audio_id: /^\d+$/.test(albumAudioId) ? albumAudioId : '0',
-      album_id: String(albumId),
+      album_audio_id: albumAudioId,
+      album_id: albumId,
       appid: KUGOU_ANDROID_APPID,
       area_code: '1',
       behavior: 'play',
@@ -439,18 +510,17 @@ function activate(coda) {
     const res = await coda.net.fetch('https://gateway.kugou.com/v5/url?' + q, {
       cookies: false,
       headers: buildAndroidHeaders(auth, clienttime, { 'x-router': 'trackercdn.kugou.com' }),
-      timeout: 8000,
+      timeout: timeoutMs || 3000,
     });
-    const data = await res.json();
-    return { hit: parseV5AudioResponse(data, song), authRejected: rejectedSession(data) };
+    const data = await readPlaybackReply(res);
+    return { hit: data && parseV5AudioResponse(data, song), authRejected: !data };
   }
 
-  async function fetchPrivUrlV6(song, hash, auth, vipInfo) {
+  async function fetchPrivUrlV6(song, hash, auth, vipInfo, quality, timeoutMs) {
     const nowMs = Date.now();
     const clienttime = String(Math.floor(nowMs / 1000));
     // /v6/priv_url 要求 resource.album_audio_id 必须是字符串类型，传数字会触发 20010 参数错误。
-    const albumAudioIdRaw = String((song && song.data && song.data.albumAudioId) || '').trim();
-    const albumAudioId = /^\d+$/.test(albumAudioIdRaw) && albumAudioIdRaw !== '0' ? albumAudioIdRaw : '';
+    const albumAudioId = numericId(song.data && song.data.albumAudioId);
     const lowerHash = hash.toLowerCase();
     const uidStr = String(auth.uid || '0').trim() || '0';
     const tokenStr = String(auth.token || '').trim();
@@ -507,10 +577,10 @@ function activate(coda) {
         'Content-Type': 'application/json',
         'x-router': 'tracker.kugou.com',
       }),
-      timeout: 8000,
+      timeout: timeoutMs || 3500,
     });
-    const payload = await res.json();
-    return { hit: parsePrivV6AudioResponse(payload, song), authRejected: rejectedSession(payload) };
+    const payload = await readPlaybackReply(res);
+    return { hit: payload && parsePrivV6AudioResponse(payload, song, quality), authRejected: !payload };
   }
 
   async function searchSongs(keyword, limit, offset) {
@@ -710,14 +780,122 @@ function activate(coda) {
     } catch (_e) { return null; }
   }
 
+  async function fetchCloudPlaylistPage(globalCollectionId, offset, limit, expected) {
+    const auth = getAuthPair();
+    if (!auth.uid || !auth.token) throw new Error('请先登录酷狗音乐账号');
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    let useAndroid = auth.appScope === KUGOU_ANDROID_APPID || !auth.appScope;
+
+    async function fetchPage(beginIdx, android) {
+      const clienttime = String(android ? Math.floor(Date.now() / 1000) : Date.now());
+      const params = {
+        appid: android ? KUGOU_ANDROID_APPID : KUGOU_APPID,
+        clienttime, clientver: android ? KUGOU_PRIV_VER : KUGOU_CLIENT_VER,
+        dfid: auth.dfid, mid: auth.mid, uuid: android ? '-' : auth.mid,
+        token: auth.token, userid: auth.uid, global_collection_id: globalCollectionId,
+        pagesize: String(lim), area_code: '1', begin_idx: String(beginIdx),
+      };
+      Object.assign(params, android
+        ? { mode: '1', personal_switch: '1', plat: '1', type: '1' }
+        : { platid: '4', srcappid: KUGOU_SRC_APPID, page: String(1 + Math.floor(beginIdx / lim)),
+            type: '0', need_sort: '1', module: 'CloudMusic' });
+      const q = buildSignedQuery(params, android);
+      const res = await coda.net.fetch('https://gateway.kugou.com/pubsongs/v2/get_other_list_file_nofilt?' + q, {
+        cookies: false, headers: android ? buildAndroidHeaders(auth, clienttime) : { 'User-Agent': UA }, timeout: 10000,
+      });
+      const result = await res.json();
+      if (!Array.isArray(result && result.data && result.data.songs)) throw new Error('酷狗云端歌单未返回曲目');
+      return result.data;
+    }
+
+    let page = await fetchPage(off, useAndroid).catch(() => null);
+    if (!page && !off && !auth.appScope) {
+      useAndroid = !useAndroid;
+      page = await fetchPage(off, useAndroid).catch(() => null);
+    }
+    if (!page) throw new Error('酷狗云端歌单加载失败，请检查账号授权');
+    const rows = page.songs;
+    const items = rows.map(parseKugouRow).filter(Boolean);
+    const total = Number(page.total || page.total_count) || Number(expected) || 0;
+    const nextOffset = off + rows.length;
+    return {
+      items,
+      rawCount: rows.length,
+      total: Math.max(total, nextOffset),
+      offset: off,
+      limit: lim,
+      nextOffset,
+      hasMore: rows.length > 0 && (total > 0 ? nextOffset < total : rows.length >= lim),
+    };
+  }
+
+  async function getPlaylistTracksPage(entity, offset, limit, refresh) {
+    const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
+    if (!pid) return null;
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    if (pid.startsWith('collection_') || String((entity && entity.groupId) || '').startsWith('kugou:')) {
+      const page = await fetchCloudPlaylistPage(pid, off, lim, entity && entity.trackCount);
+      const name = (entity && entity.name) || '酷狗云端歌单';
+      return {
+        id: pid, sourceId: 'kugou', sourceName: '酷狗音乐', name, title: name,
+        coverUrl: (page.items[0] && page.items[0].coverUrl) || '',
+        description: '', trackCount: page.total, total: page.total,
+        offset: page.offset, limit: page.limit, nextOffset: page.nextOffset, hasMore: page.hasMore,
+        items: page.items, tracks: page.items,
+      };
+    }
+    const pageNum = Math.floor(off / lim) + 1;
+    const skipInPage = off - (pageNum - 1) * lim;
+    const [infoRes, songRes] = await Promise.all([
+      off === 0
+        ? coda.net.fetch('http://mobilecdn.kugou.com/api/v3/special/info?specialid=' + encodeURIComponent(pid), { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null)
+        : Promise.resolve(null),
+      coda.net.fetch('http://mobilecdn.kugou.com/api/v3/special/song?specialid=' + encodeURIComponent(pid) + '&page=' + pageNum + '&pagesize=' + lim, { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+    ]);
+    const info = (infoRes && infoRes.data) || {};
+    const rows = (songRes && songRes.data && songRes.data.info) || [];
+    const slicedRows = rows.slice(skipInPage);
+    const items = slicedRows.map(parseKugouRow).filter(Boolean);
+    const total = Number((songRes && songRes.data && songRes.data.total) || info.songcount || (entity && entity.trackCount) || 0) || 0;
+    const nextOffset = Math.max(off, (pageNum - 1) * lim + rows.length);
+    const name = String(info.specialname || (entity && entity.name) || '酷狗精选歌单').trim();
+    return {
+      id: pid, sourceId: 'kugou', sourceName: '酷狗音乐', name, title: name,
+      coverUrl: formatKugouImg(info.imgurl || '', 400),
+      description: String(info.intro || ''),
+      trackCount: Math.max(total, nextOffset), total: Math.max(total, nextOffset),
+      offset: off, limit: lim, nextOffset,
+      hasMore: slicedRows.length > 0 && (total > 0 ? nextOffset < total : rows.length >= lim),
+      items, tracks: items,
+    };
+  }
+
+  async function resolveKugouSingerId(entity) {
+    const rawId = String((entity && entity.id) || '').trim();
+    if (/^\d+$/.test(rawId) && rawId !== '0') return rawId;
+    const query = String((entity && entity.name) || rawId || '').trim();
+    if (!query) return '';
+    try {
+      const hits = (await searchArtists(query, 5)).items || [];
+      const best = hits.find((h) => h.name && h.name.toLowerCase() === query.toLowerCase()) || hits[0];
+      const sid = String((best && best.id) || '').trim();
+      return /^\d+$/.test(sid) && sid !== '0' ? sid : '';
+    } catch (_e) {
+      return '';
+    }
+  }
+
   async function getArtistDetail(entity) {
+    const sid = await resolveKugouSingerId(entity);
     const rawId = String((entity && entity.id) || '').trim();
     const fallbackName = String((entity && entity.name) || '').trim();
-    if (/^\d+$/.test(rawId) && rawId !== '0') {
+    if (sid) {
       const [infoRes, songsRes, alRes] = await Promise.all([
-        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/info?singerid=' + rawId, { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
-        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/song?singerid=' + rawId + '&page=1&pagesize=30&sorttype=2', { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
-        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/album?singerid=' + rawId + '&page=1&pagesize=20', { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/info?singerid=' + sid, { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/song?singerid=' + sid + '&page=1&pagesize=36&sorttype=2', { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
+        coda.net.fetch('http://mobilecdn.kugou.com/api/v3/singer/album?singerid=' + sid + '&page=1&pagesize=24', { cookies: false, headers: { 'User-Agent': UA }, timeout: 8000 }).then((r) => r.json()).catch(() => null),
       ]);
       const info = (infoRes && infoRes.data) || {};
       const name = String(info.singername || fallbackName || '').trim();
@@ -730,18 +908,18 @@ function activate(coda) {
           if (!aid || !aname) return null;
           return {
             id: aid, sourceId: 'kugou', sourceName: '酷狗音乐', title: aname, name: aname,
-            artistId: rawId, artistName: name, artists: [name],
+            artistId: sid, artistName: name, artists: [name],
             coverUrl: formatKugouImg(al.imgurl || '', 400),
             publishDate: String(al.publishtime || '').slice(0, 10),
           };
         }).filter(Boolean);
         const briefDesc = String(info.intro || '').trim();
         return {
-          id: rawId, sourceId: 'kugou', sourceName: '酷狗音乐', name, aliases: [],
+          id: sid, sourceId: 'kugou', sourceName: '酷狗音乐', name, aliases: [],
           avatarUrl, coverUrl: avatarUrl,
-          musicSize: Number(info.songcount || hotSongs.length) || hotSongs.length,
-          albumSize: Number(info.albumcount || albums.length) || albums.length,
-          briefDesc, artist: { id: rawId, name, coverUrl: avatarUrl, description: briefDesc },
+          musicSize: Number(info.songcount || (songsRes && songsRes.data && songsRes.data.total) || hotSongs.length) || hotSongs.length,
+          albumSize: Number(info.albumcount || (alRes && alRes.data && alRes.data.total) || albums.length) || albums.length,
+          briefDesc, artist: { id: sid, name, coverUrl: avatarUrl, description: briefDesc },
           hotSongs, songs: hotSongs, albums,
         };
       }
@@ -760,6 +938,77 @@ function activate(coda) {
       avatarUrl: cover, coverUrl: cover, musicSize: hotSongs.length, albumSize: albums.length,
       briefDesc: '', artist: { id: rawId || query, name: query, coverUrl: cover, description: '' },
       hotSongs, songs: hotSongs, albums,
+    };
+  }
+
+  async function getArtistSongs(entity, offset, limit) {
+    const sid = await resolveKugouSingerId(entity);
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 100);
+    if (!sid) {
+      if (off > 0) return { id: '', sourceId: 'kugou', sourceName: '酷狗音乐', items: [], total: off, offset: off, limit: lim, nextOffset: off, hasMore: false };
+      const query = String((entity && entity.name) || (entity && entity.id) || '').trim();
+      if (!query) return null;
+      const res = await searchSongs(query, lim, 0).catch(() => ({ items: [] }));
+      const items = res.items || [];
+      return { id: query, sourceId: 'kugou', sourceName: '酷狗音乐', items, total: items.length, offset: 0, limit: lim, nextOffset: items.length, hasMore: false };
+    }
+    const pageNum = Math.floor(off / lim) + 1;
+    const skipInPage = off - (pageNum - 1) * lim;
+    const songsRes = await coda.net.fetch(
+      'http://mobilecdn.kugou.com/api/v3/singer/song?singerid=' + sid + '&page=' + pageNum + '&pagesize=' + lim + '&sorttype=2',
+      { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 },
+    ).then((r) => r.json()).catch(() => null);
+    const rows = (songsRes && songsRes.data && songsRes.data.info) || [];
+    const slicedRows = rows.slice(skipInPage);
+    const items = slicedRows.map(parseKugouRow).filter(Boolean);
+    const total = Number((songsRes && songsRes.data && songsRes.data.total) || 0) || 0;
+    const nextOffset = Math.max(off, (pageNum - 1) * lim + rows.length);
+    return {
+      id: sid, sourceId: 'kugou', sourceName: '酷狗音乐',
+      items, total: Math.max(total, nextOffset), offset: off, limit: lim, nextOffset,
+      hasMore: slicedRows.length > 0 && (total > 0 ? nextOffset < total : rows.length >= lim),
+    };
+  }
+
+  async function getArtistAlbums(entity, offset, limit) {
+    const sid = await resolveKugouSingerId(entity);
+    const fallbackName = String((entity && entity.name) || '').trim();
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 30, 1), 60);
+    if (!sid) {
+      if (off > 0) return { id: '', sourceId: 'kugou', sourceName: '酷狗音乐', items: [], total: off, offset: off, limit: lim, nextOffset: off, hasMore: false };
+      if (!fallbackName) return null;
+      const res = await searchAlbums(fallbackName, lim, 0).catch(() => ({ items: [] }));
+      const items = res.items || [];
+      return { id: fallbackName, sourceId: 'kugou', sourceName: '酷狗音乐', items, total: items.length, offset: 0, limit: lim, nextOffset: items.length, hasMore: false };
+    }
+    const pageNum = Math.floor(off / lim) + 1;
+    const skipInPage = off - (pageNum - 1) * lim;
+    const alRes = await coda.net.fetch(
+      'http://mobilecdn.kugou.com/api/v3/singer/album?singerid=' + sid + '&page=' + pageNum + '&pagesize=' + lim,
+      { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 },
+    ).then((r) => r.json()).catch(() => null);
+    const rows = (alRes && alRes.data && alRes.data.info) || [];
+    const slicedRows = rows.slice(skipInPage);
+    const items = slicedRows.map((al) => {
+      const aid = String(al.albumid || '').trim();
+      const aname = String(al.albumname || '').trim();
+      if (!aid || !aname) return null;
+      return {
+        id: aid, sourceId: 'kugou', sourceName: '酷狗音乐', title: aname, name: aname,
+        artistId: sid, artistName: String(al.singername || fallbackName || '').trim(),
+        artists: [String(al.singername || fallbackName || '').trim()].filter(Boolean),
+        coverUrl: formatKugouImg(al.imgurl || '', 400),
+        publishDate: String(al.publishtime || '').slice(0, 10),
+      };
+    }).filter(Boolean);
+    const total = Number((alRes && alRes.data && alRes.data.total) || 0) || 0;
+    const nextOffset = Math.max(off, (pageNum - 1) * lim + rows.length);
+    return {
+      id: sid, sourceId: 'kugou', sourceName: '酷狗音乐',
+      items, total: Math.max(total, nextOffset), offset: off, limit: lim, nextOffset,
+      hasMore: slicedRows.length > 0 && (total > 0 ? nextOffset < total : rows.length >= lim),
     };
   }
 
@@ -785,6 +1034,10 @@ function activate(coda) {
     const songs = (((songRes && songRes.data && songRes.data.info) || [])).map((row) => {
       const s = parseKugouRow(row);
       if (s && !s.coverUrl) s.coverUrl = coverUrl;
+      if (s && !s.albumId) {
+        s.albumId = albumId;
+        s.album.id = albumId;
+      }
       return s;
     }).filter(Boolean);
     const description = String(info.intro || '').trim();
@@ -839,80 +1092,111 @@ function activate(coda) {
         },
       },
       'search@1': { searchSongs, searchArtists, searchAlbums, searchPlaylists },
-      'catalog@1': { getPlaylistDetail, getArtistDetail, getAlbumDetail },
+      'catalog@1': { getPlaylistDetail, getPlaylistTracksPage, getArtistDetail, getArtistSongs, getArtistAlbums, getAlbumDetail },
       'playback.audio@1': {
         async getTrackQualities() {
           const auth = getAuthPair();
           const loggedIn = Boolean(auth.uid && auth.token);
           return [
-            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true, reason: loggedIn ? undefined : '需登录酷狗会员' },
-            { id: 'exhigh', label: '极高音质', detail: '320 kbps（登录可用）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable: true, reason: loggedIn ? undefined : '需登录酷狗账号' },
+            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: loggedIn, reason: loggedIn ? undefined : '需登录酷狗会员' },
+            { id: 'exhigh', label: '极高音质', detail: '320 kbps（登录可用）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable: loggedIn, reason: loggedIn ? undefined : '需登录酷狗账号' },
             { id: 'standard', label: '标准音质', detail: '128 kbps', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
           ];
         },
         async getAudioSource(song, quality) {
           const hash = song && song.id ? String(song.id).trim() : '';
           if (!hash) return { unavailable: true, reason: 'unavailable', message: '酷狗音乐缺少有效的音频 Hash' };
-          const auth = getAuthPair();
+          const cookie = savedCookie;
+          const auth = getAuthPair(cookie);
+          const hasAuth = Boolean(auth.uid && auth.token);
+          const requested = String(quality || '').toLowerCase();
+          const deadlineMs = Date.now() + 4000;
+          const remainingMs = () => deadlineMs - Date.now();
+          const callTimeout = (cap) => Math.max(400, Math.min(cap, remainingMs()));
+          let fullFallback = null;
           let trialFallback = null;
-          let authRejected = Boolean(savedCookie && (!auth.uid || !auth.token));
+          let authRejected = Boolean(cookie && !hasAuth);
           let received = false;
-          if (auth.uid && auth.token) {
+          // 在已有授权结果中优先找用户选择的档位，保留更高码率回退且避免无损已命中仍继续超预算请求。
+          function match(hit) {
+            if (!hit) return null;
+            if (hit.isTrial) {
+              if (!trialFallback || (hit.bitrate || 0) > (trialFallback.bitrate || 0)) trialFallback = hit;
+            } else if (!requested || hit.quality === requested
+              || ((requested === 'hires' || requested === 'jymaster') && hit.quality === 'lossless')) {
+              return hit;
+            } else if (!fullFallback || (hit.bitrate || 0) > (fullFallback.bitrate || 0)) {
+              fullFallback = hit;
+            }
+            return null;
+          }
+          if (hasAuth) {
             const plan = buildAudioCandidatePlan(song, quality);
             for (let i = 0; i < plan.length; i++) {
+              if (remainingMs() < 600) break;
               try {
-                const resV5 = await fetchV5Url(song, plan[i].hash, plan[i].quality, auth);
+                const resV5 = await fetchV5Url(song, plan[i].hash, plan[i].quality, auth, callTimeout(2600));
                 received = true;
                 if (resV5.authRejected) { authRejected = true; break; }
-                if (resV5.hit && !resV5.hit.isTrial) return resV5.hit;
-                if (resV5.hit && !trialFallback) trialFallback = resV5.hit;
+                const hit = match(resV5.hit);
+                if (hit) return hit;
+                if (fullFallback) break;
               } catch (_e) {}
             }
-            if (!authRejected) {
+            if (!authRejected && remainingMs() >= 600) {
               try {
-                const vipInfo = await fetchVipInfo(savedCookie, auth);
+                const vipInfo = await fetchVipInfo(cookie, auth, callTimeout(1800));
                 if (vipInfo && vipInfo.authRejected) {
                   authRejected = true;
                 } else {
                   const privHashes = [plan[0].hash];
                   if (hash.toLowerCase() !== plan[0].hash) privHashes.push(hash.toLowerCase());
                   for (let j = 0; j < privHashes.length; j++) {
-                    const resV6 = await fetchPrivUrlV6(song, privHashes[j], auth, vipInfo);
+                    if (remainingMs() < 600) break;
+                    const resV6 = await fetchPrivUrlV6(song, privHashes[j], auth, vipInfo, requested, callTimeout(2800));
                     received = true;
                     if (resV6.authRejected) { authRejected = true; break; }
-                    if (resV6.hit && !resV6.hit.isTrial) return resV6.hit;
-                    if (resV6.hit && !trialFallback) trialFallback = resV6.hit;
+                    const hit = match(resV6.hit);
+                    if (hit) return hit;
+                    if (fullFallback) break;
                   }
                 }
               } catch (_e) {}
             }
           }
+          if (fullFallback && !authRejected) return fullFallback;
           // 公开曲目保留兼容入口。被拒的凭据不再转发，试听也不能掩盖重新授权提示。
           let h5Privilege = 0;
-          try {
-            const headers = { 'User-Agent': UA };
-            if (savedCookie && !authRejected) headers.Cookie = savedCookie;
-            const res = await coda.net.fetch('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + encodeURIComponent(hash), {
-              cookies: false, headers, timeout: 1800,
-            });
-            const data = await res.json();
-            received = true;
-            h5Privilege = Number(data && data.privilege) || 0;
-            const hit = parseV5AudioResponse(data, song);
-            if (hit && !hit.isTrial) return hit;
-            if (hit && !trialFallback) trialFallback = hit;
-          } catch (_e) {}
-          if (authRejected) {
-            return { unavailable: true, reason: 'login_required', message: '酷狗未接受当前播放授权，请在插件中心重新扫码登录' };
+          if (remainingMs() >= 500) {
+            try {
+              const headers = { 'User-Agent': UA };
+              if (cookie && !authRejected) headers.Cookie = cookie;
+              const res = await coda.net.fetch('https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=' + encodeURIComponent(hash), {
+                cookies: false, headers, timeout: callTimeout(1500),
+              });
+              const data = await readPlaybackReply(res);
+              received = true;
+              if (!data && hasAuth) authRejected = true;
+              if (!authRejected && data) {
+                h5Privilege = Number(data.privilege) || 0;
+                const hit = parseV5AudioResponse(data, song);
+                if (hit && !hit.isTrial) return hit;
+                if (hit && (!trialFallback || (hit.bitrate || 0) > (trialFallback.bitrate || 0))) trialFallback = hit;
+              }
+            } catch (_e) {}
           }
-          if (!auth.uid || !auth.token) {
+          if (!authRejected && !hasAuth && remainingMs() >= 500) {
             try {
               const guest = { uid: '0', token: '', mid: auth.mid, dfid: auth.dfid };
-              const result = await fetchPrivUrlV6(song, hash.toLowerCase(), guest, null);
+              const result = await fetchPrivUrlV6(song, hash.toLowerCase(), guest, null, requested, callTimeout(2200));
               received = true;
               if (result.hit && !result.hit.isTrial) return result.hit;
-              if (result.hit && !trialFallback) trialFallback = result.hit;
+              if (result.hit && (!trialFallback || (result.hit.bitrate || 0) > (trialFallback.bitrate || 0))) trialFallback = result.hit;
             } catch (_e) {}
+          }
+          if (authRejected) {
+            if (cookie === savedCookie) vipCache = null;
+            return { unavailable: true, reason: 'login_required', message: '酷狗未接受当前播放授权，请在插件中心重新扫码登录' };
           }
           if (trialFallback) return trialFallback;
           if (!received) {
@@ -1006,8 +1290,10 @@ function activate(coda) {
             if (pic) parts.push('coda_kg_avatar=' + encodeURIComponent(pic));
             if (setCookies) parts.push(setCookies);
             const cookie = requireSession(parts.join('; '));
+            smsSession = null;
             savedCookie = cookie;
             vipCache = null;
+            likedCollectionMeta = null;
             return { status: 'confirmed', nickname: nick || (uid ? '酷狗用户 ' + uid : '酷狗听友'), avatarUrl: pic, credentials: { cookie }, message: '酷狗账号登录成功' };
           }
           delete qrSessions[key];
@@ -1015,43 +1301,50 @@ function activate(coda) {
         },
         cancelQr(key) { delete qrSessions[key]; },
         async sendSmsCode(params) {
-          const clean = String((params && params.phone) || '').replace(/\D/g, '');
-          if (clean.length < 7) throw new Error('请输入有效的手机号码');
-          const mid = String(coda.crypto.uuid()).replace(/-/g, '');
+          const clean = domesticMobile(params);
+          // 与扫码授权共用设备注册流程。发送、提交验证码和后续授权使用同一个设备。
+          const previous = smsSession;
+          const reuse = previous && previous.phone === clean && Date.now() < previous.expires;
+          const uuid = reuse ? previous.uuid : String(coda.crypto.uuid()).replace(/-/g, '');
+          const mid = reuse ? previous.mid : makeDeviceMid(uuid);
+          const dfid = reuse ? previous.dfid : await registerDeviceDfid(mid, '0', uuid);
+          if (!dfid) throw new Error('酷狗未确认登录设备，请稍后重试或切换到「扫码登录」');
+          if (smsSession !== previous) throw new Error('登录状态已变更，请重新获取验证码');
           const bodyStr = JSON.stringify({ mobile: clean, businessid: 5 });
           const q = buildSignedQuery({
             appid: KUGOU_ANDROID_APPID, clienttime: String(Math.floor(Date.now() / 1000)),
-            clientver: KUGOU_ANDROID_VER, dfid: '-', mid, plat: '4', srcappid: KUGOU_SRC_APPID, uuid: mid,
+            clientver: KUGOU_ANDROID_VER, dfid, mid, plat: '4', srcappid: KUGOU_SRC_APPID, uuid,
           }, true, bodyStr);
           const res = await coda.net.fetch('https://login-user.kugou.com/v2/send_mobile_code?' + q, {
             method: 'POST', cookies: false, headers: { 'User-Agent': UA, 'Content-Type': 'application/json' }, body: bodyStr, timeout: 10000,
           });
           const data = await res.json();
-          if (Number(data.status) === 1) return { ok: true, message: '酷狗短信验证码已发送，请注意查收' };
-          const code = Number(data.error_code || -1);
-          if (code === 20017 || code === 20028 || code === 20035) {
-            throw new Error('酷狗安全风控要求在手机端验证（' + code + '），请直接使用「扫码登录」');
-          }
-          throw new Error(String(data.data || '发送酷狗验证码失败') + '（错误码 ' + code + '）');
+          checkSmsResponse(res, data, '发送验证码');
+          if (smsSession !== previous) throw new Error('登录状态已变更，请重新获取验证码');
+          smsSession = { phone: clean, uuid, mid, dfid, expires: Date.now() + 10 * 60 * 1000 };
+          return { ok: true, message: '酷狗短信验证码已发送，请注意查收' };
         },
         async smsLogin(params) {
-          const clean = String((params && params.phone) || '').replace(/\D/g, '');
+          const clean = domesticMobile(params);
           const code = String((params && params.code) || '').trim();
-          if (clean.length < 7 || code.length < 4) throw new Error('请输入完整的手机号与短信验证码');
-          const mid = String(coda.crypto.uuid()).replace(/-/g, '');
+          if (!/^\d{4,6}$/.test(code)) throw new Error('请输入 4–6 位数字验证码');
+          const session = smsSession;
+          if (!session || session.phone !== clean || Date.now() >= session.expires) {
+            throw new Error('请先为当前手机号重新获取验证码');
+          }
+          const { mid, dfid, uuid } = session;
           const bodyStr = JSON.stringify({ mobile: clean, code, plat: 4, support_multi: 1 });
           const q = buildSignedQuery({
             appid: KUGOU_ANDROID_APPID, clienttime: String(Math.floor(Date.now() / 1000)),
-            clientver: KUGOU_ANDROID_VER, dfid: '-', mid, plat: '4', srcappid: KUGOU_SRC_APPID, uuid: mid,
+            clientver: KUGOU_ANDROID_VER, dfid, mid, plat: '4', srcappid: KUGOU_SRC_APPID, uuid,
           }, true, bodyStr);
           const res = await coda.net.fetch('https://login-user.kugou.com/v7/login_by_verifycode?' + q, {
             method: 'POST', cookies: false, headers: { 'User-Agent': UA, 'Content-Type': 'application/json' }, body: bodyStr, timeout: 10000,
           });
           const setCookies = collectSetCookies(res);
           const data = await res.json();
-          if (Number(data.status) !== 1) {
-            throw new Error(String(data.data || '酷狗验证码登录未通过') + '（错误码 ' + String(data.error_code || -1) + '，可切换扫码登录）');
-          }
+          checkSmsResponse(res, data, '验证码登录');
+          if (smsSession !== session) throw new Error('登录状态已变更，请重新获取验证码');
           const inner = data.data || {};
           const token = String(inner.token || '').trim();
           const uid = inner.userid !== undefined && inner.userid !== null ? String(inner.userid).trim() : '';
@@ -1062,24 +1355,28 @@ function activate(coda) {
           if (uid) { parts.push('userid=' + uid); parts.push('KugooID=' + uid); }
           if (inner.vip_token) parts.push('vip_token=' + String(inner.vip_token).trim());
           if (Number(inner.vip_type || 0) > 0) parts.push('vip_type=' + String(inner.vip_type));
-          if (mid) parts.push('KUGOU_API_MID=' + mid);
+          parts.push('KUGOU_API_MID=' + mid, 'dfid=' + dfid);
           if (nick) parts.push('coda_kg_nick=' + encodeURIComponent(nick));
           if (pic) parts.push('coda_kg_avatar=' + encodeURIComponent(pic));
           if (setCookies) parts.push(setCookies);
           parts.push('coda_kg_appid=' + KUGOU_ANDROID_APPID);
           const cookie = requireSession(parts.join('; '));
+          smsSession = null;
           savedCookie = cookie;
           vipCache = null;
+          likedCollectionMeta = null;
           return { ok: true, nickname: nick || '酷狗听友', avatarUrl: pic || null, credentials: { cookie } };
         },
         restoreSession(creds) {
+          smsSession = null;
           savedCookie = String((creds && creds.cookie) || '').trim();
           vipCache = null;
+          likedCollectionMeta = null;
         },
         getProfile(creds) {
           const ck = String((creds && creds.cookie) || savedCookie || '').trim();
           const { uid, token } = getAuthPair(ck);
-          if (!uid || uid === '0' || !token) return null;
+          if (!uid || !token) return null;
           let nick = '';
           try { nick = decodeURIComponent(getCookieVal(ck, 'coda_kg_nick')); } catch (_e) {}
           let av = '';
@@ -1094,8 +1391,10 @@ function activate(coda) {
           return { isVip: true, label: info.vipType >= 6 ? '酷狗 SVIP' : '酷狗 VIP' };
         },
         logout() {
+          smsSession = null;
           savedCookie = '';
           vipCache = null;
+          likedCollectionMeta = null;
         },
       },
       'library@1': {
@@ -1160,6 +1459,26 @@ function activate(coda) {
             || playlists.find((pl) => !pl.isSubscribed && pl.name.includes('喜欢'));
           const likedSongs = liked ? await getCloudPlaylistTracks(liked.id, liked.trackCount) : [];
           return { sourceId: 'kugou', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
+        },
+        async getLikedSongsPage(offset, limit, refresh) {
+          const off = Math.max(0, Number(offset) || 0);
+          const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+          if (refresh === true || !likedCollectionMeta || likedCollectionMeta.expiresAt <= Date.now()) {
+            const playlists = await library.getUserPlaylists();
+            const liked = playlists.find((pl) => !pl.isSubscribed && /^我喜欢(的音乐|的歌曲)?$/.test(pl.name))
+              || playlists.find((pl) => !pl.isSubscribed && pl.name.includes('喜欢'));
+            if (!liked || !liked.id) return { items: [], total: 0, offset: off, limit: lim, nextOffset: off, hasMore: false };
+            likedCollectionMeta = { id: liked.id, trackCount: liked.trackCount, expiresAt: Date.now() + 180000 };
+          }
+          const page = await fetchCloudPlaylistPage(likedCollectionMeta.id, off, lim, likedCollectionMeta.trackCount);
+          return {
+            items: page.items,
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            nextOffset: page.nextOffset,
+            hasMore: page.hasMore,
+          };
         },
         async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
       },

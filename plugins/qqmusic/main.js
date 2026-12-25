@@ -583,18 +583,18 @@ function activate(coda) {
     } catch (_e) { return { items: [], total: 0, hasMore: false }; }
   }
 
-  async function getPlaylistDetail(entity, summaryOnly) {
-    const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
-    if (!id) return null;
+  async function fetchDissPage(id, offset, limit) {
     const uin = extractUin(savedCookie);
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
     let param;
     if (id === 'qqmusic:fav:201') {
       if (uin === '0') return null;
-      param = { disstid: 0, dirid: 201, uin: Number(uin), userinfo: 1, tag: 1, song_begin: 0, song_num: summaryOnly === true ? 1 : 120 };
+      param = { disstid: 0, dirid: 201, uin: Number(uin), userinfo: 1, tag: 1, song_begin: off, song_num: lim };
     } else {
       const disstid = Number(id);
       if (!Number.isFinite(disstid) || disstid <= 0) return null;
-      param = { disstid, userinfo: 1, tag: 1, song_begin: 0, song_num: 120 };
+      param = { disstid, userinfo: 1, tag: 1, song_begin: off, song_num: lim };
     }
     const { data } = await postMusicu({
       comm: { ct: 24, cv: 0, uin },
@@ -604,26 +604,49 @@ function activate(coda) {
     if (!node) return null;
     const dir = node.dirinfo || {};
     const tracks = (node.songlist || []).map(parseMusicuSong).filter(Boolean);
+    const total = Math.max(Number(dir.songnum || 0) || 0, off + tracks.length);
+    const nextOffset = off + tracks.length;
     return {
       id, sourceId: 'qqmusic', sourceName: 'QQ 音乐',
       name: String(dir.title || (id === 'qqmusic:fav:201' ? '我喜欢' : 'QQ 音乐歌单')),
       coverUrl: normalizeUrl(dir.picurl || (tracks[0] && tracks[0].coverUrl) || ''),
       description: String(dir.desc || ''),
-      trackCount: Number(dir.songnum || tracks.length) || tracks.length, tracks, songs: tracks,
+      trackCount: total, total, offset: off, limit: lim, nextOffset,
+      hasMore: tracks.length > 0 && nextOffset < total,
+      items: tracks, tracks, songs: tracks,
     };
   }
 
-  async function getArtistDetail(entity) {
+  async function getPlaylistDetail(entity, summaryOnly) {
+    const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
+    if (!id) return null;
+    return fetchDissPage(id, 0, summaryOnly === true ? 1 : 120);
+  }
+
+  async function getPlaylistTracksPage(entity, offset, limit) {
+    const id = typeof entity === 'string' ? entity : String((entity && entity.id) || '').trim();
+    if (!id) return null;
+    return fetchDissPage(id, offset, limit);
+  }
+
+  async function resolveArtistMid(entity) {
     let mid = String((entity && entity.id) || '').trim();
     const fallbackName = String((entity && entity.name) || '').trim();
     if (!mid || !/^00[0-9A-Za-z]+$/.test(mid)) {
       const q = fallbackName || mid;
-      if (!q) return null;
+      if (!q) return '';
       const hits = (await searchArtists(q, 5)).items || [];
       const best = hits.find((h) => h.name && h.name.toLowerCase() === q.toLowerCase()) || hits[0];
-      if (!best) return null;
-      mid = best.id;
+      if (!best) return '';
+      mid = String(best.id || '').trim();
     }
+    return mid;
+  }
+
+  async function getArtistDetail(entity) {
+    const mid = await resolveArtistMid(entity);
+    const fallbackName = String((entity && entity.name) || '').trim();
+    if (!mid) return null;
     const { data } = await postMusicu({
       comm: { ct: 24, cv: 0 },
       info: { module: 'music.web_singer_info_svr', method: 'get_singer_detail_info', param: { singermid: mid, sort: 5, sin: 0, size: 1 } },
@@ -654,6 +677,57 @@ function activate(coda) {
       briefDesc,
       artist: { id: mid, name, coverUrl: avatarUrl, description: briefDesc },
       hotSongs, songs: hotSongs, albums,
+    };
+  }
+
+  async function getArtistSongs(entity, offset, limit) {
+    const mid = await resolveArtistMid(entity);
+    if (!mid) return null;
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 100);
+    const { data } = await postMusicu({
+      comm: { ct: 24, cv: 0 },
+      songs: { module: 'musichall.song_list_server', method: 'GetSingerSongList', param: { singerMid: mid, order: 1, begin: off, num: lim } },
+    });
+    const node = (data && data.songs && data.songs.data) || {};
+    const items = (node.songList || []).map(parseMusicuSong).filter(Boolean);
+    const total = Math.max(Number(node.totalNum || 0) || 0, off + items.length);
+    const nextOffset = off + items.length;
+    return {
+      id: mid, sourceId: 'qqmusic', sourceName: 'QQ 音乐',
+      items, total, offset: off, limit: lim, nextOffset,
+      hasMore: items.length > 0 && nextOffset < total,
+    };
+  }
+
+  async function getArtistAlbums(entity, offset, limit) {
+    const mid = await resolveArtistMid(entity);
+    const fallbackName = String((entity && entity.name) || '').trim();
+    if (!mid) return null;
+    const off = Math.max(0, Number(offset) || 0);
+    const lim = Math.min(Math.max(Number(limit) || 30, 1), 60);
+    const { data } = await postMusicu({
+      comm: { ct: 24, cv: 0 },
+      albums: { module: 'music.web_singer_info_svr', method: 'get_singer_album', param: { singermid: mid, order: 'time', begin: off, num: lim } },
+    });
+    const node = (data && data.albums && data.albums.data) || {};
+    const items = (node.list || []).map((al) => {
+      const aMid = String(al.album_mid || al.albumMID || '').trim();
+      const aName = String(al.album_name || al.albumName || '').trim();
+      if (!aMid || !aName) return null;
+      const singerName = String(al.singer_name || fallbackName || '').trim();
+      return {
+        id: aMid, sourceId: 'qqmusic', sourceName: 'QQ 音乐', title: aName, name: aName,
+        artistId: mid, artistName: singerName, artists: singerName ? [singerName] : [],
+        coverUrl: qqCover(aMid), publishDate: String(al.pub_time || ''), trackCount: Number(al.song_count || 0) || 0,
+      };
+    }).filter(Boolean);
+    const total = Math.max(Number(node.total || 0) || 0, off + items.length);
+    const nextOffset = off + items.length;
+    return {
+      id: mid, sourceId: 'qqmusic', sourceName: 'QQ 音乐',
+      items, total, offset: off, limit: lim, nextOffset,
+      hasMore: items.length > 0 && nextOffset < total,
     };
   }
 
@@ -1203,7 +1277,7 @@ function activate(coda) {
           return { lrc, translation: trans.trim() ? trans : null, provider: 'QQ 音乐' };
         },
       },
-      'catalog@1': { getPlaylistDetail, getArtistDetail, getAlbumDetail },
+      'catalog@1': { getPlaylistDetail, getPlaylistTracksPage, getArtistDetail, getArtistSongs, getArtistAlbums, getAlbumDetail },
       'coda.comments@1': {
         async getComments(song, sort, offset, limit) {
           const songId = await resolveSongNumericId(song);
@@ -1452,6 +1526,18 @@ function activate(coda) {
         async getUserLibrary() {
           const { playlists, likedSongs } = await loadUserLibrary(false);
           return { sourceId: 'qqmusic', playlists, playlistGroups: summarizeGroups(playlists), likedSongs, albums: [], artists: [], recentSongs: [] };
+        },
+        async getLikedSongsPage(offset, limit) {
+          const page = await getPlaylistTracksPage('qqmusic:fav:201', offset, limit);
+          if (!page) throw new Error('QQ 音乐喜欢的歌曲加载失败');
+          return {
+            items: page.items,
+            total: page.total,
+            offset: page.offset,
+            limit: page.limit,
+            nextOffset: page.nextOffset,
+            hasMore: page.hasMore,
+          };
         },
         async getLikedSongs() {
           const fav = await getPlaylistDetail('qqmusic:fav:201').catch(() => null);
