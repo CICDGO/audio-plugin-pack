@@ -194,12 +194,16 @@ async function verifyQqSession({ coda, registered }) {
   assert.match(wxConfirmed.credentials.cookie, /uin=987654321/);
   assert.match(wxConfirmed.credentials.cookie, /wxuin=987654321/);
 
-  // QQ 扫码登录完整链路：验证 check_sig 跳转 ssl.ptlogin2.graph.qq.com 通过白名单并换取 qqmusic_key（含 str_musicid 回退）。
+  // QQ 扫码登录完整链路：验证 check_sig 跳转 ssl.ptlogin2.graph.qq.com 通过白名单并换取 qqmusic_key（含 str_musicid 回退），
+  // 同时验证跨主机不转发无关 ptlogin2 凭据与无 Domain 属性的 host-only Cookie。
   const qqCalls = [];
+  const qqObservedCookies = {};
   coda.net.fetch = async (url, options = {}) => {
     assert.equal(isHostAllowed(url, qqManifest.hosts), true, 'QQ 扫码请求超出白名单: ' + url);
     const u = new URL(url);
-    qqCalls.push(u.hostname + u.pathname);
+    const key = u.hostname + u.pathname;
+    qqCalls.push(key);
+    qqObservedCookies[key] = options.headers && options.headers.Cookie ? options.headers.Cookie : '';
     if (u.hostname === 'xui.ptlogin2.qq.com' && u.pathname === '/cgi-bin/xlogin') {
       return { headers: new Headers(), setCookies: ['pt_login_sig=sig_demo; Path=/'] };
     }
@@ -216,7 +220,7 @@ async function verifyQqSession({ coda, registered }) {
     if (u.hostname === 'ssl.ptlogin2.graph.qq.com' && u.pathname === '/check_sig') {
       return {
         headers: new Headers({ location: 'https://graph.qq.com/oauth2.0/login_jump' }),
-        setCookies: ['p_skey=pskey_demo; Path=/', 'p_uin=o00123456; Path=/'],
+        setCookies: ['p_skey=pskey_demo; Domain=graph.qq.com; Path=/', 'host_only_tok=secret_host_only; Path=/', 'p_uin=o00123456; Domain=.qq.com; Path=/'],
       };
     }
     if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/login_jump') {
@@ -224,6 +228,7 @@ async function verifyQqSession({ coda, registered }) {
     }
     if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/authorize') {
       assert.match(options.headers.Cookie, /p_skey=pskey_demo/);
+      assert.doesNotMatch(options.headers.Cookie, /qrsig=|pt_login_sig=/);
       return {
         headers: new Headers({ location: 'https://y.qq.com/portal/wx_redirect.html?code=qq_auth_code_123' }),
         setCookies: [],
@@ -233,6 +238,7 @@ async function verifyQqSession({ coda, registered }) {
       assert.equal(options.json.req.module, 'QQConnectLogin.LoginServer');
       assert.equal(options.json.req.method, 'QQLogin');
       assert.equal(options.json.req.param.code, 'qq_auth_code_123');
+      assert.doesNotMatch(options.headers.Cookie || '', /qrsig=|pt_login_sig=/);
       return response({ req: { code: 0, data: { musicid: 0, str_musicid: '123456', musickey: 'Q_H_L_demo_key' } } });
     }
     throw new Error('QQ 扫码发生意外请求 ' + url);
@@ -242,7 +248,101 @@ async function verifyQqSession({ coda, registered }) {
   assert.equal(qqConfirmed.nickname, 'QQ测试听友');
   assert.match(qqConfirmed.credentials.cookie, /qqmusic_key=Q_H_L_demo_key/);
   assert.match(qqConfirmed.credentials.cookie, /uin=123456/);
+  assert.doesNotMatch(qqConfirmed.credentials.cookie, /qrsig=|pt_login_sig=/);
   assert.ok(qqCalls.includes('ssl.ptlogin2.graph.qq.com/check_sig'));
+  // ptlogin2.qq.com 的初始凭据不得转发到 ssl.ptlogin2.graph.qq.com 或 graph.qq.com
+  assert.equal(qqObservedCookies['ssl.ptlogin2.graph.qq.com/check_sig'], '');
+  assert.match(qqObservedCookies['graph.qq.com/oauth2.0/login_jump'], /p_skey=pskey_demo/);
+  assert.doesNotMatch(qqObservedCookies['graph.qq.com/oauth2.0/login_jump'], /host_only_tok=|qrsig=|pt_login_sig=/);
+
+  // 安全回归 1：ptqrlogin 返回明文 http:// 回调地址时必须直接拒绝，禁止发起请求或发送 Cookie。
+  const runUnsafeQqRedirectCase = async ({ checkSigUrl, redirectLoc, authorizeLoc, expectedErr }) => {
+    const visited = [];
+    coda.net.fetch = async (url) => {
+      visited.push(url);
+      const u = new URL(url);
+      if (u.protocol !== 'https:') throw new Error('不应请求明文 HTTP 地址: ' + url);
+      if (u.hostname === 'xui.ptlogin2.qq.com' && u.pathname === '/cgi-bin/xlogin') {
+        return { headers: new Headers(), setCookies: ['pt_login_sig=sig_sec; Path=/'] };
+      }
+      if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/ptqrshow') {
+        return { headers: new Headers(), setCookies: ['qrsig=qrsig_sec; Path=/'], bytes: async () => new Uint8Array([3]) };
+      }
+      if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/ptqrlogin') {
+        return {
+          headers: new Headers(),
+          setCookies: [],
+          text: async () => "ptuiCB('0','0','" + checkSigUrl + "','0','登录成功！','安全测试')",
+        };
+      }
+      if (u.hostname === 'ssl.ptlogin2.graph.qq.com' && u.pathname === '/check_sig') {
+        return {
+          headers: new Headers({ location: redirectLoc }),
+          setCookies: ['p_skey=secret_pskey; Domain=graph.qq.com; Path=/'],
+        };
+      }
+      if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/login_jump') {
+        return { headers: new Headers(), setCookies: [] };
+      }
+      if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/authorize') {
+        return {
+          headers: new Headers({ location: authorizeLoc }),
+          setCookies: [],
+        };
+      }
+      throw new Error('不应向不可信目标发起请求: ' + url);
+    };
+    await assert.rejects(() => auth.createQr('qq').then(({ key }) => auth.checkLogin(key)), expectedErr);
+    return visited;
+  };
+
+  let visited = await runUnsafeQqRedirectCase({
+    checkSigUrl: 'http://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1',
+    redirectLoc: '',
+    authorizeLoc: '',
+    expectedErr: /HTTPS/,
+  });
+  assert.ok(visited.every((u) => u.startsWith('https://')));
+
+  // 安全回归 2：check_sig 重定向降级为明文 http:// 时必须拒绝，不向 http:// 转发 Cookie。
+  visited = await runUnsafeQqRedirectCase({
+    checkSigUrl: 'https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1',
+    redirectLoc: 'http://graph.qq.com/oauth2.0/login_jump',
+    authorizeLoc: '',
+    expectedErr: /HTTPS/,
+  });
+  assert.ok(visited.every((u) => u.startsWith('https://')));
+
+  // 安全回归 3：重定向到非白名单外部域或未授权子域（即使匹配通配符）时必须拒绝，不转发任何 Cookie。
+  visited = await runUnsafeQqRedirectCase({
+    checkSigUrl: 'https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1',
+    redirectLoc: 'https://evil.example.com/steal',
+    authorizeLoc: '',
+    expectedErr: /受信任域名/,
+  });
+  assert.ok(!visited.some((u) => u.includes('evil.example.com')));
+
+  visited = await runUnsafeQqRedirectCase({
+    checkSigUrl: 'https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1',
+    redirectLoc: 'https://evil.ptlogin2.graph.qq.com/steal',
+    authorizeLoc: '',
+    expectedErr: /受信任域名/,
+  });
+  assert.ok(!visited.some((u) => u.includes('evil.ptlogin2.graph.qq.com')));
+
+  // 安全回归 4：OAuth authorize 返回明文 http:// 或不可信回调域时必须拒绝。
+  await runUnsafeQqRedirectCase({
+    checkSigUrl: 'https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1',
+    redirectLoc: 'https://graph.qq.com/oauth2.0/login_jump',
+    authorizeLoc: 'http://y.qq.com/portal/wx_redirect.html?code=downgraded',
+    expectedErr: /HTTPS/,
+  });
+  await runUnsafeQqRedirectCase({
+    checkSigUrl: 'https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1',
+    redirectLoc: 'https://graph.qq.com/oauth2.0/login_jump',
+    authorizeLoc: 'https://evil.example.com/wx_redirect.html?code=stolen',
+    expectedErr: /受信任域名/,
+  });
 
   auth.restoreSession({ cookie: 'uin=123; p_skey=profile-only' });
   const flags = [];
