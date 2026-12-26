@@ -195,7 +195,7 @@ async function verifyQqSession({ coda, registered }) {
   assert.match(wxConfirmed.credentials.cookie, /wxuin=987654321/);
 
   // QQ 扫码登录完整链路：验证 check_sig 跳转 ssl.ptlogin2.graph.qq.com 通过白名单并换取 qqmusic_key（含 str_musicid 回退），
-  // 同时验证跨主机不转发无关 ptlogin2 凭据与无 Domain 属性的 host-only Cookie。
+  // 同时验证每跳、OAuth、musicu 与持久化凭据均严格按目标主机筛选 Cookie，禁止无关 host-only 或跨站 Cookie 泄漏。
   const qqCalls = [];
   const qqObservedCookies = {};
   coda.net.fetch = async (url, options = {}) => {
@@ -205,15 +205,15 @@ async function verifyQqSession({ coda, registered }) {
     qqCalls.push(key);
     qqObservedCookies[key] = options.headers && options.headers.Cookie ? options.headers.Cookie : '';
     if (u.hostname === 'xui.ptlogin2.qq.com' && u.pathname === '/cgi-bin/xlogin') {
-      return { headers: new Headers(), setCookies: ['pt_login_sig=sig_demo; Path=/'] };
+      return { headers: new Headers(), setCookies: ['pt_login_sig=sig_demo; Domain=.ptlogin2.qq.com; Path=/', 'xui_host_secret=xui_only; Path=/'] };
     }
     if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/ptqrshow') {
-      return { headers: new Headers(), setCookies: ['qrsig=qrsig_demo; Path=/'], bytes: async () => new Uint8Array([2]) };
+      return { headers: new Headers(), setCookies: ['qrsig=qrsig_demo; Path=/', 'ptqr_host_secret=ptqr_only; Path=/'], bytes: async () => new Uint8Array([2]) };
     }
     if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/ptqrlogin') {
       return {
         headers: new Headers(),
-        setCookies: [],
+        setCookies: ['ptlogin_host_secret=ptlogin_only; Path=/'],
         text: async () => "ptuiCB('0','0','https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1','0','登录成功！','QQ测试听友')",
       };
     }
@@ -224,21 +224,21 @@ async function verifyQqSession({ coda, registered }) {
       };
     }
     if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/login_jump') {
-      return { headers: new Headers(), setCookies: [] };
+      return { headers: new Headers(), setCookies: ['graph_host_secret=graph_only; Path=/'] };
     }
     if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/authorize') {
       assert.match(options.headers.Cookie, /p_skey=pskey_demo/);
-      assert.doesNotMatch(options.headers.Cookie, /qrsig=|pt_login_sig=/);
+      assert.doesNotMatch(options.headers.Cookie, /qrsig=|pt_login_sig=|xui_host_secret=|ptqr_host_secret=|ptlogin_host_secret=|host_only_tok=/);
       return {
         headers: new Headers({ location: 'https://y.qq.com/portal/wx_redirect.html?code=qq_auth_code_123' }),
-        setCookies: [],
+        setCookies: ['auth_host_secret=auth_only; Path=/'],
       };
     }
     if (u.hostname === 'u.y.qq.com' && u.pathname === '/cgi-bin/musicu.fcg') {
       assert.equal(options.json.req.module, 'QQConnectLogin.LoginServer');
       assert.equal(options.json.req.method, 'QQLogin');
       assert.equal(options.json.req.param.code, 'qq_auth_code_123');
-      assert.doesNotMatch(options.headers.Cookie || '', /qrsig=|pt_login_sig=/);
+      assert.doesNotMatch(options.headers.Cookie || '', /qrsig=|pt_login_sig=|p_skey=|xui_host_secret=|ptqr_host_secret=|ptlogin_host_secret=|host_only_tok=|graph_host_secret=|auth_host_secret=/);
       return response({ req: { code: 0, data: { musicid: 0, str_musicid: '123456', musickey: 'Q_H_L_demo_key' } } });
     }
     throw new Error('QQ 扫码发生意外请求 ' + url);
@@ -248,12 +248,69 @@ async function verifyQqSession({ coda, registered }) {
   assert.equal(qqConfirmed.nickname, 'QQ测试听友');
   assert.match(qqConfirmed.credentials.cookie, /qqmusic_key=Q_H_L_demo_key/);
   assert.match(qqConfirmed.credentials.cookie, /uin=123456/);
-  assert.doesNotMatch(qqConfirmed.credentials.cookie, /qrsig=|pt_login_sig=/);
+  assert.doesNotMatch(qqConfirmed.credentials.cookie, /qrsig=|pt_login_sig=|p_skey=|xui_host_secret=|ptqr_host_secret=|ptlogin_host_secret=|host_only_tok=|graph_host_secret=|auth_host_secret=/);
   assert.ok(qqCalls.includes('ssl.ptlogin2.graph.qq.com/check_sig'));
-  // ptlogin2.qq.com 的初始凭据不得转发到 ssl.ptlogin2.graph.qq.com 或 graph.qq.com
+  // ptlogin2.qq.com 与 xui.ptlogin2.qq.com 的 host-only 凭据不得跨主机转发
+  assert.doesNotMatch(qqObservedCookies['ssl.ptlogin2.qq.com/ptqrshow'], /xui_host_secret=/);
   assert.equal(qqObservedCookies['ssl.ptlogin2.graph.qq.com/check_sig'], '');
   assert.match(qqObservedCookies['graph.qq.com/oauth2.0/login_jump'], /p_skey=pskey_demo/);
-  assert.doesNotMatch(qqObservedCookies['graph.qq.com/oauth2.0/login_jump'], /host_only_tok=|qrsig=|pt_login_sig=/);
+  assert.doesNotMatch(qqObservedCookies['graph.qq.com/oauth2.0/login_jump'], /host_only_tok=|qrsig=|pt_login_sig=|xui_host_secret=|ptqr_host_secret=|ptlogin_host_secret=/);
+
+  // 本机 QQ 快捷登录隔离回归：验证 clientkey/pt_local_tk 仅发送给 ssl.ptlogin2.qq.com/jump，不泄漏至后续跳转、OAuth、musicu 与持久化凭据。
+  const quickObserved = {};
+  coda.net.fetch = async (url, options = {}) => {
+    const u = new URL(url);
+    const key = u.hostname + u.pathname;
+    quickObserved[key] = options.headers && options.headers.Cookie ? options.headers.Cookie : '';
+    if (u.hostname === 'xui.ptlogin2.qq.com' && u.pathname === '/cgi-bin/xlogin') {
+      return { headers: new Headers(), setCookies: ['pt_local_tk=local_tk_demo; Domain=.ptlogin2.qq.com; Path=/', 'xui_quick_only=secret_xui; Path=/'] };
+    }
+    if (u.hostname === 'localhost.ptlogin2.qq.com' && u.pathname === '/pt_get_uins') {
+      return { headers: new Headers(), setCookies: [], text: async () => 'ptui_getuins_CB([{"uin":"654321","nickname":"本机听友"}])' };
+    }
+    if (u.hostname === 'localhost.ptlogin2.qq.com' && u.pathname === '/pt_get_st') {
+      return { headers: new Headers(), setCookies: ['clientkey=clientkey_secret_demo; Path=/'] };
+    }
+    if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/jump') {
+      assert.match(options.headers.Cookie, /clientkey=clientkey_secret_demo/);
+      assert.match(options.headers.Cookie, /pt_local_tk=local_tk_demo/);
+      assert.doesNotMatch(options.headers.Cookie, /xui_quick_only=/);
+      return {
+        headers: new Headers({ location: 'https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1' }),
+        setCookies: ['jump_host_secret=jump_only; Path=/'],
+      };
+    }
+    if (u.hostname === 'ssl.ptlogin2.graph.qq.com' && u.pathname === '/check_sig') {
+      return {
+        headers: new Headers({ location: 'https://graph.qq.com/oauth2.0/login_jump' }),
+        setCookies: ['p_skey=quick_pskey; Domain=graph.qq.com; Path=/', 'checksig_host_secret=checksig_only; Path=/', 'p_uin=o00654321; Domain=.qq.com; Path=/'],
+      };
+    }
+    if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/login_jump') {
+      return { headers: new Headers(), setCookies: ['jump_graph_only=g_only; Path=/'] };
+    }
+    if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/authorize') {
+      return {
+        headers: new Headers({ location: 'https://y.qq.com/portal/wx_redirect.html?code=quick_code_789' }),
+        setCookies: [],
+      };
+    }
+    if (u.hostname === 'u.y.qq.com' && u.pathname === '/cgi-bin/musicu.fcg') {
+      return response({ req: { code: 0, data: { musicid: 654321, musickey: 'Q_H_L_quick_key' } } });
+    }
+    throw new Error('本机快捷登录发生意外请求 ' + url);
+  };
+  const detected = await auth.detectLocalAccounts();
+  assert.equal(detected.accounts.length, 1);
+  const quickConfirmed = await auth.localQuickLogin({ uin: '654321', sessionToken: detected.sessionToken });
+  assert.equal(quickConfirmed.ok, true);
+  assert.equal(quickConfirmed.nickname, '本机听友');
+  assert.match(quickConfirmed.credentials.cookie, /qqmusic_key=Q_H_L_quick_key/);
+  assert.match(quickConfirmed.credentials.cookie, /uin=654321/);
+  assert.equal(quickObserved['ssl.ptlogin2.graph.qq.com/check_sig'], '');
+  assert.doesNotMatch(quickObserved['graph.qq.com/oauth2.0/authorize'], /clientkey=|pt_local_tk=|xui_quick_only=|jump_host_secret=|checksig_host_secret=/);
+  assert.doesNotMatch(quickObserved['u.y.qq.com/cgi-bin/musicu.fcg'], /clientkey=|pt_local_tk=|quick_pskey|p_skey=|xui_quick_only=|jump_host_secret=|checksig_host_secret=|jump_graph_only=/);
+  assert.doesNotMatch(quickConfirmed.credentials.cookie, /clientkey=|pt_local_tk=|quick_pskey|p_skey=|xui_quick_only=|jump_host_secret=|checksig_host_secret=|jump_graph_only=/);
 
   // 安全回归 1：ptqrlogin 返回明文 http:// 回调地址时必须直接拒绝，禁止发起请求或发送 Cookie。
   const runUnsafeQqRedirectCase = async ({ checkSigUrl, redirectLoc, authorizeLoc, expectedErr }) => {

@@ -20,6 +20,7 @@ const TRUSTED_QQ_LOGIN_HOSTS = new Set([
   'y.qq.com',
 ]);
 const TRUSTED_QQ_CALLBACK_HOSTS = new Set(['y.qq.com', 'graph.qq.com']);
+const TRUSTED_QQ_MUSIC_HOSTS = new Set(['y.qq.com', 'u.y.qq.com', 'c.y.qq.com']);
 const PTLOGIN_ONLY_COOKIES = new Set(['qrsig', 'pt_login_sig', 'clientkey', 'pt_local_tk', 'clientuin']);
 // 仅声明官方未加密播放档位（严禁请求或解密加密 DRM 音频格式）。
 const QQ_AUDIO_PROFILES = {
@@ -178,20 +179,6 @@ function createUnsafeRedirectError(message) {
   return err;
 }
 
-function parseCookiePairs(cookieStr) {
-  const out = [];
-  const parts = String(cookieStr || '').split(';');
-  for (let i = 0; i < parts.length; i++) {
-    const seg = parts[i].trim();
-    const eq = seg.indexOf('=');
-    if (eq <= 0) continue;
-    const name = seg.slice(0, eq).trim();
-    const value = seg.slice(eq + 1).trim();
-    if (name && value) out.push({ name, value });
-  }
-  return out;
-}
-
 function hostMatchesDomain(host, domain, hostOnly) {
   const h = String(host || '').toLowerCase();
   const d = String(domain || '').toLowerCase().replace(/^\.+/, '');
@@ -234,29 +221,41 @@ function ingestSetCookiesIntoJar(jar, res, sourceHost) {
   }
 }
 
-function buildCookieHeaderForHost(jar, targetHost) {
-  const target = String(targetHost || '').toLowerCase();
-  if (!TRUSTED_QQ_LOGIN_HOSTS.has(target)) return '';
-  const map = {};
-  const order = [];
+function cloneJar(jar) {
+  const copy = Object.create(null);
+  if (!jar || typeof jar !== 'object') return copy;
   const keys = Object.keys(jar);
   for (let i = 0; i < keys.length; i++) {
     const entry = jar[keys[i]];
-    if (!entry || !hostMatchesDomain(target, entry.domain, entry.hostOnly)) continue;
-    if (!(entry.name in map)) order.push(entry.name);
-    map[entry.name] = entry.value;
+    if (entry) copy[keys[i]] = Object.assign({}, entry);
   }
-  return order.map((k) => k + '=' + map[k]).join('; ');
+  return copy;
 }
 
-function stripPtloginOnlyCookies(cookieStr) {
-  const pairs = parseCookiePairs(cookieStr);
-  const out = [];
-  for (let i = 0; i < pairs.length; i++) {
-    if (PTLOGIN_ONLY_COOKIES.has(pairs[i].name.toLowerCase())) continue;
-    out.push(pairs[i].name + '=' + pairs[i].value);
+function buildCookieHeaderForHost(jar, targetHost, opts) {
+  const target = String(targetHost || '').toLowerCase();
+  if (!TRUSTED_QQ_LOGIN_HOSTS.has(target) && !TRUSTED_QQ_MUSIC_HOSTS.has(target)) return '';
+  const excludePtlogin = Boolean(opts && opts.excludePtloginOnly);
+  const matched = [];
+  const keys = Object.keys(jar || {});
+  for (let i = 0; i < keys.length; i++) {
+    const entry = jar[keys[i]];
+    if (!entry || !hostMatchesDomain(target, entry.domain, entry.hostOnly)) continue;
+    if (excludePtlogin && PTLOGIN_ONLY_COOKIES.has(entry.name.toLowerCase())) continue;
+    matched.push(entry);
   }
-  return out.join('; ');
+  matched.sort((a, b) => {
+    if (a.hostOnly !== b.hostOnly) return a.hostOnly ? 1 : -1;
+    return a.domain.length - b.domain.length;
+  });
+  const map = {};
+  const order = [];
+  for (let i = 0; i < matched.length; i++) {
+    const e = matched[i];
+    if (!(e.name in map)) order.push(e.name);
+    map[e.name] = e.value;
+  }
+  return order.map((k) => k + '=' + map[k]).join('; ');
 }
 
 function extractBetween(text, startMarker, endMarker) {
@@ -544,10 +543,10 @@ function activate(coda) {
       json: payload,
       timeout: 10000,
     });
-    return { data: await res.json(), setCookies: collectSetCookies(res) };
+    return { data: await res.json(), setCookies: collectSetCookies(res), res };
   }
 
-  async function followCheckSig(startUrl, initCookie, initCookieHost) {
+  async function followCheckSig(startUrl, jar) {
     const first = resolveRedirectUrl('', startUrl);
     if (!first.ok) {
       logWarn('QQ 登录回调地址被拒绝 (' + first.reason + ')');
@@ -560,21 +559,12 @@ function activate(coda) {
       throw createUnsafeRedirectError('QQ 登录回调地址不在受信任域名白名单内，已拒绝跳转');
     }
 
-    const jar = Object.create(null);
-    const seedHost = String(initCookieHost || '').toLowerCase();
-    if (seedHost && TRUSTED_QQ_LOGIN_HOSTS.has(seedHost)) {
-      const initPairs = parseCookiePairs(initCookie);
-      for (let i = 0; i < initPairs.length; i++) {
-        storeScopedCookie(jar, initPairs[i].name, initPairs[i].value, seedHost, true);
-      }
-    }
-
+    const activeJar = jar || Object.create(null);
     let url = first.url;
     let currentHost = first.host;
-    let collected = stripPtloginOnlyCookies(initCookie);
     for (let i = 0; i < 8; i++) {
       const headers = { 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/' };
-      const hopCookie = buildCookieHeaderForHost(jar, currentHost);
+      const hopCookie = buildCookieHeaderForHost(activeJar, currentHost);
       if (hopCookie) headers.Cookie = hopCookie;
       let res;
       try {
@@ -585,9 +575,7 @@ function activate(coda) {
         logWarn('QQ 授权重定向中断' + (reason ? ' (' + reason + ')' : ''));
         break;
       }
-      ingestSetCookiesIntoJar(jar, res, currentHost);
-      const extra = collectSetCookies(res);
-      if (extra) collected = mergeCookies(collected, stripPtloginOnlyCookies(extra));
+      ingestSetCookiesIntoJar(activeJar, res, currentHost);
       const rawLoc = String((res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '') || '').trim();
       if (!rawLoc) break;
       const next = resolveRedirectUrl(url, rawLoc);
@@ -604,7 +592,7 @@ function activate(coda) {
       url = next.url;
       currentHost = next.host;
     }
-    return collected;
+    return activeJar;
   }
 
   function extractMusicId(d) {
@@ -616,16 +604,16 @@ function activate(coda) {
     return strId || '';
   }
 
-  async function exchangeQqOauth(cookies) {
-    const safeCookies = stripPtloginOnlyCookies(cookies);
-    const pSkey = getCookieValue(safeCookies, 'p_skey') || getCookieValue(safeCookies, 'skey');
-    if (!pSkey) return '';
+  async function exchangeQqOauth(jar) {
+    const graphCookies = buildCookieHeaderForHost(jar, 'graph.qq.com', { excludePtloginOnly: true });
+    const pSkey = getCookieValue(graphCookies, 'p_skey') || getCookieValue(graphCookies, 'skey');
+    if (!pSkey) return false;
     const gtk = hash33(5381, pSkey);
     const res = await coda.net.fetch('https://graph.qq.com/oauth2.0/authorize', {
       method: 'POST',
       cookies: false,
       redirect: 'manual',
-      headers: { 'User-Agent': UA, Referer: 'https://graph.qq.com/oauth2.0/show', Cookie: safeCookies },
+      headers: { 'User-Agent': UA, Referer: 'https://graph.qq.com/oauth2.0/show', Cookie: graphCookies },
       form: {
         response_type: 'code',
         client_id: QQ_3RD_AID,
@@ -643,8 +631,9 @@ function activate(coda) {
       },
       timeout: 10000,
     });
+    ingestSetCookiesIntoJar(jar, res, 'graph.qq.com');
     const rawLoc = String((res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '') || '').trim();
-    if (!rawLoc) return '';
+    if (!rawLoc) return false;
     const redir = resolveRedirectUrl('https://graph.qq.com/oauth2.0/authorize', rawLoc);
     if (!redir.ok || !TRUSTED_QQ_CALLBACK_HOSTS.has(redir.host)) {
       logWarn('QQ OAuth 回调地址不安全或不受信任');
@@ -653,25 +642,27 @@ function activate(coda) {
         : 'QQ 授权回调地址不在受信任域名白名单内，已拒绝跳转');
     }
     const code = extractQueryParam(redir.url, 'code');
-    if (!code) return '';
-    const { data, setCookies } = await postMusicu({
+    if (!code) return false;
+    const musicuCookies = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
+    const { data, res: musicuRes } = await postMusicu({
       comm: { g_tk: gtk, platform: 'yqq', ct: 24, cv: 0 },
       req: { module: 'QQConnectLogin.LoginServer', method: 'QQLogin', param: { code } },
-    }, safeCookies);
+    }, musicuCookies);
     if (data && data.req && Number(data.req.code) !== 0) {
       logWarn('QQ OAuth 登录交换失败 (code=' + data.req.code + ')');
     }
-    let out = setCookies;
+    ingestSetCookiesIntoJar(jar, musicuRes, 'u.y.qq.com');
     const d = data && data.req && data.req.data;
     if (d) {
-      const parts = [];
       const musicId = extractMusicId(d);
-      if (d.musickey) { parts.push('qqmusic_key=' + d.musickey); parts.push('qm_keyst=' + d.musickey); }
-      if (musicId) parts.push('uin=' + musicId);
-      parts.push('tmeLoginType=2');
-      if (parts.length > 0) out = mergeCookies(out, parts.join('; '));
+      if (d.musickey) {
+        storeScopedCookie(jar, 'qqmusic_key', String(d.musickey), 'y.qq.com', false);
+        storeScopedCookie(jar, 'qm_keyst', String(d.musickey), 'y.qq.com', false);
+      }
+      if (musicId) storeScopedCookie(jar, 'uin', musicId, 'y.qq.com', false);
+      storeScopedCookie(jar, 'tmeLoginType', '2', 'y.qq.com', false);
     }
-    return out;
+    return true;
   }
 
   // 同一关键词的单曲、歌手和专辑共用一份公开建议，只在插件实例内短时复用最近一次成功结果。
@@ -1569,20 +1560,24 @@ function activate(coda) {
             return { key, imageBase64: b64, prompt: '请使用手机微信扫描二维码并确认授权 QQ 音乐登录' };
           }
           const u1Enc = encodeURIComponent(QQ_OAUTH_JUMP);
+          const jar = Object.create(null);
           const xRes = await coda.net.fetch('https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=' + QQ_APPID + '&daid=383&style=33&login_text=%E7%99%BB%E5%BD%95&hide_title_bar=1&hide_border=1&target=self&s_url=' + u1Enc + '&pt_3rd_aid=' + QQ_3RD_AID, {
             cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 10000,
           });
+          ingestSetCookiesIntoJar(jar, xRes, 'xui.ptlogin2.qq.com');
           const initCookies = collectSetCookies(xRes);
           const loginSig = getCookieValue(initCookies, 'pt_login_sig');
+          const qrShowCookie = buildCookieHeaderForHost(jar, 'ssl.ptlogin2.qq.com');
           const qrRes = await coda.net.fetch('https://ssl.ptlogin2.qq.com/ptqrshow?appid=' + QQ_APPID + '&e=2&l=M&s=3&d=72&v=4&t=' + randT() + '&daid=383&pt_3rd_aid=' + QQ_3RD_AID, {
-            cookies: false, headers: Object.assign({ 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/' }, initCookies ? { Cookie: initCookies } : {}), timeout: 10000,
+            cookies: false, headers: Object.assign({ 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/' }, qrShowCookie ? { Cookie: qrShowCookie } : {}), timeout: 10000,
           });
+          ingestSetCookiesIntoJar(jar, qrRes, 'ssl.ptlogin2.qq.com');
           const qrCookies = collectSetCookies(qrRes);
           const qrsig = getCookieValue(qrCookies, 'qrsig');
           if (!qrsig) throw new Error('QQ 登录接口未返回 qrsig');
           const b64 = coda.codec.base64.encode(await qrRes.bytes());
           const key = String(coda.crypto.uuid()).replace(/-/g, '');
-          qrSessions[key] = { kind: 'qq', qrsig, loginSig, initCookies: mergeCookies(initCookies, qrCookies), createdMs: Date.now() };
+          qrSessions[key] = { kind: 'qq', qrsig, loginSig, jar, createdMs: Date.now() };
           return { key, imageBase64: b64, prompt: '请使用手机 QQ 扫描二维码并确认授权 QQ 音乐登录' };
         },
         async checkLogin(key) {
@@ -1628,7 +1623,8 @@ function activate(coda) {
           }
           const token = hash33(0, sess.qrsig);
           const elapsed = Math.max(1, Date.now() - sess.createdMs);
-          const cookieHdr = mergeCookies(sess.initCookies, 'qrsig=' + sess.qrsig);
+          const jar = sess.jar || Object.create(null);
+          const cookieHdr = buildCookieHeaderForHost(jar, 'ssl.ptlogin2.qq.com') || ('qrsig=' + sess.qrsig);
           const res = await coda.net.fetch('https://ssl.ptlogin2.qq.com/ptqrlogin?u1=' + encodeURIComponent(QQ_OAUTH_JUMP) + '&ptqrtoken=' + token + '&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-' + elapsed + '&js_ver=23091516&js_type=1&login_sig=' + encodeURIComponent(sess.loginSig) + '&pt_uistyle=40&aid=' + QQ_APPID + '&daid=383&pt_3rd_aid=' + QQ_3RD_AID + '&', {
             cookies: false, headers: { 'User-Agent': UA, Referer: 'https://xui.ptlogin2.qq.com/', Cookie: cookieHdr }, timeout: 10000,
           });
@@ -1643,22 +1639,22 @@ function activate(coda) {
           if (code === '0') {
             delete qrSessions[key];
             const checkUrl = String(fields[2] || '').trim();
-            let collected = mergeCookies(cookieHdr, collectSetCookies(res));
-            if (checkUrl) collected = await followCheckSig(checkUrl, collected, 'ssl.ptlogin2.qq.com');
-            const oauthCookies = await exchangeQqOauth(collected).catch((err) => {
+            ingestSetCookiesIntoJar(jar, res, 'ssl.ptlogin2.qq.com');
+            if (checkUrl) await followCheckSig(checkUrl, jar);
+            await exchangeQqOauth(jar).catch((err) => {
               if (err && err.code === 'UNSAFE_LOGIN_REDIRECT') throw err;
               logWarn('QQ 音乐授权未完成');
-              return '';
+              return false;
             });
-            collected = stripPtloginOnlyCookies(collected);
-            if (oauthCookies) collected = mergeCookies(collected, oauthCookies);
-            const uin = extractUin(collected);
-            if (uin !== '0' && !getCookieValue(collected, 'uin')) {
-              collected = mergeCookies(collected, 'uin=' + uin);
+            let storedCookie = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
+            const uin = extractUin(storedCookie);
+            if (uin !== '0' && !getCookieValue(storedCookie, 'uin')) {
+              storeScopedCookie(jar, 'uin', uin, 'y.qq.com', false);
+              storedCookie = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
             }
-            const nickname = (fields[5] || '').trim() || extractPtNick(collected, uin, coda) || (uin !== '0' ? 'QQ 听友 (' + uin + ')' : 'QQ 音乐听友');
-            savedCookie = requireMusicAuthorization(collected);
-            return { status: 'confirmed', nickname, avatarUrl: qqUserAvatar(uin), message: '登录成功', credentials: { cookie: collected } };
+            const nickname = (fields[5] || '').trim() || extractPtNick(storedCookie, uin, coda) || (uin !== '0' ? 'QQ 听友 (' + uin + ')' : 'QQ 音乐听友');
+            savedCookie = requireMusicAuthorization(storedCookie);
+            return { status: 'confirmed', nickname, avatarUrl: qqUserAvatar(uin), message: '登录成功', credentials: { cookie: storedCookie } };
           }
           return { status: 'waiting', message: '等待扫码确认' };
         },
@@ -1668,6 +1664,8 @@ function activate(coda) {
             const xRes = await coda.net.fetch('https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=' + QQ_APPID + '&daid=383&style=33&login_text=%E7%99%BB%E5%BD%95&hide_title_bar=1&hide_border=1&target=self&s_url=' + encodeURIComponent(QQ_OAUTH_JUMP) + '&pt_3rd_aid=' + QQ_3RD_AID, {
               cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, timeout: 6000,
             });
+            const initJar = Object.create(null);
+            ingestSetCookiesIntoJar(initJar, xRes, 'xui.ptlogin2.qq.com');
             const initCookies = collectSetCookies(xRes);
             const ptLocalTk = getCookieValue(initCookies, 'pt_local_tk') || randT();
             for (let i = 0; i < LOCAL_PORTS.length; i++) {
@@ -1688,7 +1686,7 @@ function activate(coda) {
                 }).filter(Boolean);
                 if (accounts.length === 0) continue;
                 const sessionToken = String(coda.crypto.uuid()).replace(/-/g, '');
-                localSessions[sessionToken] = { port, ptLocalTk, initCookies, accounts };
+                localSessions[sessionToken] = { port, ptLocalTk, initJar, accounts };
                 return {
                   supported: true, protocolAvailable: true, sessionToken,
                   accounts: accounts.map((a) => Object.assign({}, a, { sessionToken })),
@@ -1711,22 +1709,27 @@ function activate(coda) {
           const clientkey = getCookieValue(collectSetCookies(stRes), 'clientkey');
           if (!clientkey) throw new Error('本机 QQ 客户端未授予快捷票据，请改用手机 QQ 扫码登录');
           const jumpUrl = 'https://ssl.ptlogin2.qq.com/jump?clientuin=' + cleanUin + '&keyindex=9&pt_aid=' + QQ_APPID + '&daid=383&u1=' + encodeURIComponent(QQ_OAUTH_JUMP) + '&pt_local_tk=' + encodeURIComponent(sess.ptLocalTk) + '&pt_3rd_aid=' + QQ_3RD_AID + '&ptopt=1&style=40';
-          const baseCk = mergeCookies(sess.initCookies, 'clientuin=' + cleanUin + '; clientkey=' + clientkey + '; pt_local_tk=' + sess.ptLocalTk);
-          let collected = await followCheckSig(jumpUrl, baseCk, 'ssl.ptlogin2.qq.com');
-          const oauthCk = await exchangeQqOauth(collected).catch((err) => {
+          const jar = cloneJar(sess.initJar);
+          storeScopedCookie(jar, 'clientuin', cleanUin, 'ssl.ptlogin2.qq.com', true);
+          storeScopedCookie(jar, 'clientkey', clientkey, 'ssl.ptlogin2.qq.com', true);
+          storeScopedCookie(jar, 'pt_local_tk', sess.ptLocalTk, 'ssl.ptlogin2.qq.com', true);
+          await followCheckSig(jumpUrl, jar);
+          await exchangeQqOauth(jar).catch((err) => {
             if (err && err.code === 'UNSAFE_LOGIN_REDIRECT') throw err;
-            return '';
+            return false;
           });
-          collected = stripPtloginOnlyCookies(collected);
-          if (oauthCk) collected = mergeCookies(collected, oauthCk);
-          if (!getCookieValue(collected, 'uin')) collected = mergeCookies(collected, 'uin=' + cleanUin);
+          let storedCookie = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
+          if (!getCookieValue(storedCookie, 'uin')) {
+            storeScopedCookie(jar, 'uin', cleanUin, 'y.qq.com', false);
+            storedCookie = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
+          }
           const matched = (sess.accounts || []).find((a) => a.uin === cleanUin);
-          savedCookie = requireMusicAuthorization(collected);
+          savedCookie = requireMusicAuthorization(storedCookie);
           return {
             ok: true,
-            nickname: (matched && matched.nickname) || extractPtNick(collected, cleanUin, coda) || ('QQ 听友 (' + cleanUin + ')'),
+            nickname: (matched && matched.nickname) || extractPtNick(storedCookie, cleanUin, coda) || ('QQ 听友 (' + cleanUin + ')'),
             avatarUrl: qqUserAvatar(cleanUin),
-            credentials: { cookie: collected },
+            credentials: { cookie: storedCookie },
           };
         },
         restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
