@@ -49,6 +49,36 @@ function getCookieVal(cookie, key) {
   return '';
 }
 
+function isHttpOk(res) {
+  if (!res || typeof res !== 'object') return false;
+  if (res.ok === false) return false;
+  if (typeof res.status === 'number' && (res.status < 200 || res.status >= 300)) return false;
+  return true;
+}
+
+async function parseJsonObject(res) {
+  if (!res || typeof res !== 'object') return null;
+  if (typeof res.text === 'function') {
+    const raw = String((await res.text()) || '').trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      const parsed = await res.json();
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+  return null;
+}
+
 function normalizeTimestampMs(raw) {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return undefined;
@@ -430,14 +460,24 @@ function activate(coda) {
             },
             timeout: 9000,
           });
-          const data = await res.json();
-          const code = Number(data && data.code);
+          if (!isHttpOk(res)) {
+            const status = res && typeof res.status === 'number' ? res.status : '';
+            throw new Error('哔哩哔哩更新收藏状态失败' + (status ? '（HTTP ' + status + '）' : ''));
+          }
+          const data = await parseJsonObject(res);
+          if (!data) {
+            throw new Error('哔哩哔哩更新收藏状态失败（响应为空或格式无效）');
+          }
+          const code = typeof data.code === 'number' && Number.isFinite(data.code) ? data.code : null;
           if (code === 0) return { ok: true, liked: wantLiked };
           if (code === -101 || code === -111) {
             throw new Error('哔哩哔哩登录状态或 CSRF 凭据已失效，请重新登录');
           }
-          const msg = String((data && data.message) || '哔哩哔哩更新收藏状态失败');
-          throw new Error(msg + (Number.isFinite(code) ? '（错误码 ' + code + '）' : ''));
+          if (code === null) {
+            throw new Error('哔哩哔哩更新收藏状态失败（响应缺少有效状态码）');
+          }
+          const msg = String(data.message || '哔哩哔哩更新收藏状态失败');
+          throw new Error(msg + '（错误码 ' + code + '）');
         },
       },
     },

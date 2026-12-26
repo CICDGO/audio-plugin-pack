@@ -160,6 +160,36 @@ function formatCnDate(secOrMs) {
   return d.getUTCFullYear() + '年' + (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日';
 }
 
+function isHttpOk(res) {
+  if (!res || typeof res !== 'object') return false;
+  if (res.ok === false) return false;
+  if (typeof res.status === 'number' && (res.status < 200 || res.status >= 300)) return false;
+  return true;
+}
+
+async function parseJsonObject(res) {
+  if (!res || typeof res !== 'object') return null;
+  if (typeof res.text === 'function') {
+    const raw = String((await res.text()) || '').trim();
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      const parsed = await res.json();
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+  return null;
+}
+
 function normalizeTimestampMs(raw) {
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return undefined;
@@ -1587,27 +1617,47 @@ function activate(coda) {
           const pSkey = getCookieValue(savedCookie, 'p_skey') || getCookieValue(savedCookie, 'skey');
           const comm = buildVkeyComm(auth, 24);
           comm.g_tk = pSkey ? hash33(5381, pSkey) : 5381;
-          const { data } = await postMusicu({
-            comm,
-            req: {
-              module: 'music.musicasset.PlaylistDetailWrite',
-              method: wantLiked ? 'AddSonglist' : 'DelSonglist',
-              param: {
-                dirId: 201,
-                v_songInfo: [{ songType: 0, songId: Number(numericSongId) }],
+          const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
+          if (savedCookie) headers.Cookie = savedCookie;
+          const res = await coda.net.fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+            method: 'POST',
+            cookies: false,
+            headers,
+            json: {
+              comm,
+              req: {
+                module: 'music.musicasset.PlaylistDetailWrite',
+                method: wantLiked ? 'AddSonglist' : 'DelSonglist',
+                param: {
+                  dirId: 201,
+                  v_songInfo: [{ songType: 0, songId: Number(numericSongId) }],
+                },
               },
             },
+            timeout: 10000,
           });
-          const topCode = Number(data && data.code);
-          const reqCode = Number(data && data.req && data.req.code);
+          if (!isHttpOk(res)) {
+            const status = res && typeof res.status === 'number' ? res.status : '';
+            throw new Error('QQ 音乐更新喜欢状态失败' + (status ? '（HTTP ' + status + '）' : ''));
+          }
+          const data = await parseJsonObject(res);
+          if (!data) {
+            throw new Error('QQ 音乐更新喜欢状态失败（响应为空或格式无效）');
+          }
+          const topCode = typeof data.code === 'number' && Number.isFinite(data.code) ? data.code : null;
+          const reqNode = data.req && typeof data.req === 'object' && !Array.isArray(data.req) ? data.req : null;
+          const reqCode = reqNode && typeof reqNode.code === 'number' && Number.isFinite(reqNode.code) ? reqNode.code : null;
           if (topCode === 0 && reqCode === 0) {
             return { ok: true, liked: wantLiked };
           }
           if (topCode === 1000 || reqCode === 1000) {
             throw new Error('QQ 音乐登录状态已失效，请重新登录');
           }
-          const errCode = Number.isFinite(reqCode) ? reqCode : topCode;
-          throw new Error('QQ 音乐更新喜欢状态失败' + (Number.isFinite(errCode) ? '（错误码 ' + errCode + '）' : ''));
+          if (topCode === null || reqCode === null) {
+            throw new Error('QQ 音乐更新喜欢状态失败（响应缺少有效状态码）');
+          }
+          const errCode = reqCode !== 0 ? reqCode : topCode;
+          throw new Error('QQ 音乐更新喜欢状态失败（错误码 ' + errCode + '）');
         },
       },
     },

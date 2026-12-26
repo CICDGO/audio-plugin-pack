@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798261508638,
+  "updatedAt": 1798262117704,
   "plugins": [
     {
       "id": "itunes",
@@ -341,8 +341,8 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "ae0a6117f8f62f2ccacfe44a12f4a577db0c20cd6c246ca8696bda9a54cdd0ff",
-      "sizeBytes": 39463
+      "sha256": "3497e0681cdb71f0606fc7018508019d693ead644915cdf07e314a7b3b869c51",
+      "sizeBytes": 39889
     },
     {
       "id": "kugou",
@@ -850,8 +850,8 @@
       },
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "b27e7174d31f1007a477d80ae9fa2e994cca95641964a881733deb6922665ca1",
-      "sizeBytes": 19751
+      "sha256": "9830bb1c79a43646d1d9561ddd50d30588f666f79ec90140611cccc799c24242",
+      "sizeBytes": 20049
     }
   ]
 }

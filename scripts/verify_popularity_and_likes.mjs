@@ -4,6 +4,18 @@ import assert from 'node:assert/strict';
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
+function rawRes(bodyText, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers(),
+    setCookies: [],
+    async json() { return JSON.parse(bodyText); },
+    async text() { return bodyText; },
+    async bytes() { return new Uint8Array(Buffer.from(bodyText, 'utf8')); },
+  };
+}
+
 function jsonRes(data, status = 200) {
   return {
     ok: status >= 200 && status < 300,
@@ -70,7 +82,7 @@ export async function verifyPopularityAndLikes(id, createRuntime) {
     const { coda, registered } = createRuntime();
     const caps = registered.get('qqmusic').capabilities;
     const reqs = [];
-    let reqCode = 0;
+    let writeReply = () => jsonRes({ code: 0, req: { code: 0 } });
     coda.net.fetch = async (input, options = {}) => {
       const url = new URL(input);
       assert.equal(url.pathname, '/cgi-bin/musicu.fcg');
@@ -80,7 +92,7 @@ export async function verifyPopularityAndLikes(id, createRuntime) {
         return jsonRes({ code: 0, req: { code: 0, data: { track_info: { id: 97773 } } } });
       }
       if (req && req.module === 'music.musicasset.PlaylistDetailWrite') {
-        return jsonRes({ code: 0, req: { code: reqCode } });
+        return writeReply();
       }
       if (req && req.method === 'uniform_get_Dissinfo') {
         return jsonRes({
@@ -114,8 +126,38 @@ export async function verifyPopularityAndLikes(id, createRuntime) {
     assert.deepEqual(plain(unliked), { ok: true, liked: false });
     assert.equal(reqs.at(-1).req.method, 'DelSonglist');
 
-    reqCode = 1000;
+    writeReply = () => jsonRes({ code: 0, req: { code: 1000 } });
     await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /失效/);
+
+    writeReply = () => jsonRes({ code: 0, req: { code: 104400 } });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /104400/);
+
+    writeReply = () => jsonRes({ code: -1, req: { code: 0 } });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /-1/);
+
+    writeReply = () => rawRes('', 200);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /响应为空或格式无效/);
+
+    writeReply = () => jsonRes(null, 200);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /响应为空或格式无效/);
+
+    writeReply = () => jsonRes([], 200);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /响应为空或格式无效/);
+
+    writeReply = () => jsonRes({ code: null, req: { code: 0 } });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /缺少有效状态码/);
+
+    writeReply = () => jsonRes({ code: 0, req: { code: null } });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /缺少有效状态码/);
+
+    writeReply = () => jsonRes({ code: 0 });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /缺少有效状态码/);
+
+    writeReply = () => jsonRes({ code: '0', req: { code: '0' } });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /缺少有效状态码/);
+
+    writeReply = () => jsonRes({ code: 0, req: { code: 0 } }, 502);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: '001abc', data: { songId: '97773' } }, true), /HTTP 502/);
     return;
   }
 
@@ -288,6 +330,7 @@ export async function verifyPopularityAndLikes(id, createRuntime) {
     const { coda, registered } = createRuntime();
     const caps = registered.get('bilibili').capabilities;
     const calls = [];
+    let dealReply = () => jsonRes({ code: 0 });
     coda.net.fetch = async (input, options = {}) => {
       const url = new URL(input);
       calls.push({ path: url.pathname, form: options.form });
@@ -303,7 +346,7 @@ export async function verifyPopularityAndLikes(id, createRuntime) {
       if (url.pathname === '/x/web-interface/nav') return jsonRes({ code: 0, data: { mid: 9, isLogin: true, uname: 'UP' } });
       if (url.pathname === '/x/v3/fav/folder/created/list-all') return jsonRes({ code: 0, data: { list: [{ id: 555, title: '默认收藏夹' }] } });
       if (url.pathname === '/x/v3/fav/folder/collected/list') return jsonRes({ code: 0, data: { list: [] } });
-      if (url.pathname === '/x/v3/fav/resource/deal') return jsonRes({ code: 0 });
+      if (url.pathname === '/x/v3/fav/resource/deal') return dealReply();
       throw new Error('未预期的 B 站请求 ' + url.pathname);
     };
     const det = await caps['catalog@1'].getPlaylistDetail('555');
@@ -315,5 +358,32 @@ export async function verifyPopularityAndLikes(id, createRuntime) {
     assert.equal(calls.at(-1).form.csrf, 'csrf_token');
     assert.deepEqual(plain(await caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, false)), { ok: true, liked: false });
     assert.equal(calls.at(-1).form.del_media_ids, '555');
+
+    dealReply = () => rawRes('', 200);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /响应为空或格式无效/);
+
+    dealReply = () => jsonRes(null, 200);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /响应为空或格式无效/);
+
+    dealReply = () => jsonRes([], 200);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /响应为空或格式无效/);
+
+    dealReply = () => jsonRes({ code: null });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /缺少有效状态码/);
+
+    dealReply = () => jsonRes({});
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /缺少有效状态码/);
+
+    dealReply = () => jsonRes({ code: '0' });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /缺少有效状态码/);
+
+    dealReply = () => jsonRes({ code: 0 }, 500);
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /HTTP 500/);
+
+    dealReply = () => jsonRes({ code: -111, message: 'csrf 校验失败' });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /CSRF/);
+
+    dealReply = () => jsonRes({ code: 11007, message: '已收藏' });
+    await assert.rejects(() => caps['library@1'].setLiked({ id: 'BV1xx', data: { aid: 123456 } }, true), /11007/);
   }
 }
