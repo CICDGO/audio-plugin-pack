@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798258582799,
+  "updatedAt": 1798259922802,
   "plugins": [
     {
       "id": "itunes",
@@ -341,8 +341,8 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "64e8d80043defb749be9045592ca7a6a7fdeaa2bbdf3585ccb291c8b1697e88a",
-      "sizeBytes": 39178
+      "sha256": "f7fb9ea5ab6049da3720de7fc37bd097148ef8fb978cbb0caab32c303d74da37",
+      "sizeBytes": 39463
     },
     {
       "id": "kugou",

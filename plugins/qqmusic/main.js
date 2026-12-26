@@ -390,7 +390,9 @@ function activate(coda) {
       try {
         res = await coda.net.fetch(url, { method: 'GET', cookies: false, redirect: 'manual', headers, timeout: 10000 });
       } catch (err) {
-        logWarn('QQ 授权重定向中断');
+        const errMsg = String((err && err.message) || '');
+        const reason = errMsg.indexOf('host-denied') >= 0 ? 'host-denied' : String((err && err.code) || '');
+        logWarn('QQ 授权重定向中断' + (reason ? ' (' + reason + ')' : ''));
         break;
       }
       const extra = collectSetCookies(res);
@@ -400,6 +402,15 @@ function activate(coda) {
       else break;
     }
     return collected;
+  }
+
+  function extractMusicId(d) {
+    if (!d || typeof d !== 'object') return '';
+    if (d.musicid !== undefined && d.musicid !== null && Number(d.musicid) > 0) {
+      return String(d.musicid).trim();
+    }
+    const strId = String(d.str_musicid || '').replace(/\D/g, '').replace(/^0+/, '');
+    return strId || '';
   }
 
   async function exchangeQqOauth(cookies) {
@@ -434,12 +445,16 @@ function activate(coda) {
       comm: { g_tk: gtk, platform: 'yqq', ct: 24, cv: 0 },
       req: { module: 'QQConnectLogin.LoginServer', method: 'QQLogin', param: { code } },
     }, cookies);
+    if (data && data.req && Number(data.req.code) !== 0) {
+      logWarn('QQ OAuth 登录交换失败 (code=' + data.req.code + ')');
+    }
     let out = setCookies;
     const d = data && data.req && data.req.data;
     if (d) {
       const parts = [];
+      const musicId = extractMusicId(d);
       if (d.musickey) { parts.push('qqmusic_key=' + d.musickey); parts.push('qm_keyst=' + d.musickey); }
-      if (d.musicid > 0) parts.push('uin=' + d.musicid);
+      if (musicId) parts.push('uin=' + musicId);
       parts.push('tmeLoginType=2');
       if (parts.length > 0) out = mergeCookies(out, parts.join('; '));
     }
@@ -1379,18 +1394,22 @@ function activate(coda) {
               const wxCode = extractBetween(txt, "wx_code='", "'") || extractBetween(txt, 'wx_code="', '"');
               if (!wxCode) return { status: 'expired', message: '未获取到微信授权码，请刷新重试' };
               const { data, setCookies } = await postMusicu({
-                comm: { g_tk: 5381, platform: 'yqq', ct: 24, cv: 0 },
-                req: { module: 'music.login.LoginServer', method: 'Login', param: { strAppid: WX_APPID, code: wxCode, tmeLoginType: 1 } },
+                comm: { tmeAppID: 'qqmusic', tmeLoginType: '1', g_tk: 5381, platform: 'yqq', ct: 24, cv: 0 },
+                req: { module: 'music.login.LoginServer', method: 'Login', param: { strAppid: WX_APPID, code: wxCode } },
               }, '');
+              if (data && data.req && Number(data.req.code) !== 0) {
+                logWarn('微信登录交换失败 (code=' + data.req.code + ')');
+              }
               let cookies = setCookies;
               const d = data && data.req && data.req.data;
               const extra = [];
+              const musicId = extractMusicId(d);
               if (d && d.musickey) { extra.push('qqmusic_key=' + d.musickey); extra.push('qm_keyst=' + d.musickey); }
-              if (d && d.musicid > 0) { extra.push('uin=' + d.musicid); extra.push('wxuin=' + d.musicid); }
+              if (musicId) { extra.push('uin=' + musicId); extra.push('wxuin=' + musicId); }
               extra.push('tmeLoginType=1');
               if (extra.length > 0) cookies = mergeCookies(cookies, extra.join('; '));
               savedCookie = requireMusicAuthorization(cookies);
-              return { status: 'confirmed', nickname: (d && d.nick) || 'QQ 音乐听友', avatarUrl: normalizeUrl((d && d.headimgurl) || ''), message: '登录成功', credentials: { cookie: cookies } };
+              return { status: 'confirmed', nickname: (d && d.nick) || 'QQ 音乐听友', avatarUrl: normalizeUrl((d && (d.logo || d.headimgurl)) || ''), message: '登录成功', credentials: { cookie: cookies } };
             }
             return { status: 'waiting', message: '等待扫码确认' };
           }

@@ -1,6 +1,26 @@
 // 用离线响应验证扫码授权、失效会话、试听识别和云端喜欢分页，禁止测试访问音频内容。
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function isHostAllowed(rawUrl, allowedHosts) {
+  const host = new URL(rawUrl).hostname.toLowerCase();
+  for (const pat of allowedHosts || []) {
+    const p = String(pat || '').trim().toLowerCase();
+    if (!p) continue;
+    if (p === '*') return true;
+    if (p.startsWith('*.')) {
+      if (host.endsWith(p.slice(1)) || host === p.slice(2)) return true;
+    } else if (host === p) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const response = (data) => ({ ok: true, status: 200, json: async () => data });
 const song = { id: 'mock', durationMs: 223000, data: { albumAudioId: '9007199254740993' } };
@@ -126,16 +146,104 @@ async function verifyQqSession({ coda, registered }) {
   const caps = registered.get('qqmusic').capabilities;
   const auth = caps['auth@1'];
   const { getAudioSource } = caps['playback.audio@1'];
-  coda.net.fetch = async (url) => {
-    const path = new URL(url).pathname;
-    if (path.endsWith('/qrconnect') && path.includes('/l/')) {
+  const qqManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugins', 'qqmusic', 'plugin.json'), 'utf8'));
+  assert.equal(isHostAllowed('https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1', qqManifest.hosts), true, 'ssl.ptlogin2.graph.qq.com 必须在 hosts 白名单内');
+  assert.equal(isHostAllowed('https://ssl.ptlogin2.y.qq.com/check_sig?pttype=1', qqManifest.hosts), true, 'ssl.ptlogin2.y.qq.com 必须在 hosts 白名单内');
+
+  let wxMusicuPayload = null;
+  let wxReply = { req: { code: 0, data: { musicid: 123 } } };
+  coda.net.fetch = async (url, options = {}) => {
+    assert.equal(isHostAllowed(url, qqManifest.hosts), true, '请求超出白名单: ' + url);
+    const u = new URL(url);
+    if (u.pathname.endsWith('/qrconnect') && u.pathname.includes('/l/')) {
       return { text: async () => "wx_errcode=405;wx_code='demo';" };
     }
-    if (path.endsWith('/qrconnect')) return { text: async () => '/connect/qrcode/demo"' };
-    if (path.endsWith('/qrcode/demo')) return { bytes: async () => new Uint8Array([1]) };
-    return response({ req: { data: { musicid: 123 } } });
+    if (u.pathname.endsWith('/qrconnect')) return { text: async () => '/connect/qrcode/demo"' };
+    if (u.pathname.endsWith('/qrcode/demo')) return { bytes: async () => new Uint8Array([1]) };
+    if (u.pathname === '/cgi-bin/musicu.fcg') {
+      wxMusicuPayload = options.json;
+      return response(wxReply);
+    }
+    throw new Error('微信扫码发生意外请求 ' + url);
   };
   await assert.rejects(() => auth.createQr('wx').then(({ key }) => auth.checkLogin(key)), /播放授权/);
+  assert.equal(wxMusicuPayload.comm.tmeAppID, 'qqmusic');
+  assert.equal(wxMusicuPayload.comm.tmeLoginType, '1');
+  assert.equal(wxMusicuPayload.req.module, 'music.login.LoginServer');
+  assert.equal(wxMusicuPayload.req.method, 'Login');
+  assert.equal(wxMusicuPayload.req.param.code, 'demo');
+  assert.equal(Object.hasOwn(wxMusicuPayload.req.param, 'tmeLoginType'), false);
+
+  wxReply = {
+    req: {
+      code: 0,
+      data: {
+        musicid: 0,
+        str_musicid: '987654321',
+        musickey: 'W_X_demo_key',
+        nick: '微信测试听友',
+        logo: 'http://thirdwx.qlogo.cn/avatar.jpg',
+      },
+    },
+  };
+  const wxConfirmed = await auth.createQr('wx').then(({ key }) => auth.checkLogin(key));
+  assert.equal(wxConfirmed.status, 'confirmed');
+  assert.equal(wxConfirmed.nickname, '微信测试听友');
+  assert.equal(wxConfirmed.avatarUrl, 'https://thirdwx.qlogo.cn/avatar.jpg');
+  assert.match(wxConfirmed.credentials.cookie, /qqmusic_key=W_X_demo_key/);
+  assert.match(wxConfirmed.credentials.cookie, /uin=987654321/);
+  assert.match(wxConfirmed.credentials.cookie, /wxuin=987654321/);
+
+  // QQ 扫码登录完整链路：验证 check_sig 跳转 ssl.ptlogin2.graph.qq.com 通过白名单并换取 qqmusic_key（含 str_musicid 回退）。
+  const qqCalls = [];
+  coda.net.fetch = async (url, options = {}) => {
+    assert.equal(isHostAllowed(url, qqManifest.hosts), true, 'QQ 扫码请求超出白名单: ' + url);
+    const u = new URL(url);
+    qqCalls.push(u.hostname + u.pathname);
+    if (u.hostname === 'xui.ptlogin2.qq.com' && u.pathname === '/cgi-bin/xlogin') {
+      return { headers: new Headers(), setCookies: ['pt_login_sig=sig_demo; Path=/'] };
+    }
+    if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/ptqrshow') {
+      return { headers: new Headers(), setCookies: ['qrsig=qrsig_demo; Path=/'], bytes: async () => new Uint8Array([2]) };
+    }
+    if (u.hostname === 'ssl.ptlogin2.qq.com' && u.pathname === '/ptqrlogin') {
+      return {
+        headers: new Headers(),
+        setCookies: [],
+        text: async () => "ptuiCB('0','0','https://ssl.ptlogin2.graph.qq.com/check_sig?pttype=1','0','登录成功！','QQ测试听友')",
+      };
+    }
+    if (u.hostname === 'ssl.ptlogin2.graph.qq.com' && u.pathname === '/check_sig') {
+      return {
+        headers: new Headers({ location: 'https://graph.qq.com/oauth2.0/login_jump' }),
+        setCookies: ['p_skey=pskey_demo; Path=/', 'p_uin=o00123456; Path=/'],
+      };
+    }
+    if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/login_jump') {
+      return { headers: new Headers(), setCookies: [] };
+    }
+    if (u.hostname === 'graph.qq.com' && u.pathname === '/oauth2.0/authorize') {
+      assert.match(options.headers.Cookie, /p_skey=pskey_demo/);
+      return {
+        headers: new Headers({ location: 'https://y.qq.com/portal/wx_redirect.html?code=qq_auth_code_123' }),
+        setCookies: [],
+      };
+    }
+    if (u.hostname === 'u.y.qq.com' && u.pathname === '/cgi-bin/musicu.fcg') {
+      assert.equal(options.json.req.module, 'QQConnectLogin.LoginServer');
+      assert.equal(options.json.req.method, 'QQLogin');
+      assert.equal(options.json.req.param.code, 'qq_auth_code_123');
+      return response({ req: { code: 0, data: { musicid: 0, str_musicid: '123456', musickey: 'Q_H_L_demo_key' } } });
+    }
+    throw new Error('QQ 扫码发生意外请求 ' + url);
+  };
+  const qqConfirmed = await auth.createQr('qq').then(({ key }) => auth.checkLogin(key));
+  assert.equal(qqConfirmed.status, 'confirmed');
+  assert.equal(qqConfirmed.nickname, 'QQ测试听友');
+  assert.match(qqConfirmed.credentials.cookie, /qqmusic_key=Q_H_L_demo_key/);
+  assert.match(qqConfirmed.credentials.cookie, /uin=123456/);
+  assert.ok(qqCalls.includes('ssl.ptlogin2.graph.qq.com/check_sig'));
+
   auth.restoreSession({ cookie: 'uin=123; p_skey=profile-only' });
   const flags = [];
   coda.net.fetch = async (_url, options) => {
