@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798168383083,
+  "updatedAt": 1798258582799,
   "plugins": [
     {
       "id": "itunes",
@@ -88,8 +88,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "14ae80b54d3baf3ce23a8b28c01e3390a587c87fac1150816646d68210bb7d82",
-      "sizeBytes": 18564
+      "sha256": "09b7c8134f120c44c473e946d2a888bc5de8ebe2c3101f571b8bb14d4e970e1b",
+      "sizeBytes": 19709
     },
     {
       "id": "netease",
@@ -228,8 +228,8 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "141c377429904f436443c3cbf068dab342ce97cfc7fe5666e3b473118fe07b6b",
-      "sizeBytes": 27685
+      "sha256": "e149ff5618241db399f75c787aaf7d4ae218912b924c0d36339ff3603473d1d0",
+      "sizeBytes": 28337
     },
     {
       "id": "qqmusic",
@@ -341,8 +341,8 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "dd2b3ac63fc1b38f0732b909c4018f96e4f6dba980487fb55ad480ad8ff99796",
-      "sizeBytes": 38613
+      "sha256": "64e8d80043defb749be9045592ca7a6a7fdeaa2bbdf3585ccb291c8b1697e88a",
+      "sizeBytes": 39178
     },
     {
       "id": "kugou",
@@ -448,8 +448,8 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "aa44946c4bb8ae47b2b42a98cf2b62b3876f4f2166f88a2eaea45a908678cd41",
-      "sizeBytes": 31080
+      "sha256": "9a2333e398a696f3516c18d7c884ce9369830f8dbe13a60648372691e85ebc4d",
+      "sizeBytes": 32179
     },
     {
       "id": "migu",
@@ -648,8 +648,8 @@
       },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "acb2a9c47c2240d74ae7517a34d50f654859dc6027152e975bb0aaffd800f6bb",
-      "sizeBytes": 34800
+      "sha256": "4ad685d657519475dedaf20472489fb2e742a85333c86f76737f51596c94e364",
+      "sizeBytes": 34943
     },
     {
       "id": "qishui",
@@ -850,8 +850,8 @@
       },
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "5c387bbd3c7e878cc0d05da5078f7b256c9d147fa9652688ef026248f450b514",
-      "sizeBytes": 19012
+      "sha256": "c18f25b3e9fbac03ed741d0f97a2c674abbcf74572791aa544ebfdfa1cc70557",
+      "sizeBytes": 19751
     }
   ]
 }

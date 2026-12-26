@@ -160,6 +160,12 @@ function formatCnDate(secOrMs) {
   return d.getUTCFullYear() + '年' + (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日';
 }
 
+function normalizeTimestampMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
+}
+
 function parseMusicuSong(rawItem) {
   const item = rawItem && rawItem.songInfo ? rawItem.songInfo : rawItem;
   if (!item || typeof item !== 'object') return null;
@@ -177,7 +183,10 @@ function parseMusicuSong(rawItem) {
   const extraData = {};
   if (songId) extraData.songId = songId;
   if (mediaMid && mediaMid !== mid) extraData.mediaMid = mediaMid;
-  return {
+  const rawLikedAt = (rawItem && (rawItem.addtime || rawItem.add_time || rawItem.fav_time || rawItem.time_add))
+    || item.addtime || item.add_time || item.fav_time || item.time_add;
+  const likedAt = normalizeTimestampMs(rawLikedAt);
+  const track = {
     id: mid,
     sourceId: 'qqmusic',
     sourceName: 'QQ 音乐',
@@ -191,6 +200,8 @@ function parseMusicuSong(rawItem) {
     coverUrl: qqCover(albumMid),
     data: Object.keys(extraData).length > 0 ? extraData : undefined,
   };
+  if (likedAt !== undefined) track.likedAt = likedAt;
+  return track;
 }
 
 function summarizeGroups(playlists) {
@@ -1542,6 +1553,42 @@ function activate(coda) {
         async getLikedSongs() {
           const fav = await getPlaylistDetail('qqmusic:fav:201').catch(() => null);
           return fav ? fav.tracks.slice(0, 100) : [];
+        },
+        async setLiked(song, liked) {
+          const auth = extractAuthContext(savedCookie);
+          if (!auth.isLoggedIn) {
+            throw new Error('请先登录 QQ 音乐账号后再同步喜欢状态');
+          }
+          const songObj = typeof song === 'string' ? { id: song.trim() } : song;
+          const numericSongId = await resolveSongNumericId(songObj);
+          if (!/^[1-9]\d*$/.test(numericSongId)) {
+            throw new Error('缺少有效的 QQ 音乐曲目 ID');
+          }
+          const wantLiked = Boolean(liked);
+          const pSkey = getCookieValue(savedCookie, 'p_skey') || getCookieValue(savedCookie, 'skey');
+          const comm = buildVkeyComm(auth, 24);
+          comm.g_tk = pSkey ? hash33(5381, pSkey) : 5381;
+          const { data } = await postMusicu({
+            comm,
+            req: {
+              module: 'music.musicasset.PlaylistDetailWrite',
+              method: wantLiked ? 'AddSonglist' : 'DelSonglist',
+              param: {
+                dirId: 201,
+                v_songInfo: [{ songType: 0, songId: Number(numericSongId) }],
+              },
+            },
+          });
+          const topCode = Number(data && data.code);
+          const reqCode = Number(data && data.req && data.req.code);
+          if (topCode === 0 && reqCode === 0) {
+            return { ok: true, liked: wantLiked };
+          }
+          if (topCode === 1000 || reqCode === 1000) {
+            throw new Error('QQ 音乐登录状态已失效，请重新登录');
+          }
+          const errCode = Number.isFinite(reqCode) ? reqCode : topCode;
+          throw new Error('QQ 音乐更新喜欢状态失败' + (Number.isFinite(errCode) ? '（错误码 ' + errCode + '）' : ''));
         },
       },
     },

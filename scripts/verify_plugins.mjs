@@ -13,6 +13,7 @@ import { verifyLibrarySummary } from './verify_library_summary.mjs';
 import { verifyNeteaseLibrary } from './verify_netease_library.mjs';
 import { verifyPlaybackSessions } from './verify_playback_sessions.mjs';
 import { verifyVipPlayback } from './verify_vip_playback.mjs';
+import { verifyPopularityAndLikes } from './verify_popularity_and_likes.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -560,6 +561,11 @@ async function main() {
       } catch (err) {
         errors.push(`${id}: 歌单摘要离线测试失败 ${err.message}`);
       }
+    }
+    try {
+      await verifyPopularityAndLikes(id, () => loadPluginInSandbox(pluginDir, manifest));
+    } catch (err) {
+      errors.push(`${id}: 热度/收藏时间/云端喜欢写回离线测试失败 ${err.message}`);
     }
     const declared = (manifest.sources?.[0]?.requires) || [];
     for (const reqCap of declared) {

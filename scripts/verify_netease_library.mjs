@@ -4,14 +4,20 @@ import assert from 'node:assert/strict';
 
 export async function verifyNeteaseLibrary({ coda, registered }) {
   const caps = registered.get('netease').capabilities;
-  const { getUserPlaylists, getUserLibrary, getLikedSongs } = caps['library@1'];
+  const { getUserPlaylists, getUserLibrary, getLikedSongs, getLikedSongsPage } = caps['library@1'];
   const { getPlaylistDetail } = caps['catalog@1'];
   const ids = Array.from({ length: 506 }, (_, i) => 9000 - i);
-  const song = (id) => ({ id, name: '模拟曲目' + id });
+  const atFor = (id) => 1740000000000 + id * 1000;
+  const song = (id) => ({ id, name: '模拟曲目' + id, pop: id % 101 });
   const liked = { id: 7, name: '红心', specialType: 5, trackCount: ids.length };
   const ordinary = { id: 8, name: '普通自建歌单' };
   let playlists = [{ ...liked, id: 9, subscribed: true }, ordinary, liked];
-  let first = { trackCount: ids.length, tracks: ids.slice(0, 10).map(song) };
+  let v6Playlist = {
+    trackCount: ids.length,
+    tracks: ids.slice(0, 10).map(song),
+    trackIds: ids.map((id) => ({ id, at: atFor(id) })),
+  };
+  let rejectV6 = false;
   let rejectBatch = false;
   const calls = [];
   const batches = [];
@@ -28,10 +34,11 @@ export async function verifyNeteaseLibrary({ coda, registered }) {
         return respond({ playlist: playlists });
       case '/api/playlist/detail':
         assert.equal(url.searchParams.get('id'), '7');
-        return respond({ result: first });
+        return respond({ result: { trackCount: ids.length, tracks: ids.slice(0, 10).map(song) } });
       case '/api/v6/playlist/detail':
         assert.equal(options.form.id, '7');
-        return respond({ playlist: { trackCount: ids.length, trackIds: ids.map((id) => ({ id })) } });
+        if (rejectV6) throw new Error('模拟 v6 不可用');
+        return respond({ playlist: v6Playlist });
       case '/api/v3/song/detail': {
         const batch = JSON.parse(options.form.c).map((entry) => entry.id);
         assert.deepEqual(batch, JSON.parse(options.form.ids));
@@ -52,9 +59,17 @@ export async function verifyNeteaseLibrary({ coda, registered }) {
   assert.equal(summary.find((pl) => pl.isLikedPlaylist).id, '7');
   const full = await getUserLibrary();
   assert.deepEqual(Array.from(full.likedSongs, (track) => Number(track.id)), ids);
+  assert.equal(full.likedSongs[0].likedAt, atFor(ids[0]));
+  assert.equal(full.likedSongs.at(-1).likedAt, atFor(ids.at(-1)));
+  assert.equal(full.likedSongs[0].popularity, ids[0] % 101);
   assert.equal(peak, 2);
   assert.deepEqual(batches.map((page) => page.length), [200, 200, 96]);
   assert.deepEqual(batches.flat().sort((a, b) => b - a), ids.slice(10));
+
+  const page0 = await getLikedSongsPage(0, 12, true);
+  assert.equal(page0.items.length, 12);
+  assert.equal(page0.items[0].likedAt, atFor(ids[0]));
+  assert.equal(page0.items[11].likedAt, atFor(ids[11]));
 
   rejectBatch = true;
   const partial = await getPlaylistDetail('7');
@@ -62,14 +77,23 @@ export async function verifyNeteaseLibrary({ coda, registered }) {
   assert.deepEqual(Array.from(partial.tracks, (track) => Number(track.id)), [...ids.slice(0, 10), ...ids.slice(210)]);
   rejectBatch = false;
 
-  first = { trackCount: ids.length, tracks: ids.map(song) };
+  v6Playlist = { trackCount: ids.length, tracks: ids.map(song), trackIds: ids.map((id) => ({ id, at: atFor(id) })) };
   playlists = [{ id: 7, name: '测试听友喜欢的音乐' }];
   calls.length = 0;
-  assert.equal((await getLikedSongs()).length, 506);
+  const likedAll = await getLikedSongs();
+  assert.equal(likedAll.length, 506);
+  assert.equal(likedAll[0].likedAt, atFor(ids[0]));
   assert.equal(calls.length, 3, '完整响应无需补查');
   const detail = await getPlaylistDetail({ id: '7' });
   assert.equal(detail.songs.length, 506);
   assert.equal(detail.tracks.at(-1).id, String(ids.at(-1)));
+  assert.equal(detail.tracks.at(-1).likedAt, atFor(ids.at(-1)));
+
+  rejectV6 = true;
+  const fallbackDetail = await getPlaylistDetail({ id: '7' });
+  assert.equal(fallbackDetail.tracks.length, 10, 'v6 失败时应回退旧版歌单详情');
+  rejectV6 = false;
+
   playlists = [ordinary];
   calls.length = 0;
   assert.equal((await getLikedSongs()).length, 0, '普通歌单不应被导入红心');

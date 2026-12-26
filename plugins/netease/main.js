@@ -90,6 +90,31 @@ function collectSetCookies(res) {
   return pairs.join('; ');
 }
 
+function normalizePopularity(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return undefined;
+  return Math.min(100, Math.max(0, n));
+}
+
+function normalizeTimestampMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
+}
+
+function getCookieVal(cookie, key) {
+  const target = key.toLowerCase();
+  const parts = String(cookie || '').split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq > 0 && parts[i].slice(0, eq).trim().toLowerCase() === target) {
+      return parts[i].slice(eq + 1).trim();
+    }
+  }
+  return '';
+}
+
 function parseTrack(item) {
   if (!item || typeof item !== 'object') return null;
   const id = item.id !== undefined && item.id !== null ? String(item.id) : '';
@@ -103,7 +128,9 @@ function parseTrack(item) {
   const albumName = String((al && al.name) || '').trim();
   const pic = (al && al.picUrl) || item.picUrl || '';
   const dur = Number(item.dt || item.duration || 0) || 0;
-  return {
+  const rawPop = item.pop !== undefined && item.pop !== null ? item.pop : item.popularity;
+  const popularity = normalizePopularity(rawPop);
+  const track = {
     id,
     sourceId: 'netease',
     sourceName: '网易云音乐',
@@ -117,6 +144,8 @@ function parseTrack(item) {
     fee: Number(item.fee || 0),
     coverUrl: neteaseCover(pic),
   };
+  if (popularity !== undefined) track.popularity = popularity;
+  return track;
 }
 
 function parseArtistSummary(item) {
@@ -236,7 +265,7 @@ function activate(coda) {
       mobilename: '',
       buildver: String(Math.floor(ts / 1000)),
       resolution: '1920x1080',
-      __csrf: '',
+      __csrf: getCookieVal(sessionCookie || '', '__csrf'),
       channel: 'netease',
       requestId: ts + '_' + suffix,
     });
@@ -492,10 +521,9 @@ function activate(coda) {
   async function loadPlaylistIndex(id, expected, useCache = true) {
     const cached = useCache ? playlistIndexCache.get(id) : null;
     if (cached && cached.expiresAt > Date.now()) return cached;
-    const data = await apiGetJson('https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id)).catch(() => null);
-    let node = data && (data.result || data.playlist);
     const tracks = new Map();
     const order = new Set();
+    const likedAtMap = new Map();
     function addTracks(rows) {
       for (const row of Array.isArray(rows) ? rows : []) {
         const song = parseTrack(row);
@@ -505,38 +533,46 @@ function activate(coda) {
     function addIds(rows) {
       for (const row of Array.isArray(rows) ? rows : []) {
         const key = String((row && row.id) || row || '');
-        if (/^[1-9]\d*$/.test(key)) order.add(key);
+        if (/^[1-9]\d*$/.test(key)) {
+          order.add(key);
+          const at = normalizeTimestampMs(row && row.at);
+          if (at !== undefined) likedAtMap.set(key, at);
+        }
       }
     }
+    // 优先使用 v6 歌单详情以同时获取完整 trackIds 与收藏时间 at，失败或不完整时回退旧版接口。
+    const page = await apiPostFormJson('https://music.163.com/api/v6/playlist/detail', {
+      id, n: '1000', s: '0',
+    }).catch(() => null);
+    let node = page && (page.playlist || page.result);
     if (node) {
       addTracks(node.tracks);
       addIds(node.trackIds);
     }
-    // 旧版详情有时只有首屏曲目，改用包含完整曲目索引的详情补齐。
-    const total = Number(node && node.trackCount) || Number(expected) || 0;
-    if (!node || Math.max(tracks.size, order.size) < total) {
-      const page = await apiPostFormJson('https://music.163.com/api/v6/playlist/detail', {
-        id, n: '1000', s: '0',
-      }).catch(() => null);
-      const full = page && (page.playlist || page.result);
-      if (full) {
-        node = full;
-        addTracks(full.tracks);
-        if (Array.isArray(full.trackIds) && full.trackIds.length > order.size) {
+    const totalFromV6 = Number(node && node.trackCount) || Number(expected) || 0;
+    if (!node || (tracks.size === 0 && order.size === 0) || (tracks.size < totalFromV6 && order.size === 0)) {
+      const data = await apiGetJson('https://music.163.com/api/playlist/detail?id=' + encodeURIComponent(id)).catch(() => null);
+      const fallback = data && (data.result || data.playlist);
+      if (fallback) {
+        if (!node) node = fallback;
+        addTracks(fallback.tracks);
+        if (Array.isArray(fallback.trackIds) && fallback.trackIds.length > order.size) {
           order.clear();
-          addIds(full.trackIds);
+          addIds(fallback.trackIds);
         }
       }
     }
     if (!node) return null;
     for (const key of tracks.keys()) order.add(key);
     const ids = Array.from(order);
+    const total = Number(node && node.trackCount) || Number(expected) || 0;
     const entry = {
       expiresAt: Date.now() + 180000,
       node,
       ids,
       tracks,
-      trackCount: Number(node.trackCount) || total || ids.length,
+      likedAtMap,
+      trackCount: total || ids.length,
     };
     if (useCache && ids.length >= entry.trackCount) {
       if (playlistIndexCache.size >= 24) {
@@ -546,6 +582,13 @@ function activate(coda) {
       playlistIndexCache.set(id, entry);
     }
     return entry;
+  }
+
+  function formatPlaylistTrack(entry, key) {
+    const song = entry.tracks.get(key);
+    if (!song) return null;
+    const likedAt = entry.likedAtMap.get(key);
+    return likedAt !== undefined ? Object.assign({}, song, { likedAt }) : song;
   }
 
   async function fetchMissingTracks(entry, targetIds) {
@@ -575,7 +618,7 @@ function activate(coda) {
     await fetchMissingTracks(entry, entry.ids);
     return {
       node: entry.node,
-      tracks: entry.ids.map((key) => entry.tracks.get(key)).filter(Boolean),
+      tracks: entry.ids.map((key) => formatPlaylistTrack(entry, key)).filter(Boolean),
       trackCount: entry.trackCount,
     };
   }
@@ -610,7 +653,7 @@ function activate(coda) {
     if (!entry) return null;
     const sliceIds = entry.ids.slice(off, off + lim);
     await fetchMissingTracks(entry, sliceIds);
-    const items = sliceIds.map((key) => entry.tracks.get(key)).filter(Boolean);
+    const items = sliceIds.map((key) => formatPlaylistTrack(entry, key)).filter(Boolean);
     const total = Math.max(entry.trackCount, entry.ids.length);
     const nextOffset = off + sliceIds.length;
     return {
@@ -1181,6 +1224,26 @@ function activate(coda) {
           };
         },
         async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
+        async setLiked(song, liked) {
+          if (!hasLogin()) throw new Error('请先登录网易云音乐账号后再同步喜欢状态');
+          const trackId = typeof song === 'string' ? song.trim() : String((song && song.id) || '').trim();
+          if (!/^[1-9]\d*$/.test(trackId)) throw new Error('缺少有效的网易云曲目 ID');
+          const wantLiked = Boolean(liked);
+          const { data } = await postEapi('/api/radio/like', {
+            alg: 'itembased',
+            trackId,
+            like: wantLiked,
+            time: '3',
+          }, savedCookie);
+          const code = Number(data && data.code);
+          if (code === 200) {
+            clearLibraryCache();
+            return { ok: true, liked: wantLiked };
+          }
+          if (code === 301) throw new Error('网易云音乐登录状态已失效，请重新登录');
+          const msg = String((data && (data.message || data.msg)) || '网易云音乐更新喜欢状态失败');
+          throw new Error(msg + (Number.isFinite(code) ? '（错误码 ' + code + '）' : ''));
+        },
       },
     },
   };

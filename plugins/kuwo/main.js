@@ -54,6 +54,13 @@ function parseLooseJson(rawText) {
   } catch (_e) { return null; }
 }
 
+function normalizePopularity(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return Math.min(100, Math.max(0, n));
+}
+
 function parseSong(item) {
   if (!item || typeof item !== 'object') return null;
   const rawId = String(item.MUSICRID || item.DC_TARGETID || item.musicrid || item.id || '');
@@ -66,7 +73,8 @@ function parseSong(item) {
   const album = cleanEntities(item.ALBUM || item.album || '');
   const albumId = String(item.ALBUMID || item.albumid || '');
   const dur = Number(item.DURATION || item.duration || 0) || 0;
-  return {
+  const popularity = normalizePopularity(item.score100 !== undefined ? item.score100 : item.SCORE100);
+  const track = {
     id,
     sourceId: 'kuwo',
     sourceName: '酷我音乐',
@@ -79,6 +87,8 @@ function parseSong(item) {
     durationMs: dur * 1000,
     coverUrl: upgradeKuwoCover(item.web_albumpic_short || item.albumpic, item.hts_MVPIC || item.pic),
   };
+  if (popularity !== undefined) track.popularity = popularity;
+  return track;
 }
 
 function activate(coda) {

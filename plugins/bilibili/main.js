@@ -37,6 +37,24 @@ function formatCnDate(sec) {
   return d.getUTCFullYear() + '年' + (d.getUTCMonth() + 1) + '月' + d.getUTCDate() + '日';
 }
 
+function getCookieVal(cookie, key) {
+  const target = key.toLowerCase();
+  const parts = String(cookie || '').split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const eq = parts[i].indexOf('=');
+    if (eq > 0 && parts[i].slice(0, eq).trim().toLowerCase() === target) {
+      return parts[i].slice(eq + 1).trim();
+    }
+  }
+  return '';
+}
+
+function normalizeTimestampMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
+}
+
 function collectSetCookies(res) {
   const arr = Array.isArray(res && res.setCookies) ? res.setCookies : [];
   const rawHdr = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('set-cookie') : '';
@@ -202,7 +220,8 @@ function activate(coda) {
             const bvid = String(m.bvid || '');
             const name = String(m.title || '');
             if (!bvid || !name || name === '已失效视频') return null;
-            return {
+            const likedAt = normalizeTimestampMs(m.fav_time);
+            const track = {
               id: bvid, sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', title: name,
               artistId: String((m.upper && m.upper.mid) || ''),
               artists: [String((m.upper && m.upper.name) || 'UP主')],
@@ -211,6 +230,8 @@ function activate(coda) {
               coverUrl: normalizeUrl(m.cover || ''), coverReferer: BILI_REFERER,
               data: { bvid, aid: Number(m.id || 0) || 0 },
             };
+            if (likedAt !== undefined) track.likedAt = likedAt;
+            return track;
           }).filter(Boolean);
           return {
             id: mid, sourceId: 'bilibili', sourceName: '哔哩哔哩音乐', name: title, title,
@@ -373,6 +394,51 @@ function activate(coda) {
           return { sourceId: 'bilibili', playlists, playlistGroups: summarizeGroups(playlists), likedSongs: [], albums: [], artists: [], recentSongs: [] };
         },
         async getLikedSongs() { return []; },
+        async setLiked(song, liked) {
+          if (!savedCookie) throw new Error('请先登录哔哩哔哩账号后再同步收藏状态');
+          const csrf = getCookieVal(savedCookie, 'bili_jct');
+          if (!csrf) throw new Error('哔哩哔哩登录凭据缺少 bili_jct，请重新扫码登录');
+          const bvid = typeof song === 'string' ? song.trim() : String((song && song.id) || '').trim();
+          let aid = Number((song && typeof song === 'object' && song.data && song.data.aid) || 0) || 0;
+          if (aid <= 0 && /^\d+$/.test(bvid)) aid = Number(bvid);
+          if (aid <= 0 && bvid) {
+            const { data } = await apiGet('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), undefined, 8000);
+            aid = Number((data && data.data && data.data.aid) || 0) || 0;
+          }
+          if (aid <= 0) throw new Error('缺少有效的哔哩哔哩稿件 ID');
+          const playlists = await library.getUserPlaylists();
+          const defaultFolder = playlists.find((pl) => !pl.isSubscribed);
+          if (!defaultFolder || !defaultFolder.id) {
+            throw new Error('未找到哔哩哔哩默认收藏夹');
+          }
+          const wantLiked = Boolean(liked);
+          const res = await coda.net.fetch('https://api.bilibili.com/x/v3/fav/resource/deal', {
+            method: 'POST',
+            cookies: false,
+            headers: {
+              'User-Agent': UA,
+              Referer: BILI_REFERER,
+              Origin: 'https://www.bilibili.com',
+              Cookie: savedCookie,
+            },
+            form: {
+              rid: String(aid),
+              type: '2',
+              add_media_ids: wantLiked ? String(defaultFolder.id) : '',
+              del_media_ids: wantLiked ? '' : String(defaultFolder.id),
+              csrf,
+            },
+            timeout: 9000,
+          });
+          const data = await res.json();
+          const code = Number(data && data.code);
+          if (code === 0) return { ok: true, liked: wantLiked };
+          if (code === -101 || code === -111) {
+            throw new Error('哔哩哔哩登录状态或 CSRF 凭据已失效，请重新登录');
+          }
+          const msg = String((data && data.message) || '哔哩哔哩更新收藏状态失败');
+          throw new Error(msg + (Number.isFinite(code) ? '（错误码 ' + code + '）' : ''));
+        },
       },
     },
   };

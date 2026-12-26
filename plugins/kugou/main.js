@@ -92,6 +92,12 @@ function numericId(...values) {
   return '';
 }
 
+function normalizeTimestampMs(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
+}
+
 function parseKugouRow(item) {
   if (!item) return null;
   const hash = String(item.hash || item.filehash || '').trim();
@@ -110,13 +116,16 @@ function parseKugouRow(item) {
   const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.duration || 0) || 0) * 1000;
   const rawCover = String(item.cover || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
   const albumAudioId = numericId(item.album_audio_id, item.audio_id, item.MixSongID);
+  const fileId = numericId(item.fileid, item.file_id);
   const hqHash = String(item['320hash'] || item.hqhash || '').trim();
   const sqHash = String(item.sqhash || item.flac_hash || '').trim();
   const extraData = {};
   if (albumAudioId) extraData.albumAudioId = albumAudioId;
+  if (fileId) extraData.fileId = fileId;
   if (hqHash && hqHash.toLowerCase() !== hash.toLowerCase()) extraData.hqHash = hqHash;
   if (sqHash && sqHash.toLowerCase() !== hash.toLowerCase()) extraData.sqHash = sqHash;
-  return {
+  const likedAt = normalizeTimestampMs(item.addtime != null ? item.addtime : item.add_time);
+  const track = {
     id: hash,
     sourceId: 'kugou',
     sourceName: '酷狗音乐',
@@ -131,6 +140,8 @@ function parseKugouRow(item) {
     coverUrl: formatKugouImg(rawCover, 400),
     data: Object.keys(extraData).length > 0 ? extraData : undefined,
   };
+  if (likedAt !== undefined) track.likedAt = likedAt;
+  return track;
 }
 
 function summarizeGroups(playlists) {
@@ -149,9 +160,14 @@ function summarizeGroups(playlists) {
 function activate(coda) {
   let savedCookie = '';
   let likedCollectionMeta = null;
+  const collectionListIdMap = new Map();
   let vipCache = null;
   const qrSessions = Object.create(null);
   let smsSession = null;
+  function clearLibraryCache() {
+    likedCollectionMeta = null;
+    collectionListIdMap.clear();
+  }
 
   function domesticMobile(params) {
     const region = String((params && params.countryCode) || '86').trim().replace(/^\+/, '');
@@ -1293,7 +1309,7 @@ function activate(coda) {
             smsSession = null;
             savedCookie = cookie;
             vipCache = null;
-            likedCollectionMeta = null;
+            clearLibraryCache();
             return { status: 'confirmed', nickname: nick || (uid ? '酷狗用户 ' + uid : '酷狗听友'), avatarUrl: pic, credentials: { cookie }, message: '酷狗账号登录成功' };
           }
           delete qrSessions[key];
@@ -1364,14 +1380,14 @@ function activate(coda) {
           smsSession = null;
           savedCookie = cookie;
           vipCache = null;
-          likedCollectionMeta = null;
+          clearLibraryCache();
           return { ok: true, nickname: nick || '酷狗听友', avatarUrl: pic || null, credentials: { cookie } };
         },
         restoreSession(creds) {
           smsSession = null;
           savedCookie = String((creds && creds.cookie) || '').trim();
           vipCache = null;
-          likedCollectionMeta = null;
+          clearLibraryCache();
         },
         getProfile(creds) {
           const ck = String((creds && creds.cookie) || savedCookie || '').trim();
@@ -1394,7 +1410,7 @@ function activate(coda) {
           smsSession = null;
           savedCookie = '';
           vipCache = null;
-          likedCollectionMeta = null;
+          clearLibraryCache();
         },
       },
       'library@1': {
@@ -1439,6 +1455,8 @@ function activate(coda) {
             const count = Number(it.count || 0) || 0;
             if (!gid || !name) return;
             if (count === 0 && name === '默认收藏') return;
+            const listId = Number(it.listid || 0) || 0;
+            if (listId > 0) collectionListIdMap.set(gid, listId);
             const isSubscribed = Number(it.source || 1) === 2;
             playlists.push({
               id: gid, sourceId: 'kugou', sourceName: '酷狗音乐', name,
@@ -1468,7 +1486,12 @@ function activate(coda) {
             const liked = playlists.find((pl) => !pl.isSubscribed && /^我喜欢(的音乐|的歌曲)?$/.test(pl.name))
               || playlists.find((pl) => !pl.isSubscribed && pl.name.includes('喜欢'));
             if (!liked || !liked.id) return { items: [], total: 0, offset: off, limit: lim, nextOffset: off, hasMore: false };
-            likedCollectionMeta = { id: liked.id, trackCount: liked.trackCount, expiresAt: Date.now() + 180000 };
+            likedCollectionMeta = {
+              id: liked.id,
+              listId: collectionListIdMap.get(liked.id) || 0,
+              trackCount: liked.trackCount,
+              expiresAt: Date.now() + 180000,
+            };
           }
           const page = await fetchCloudPlaylistPage(likedCollectionMeta.id, off, lim, likedCollectionMeta.trackCount);
           return {
@@ -1481,6 +1504,135 @@ function activate(coda) {
           };
         },
         async getLikedSongs() { return (await library.getUserLibrary()).likedSongs; },
+        async setLiked(song, liked) {
+          const auth = getAuthPair();
+          if (!auth.uid || !auth.token) {
+            throw new Error('请先登录酷狗音乐账号后再同步喜欢状态');
+          }
+          const hash = (typeof song === 'string' ? song : String((song && song.id) || '')).trim().toLowerCase();
+          if (!hash) throw new Error('缺少有效的酷狗音频 Hash');
+          if (!likedCollectionMeta || likedCollectionMeta.expiresAt <= Date.now() || !likedCollectionMeta.listId) {
+            const playlists = await library.getUserPlaylists();
+            const likedPl = playlists.find((pl) => !pl.isSubscribed && /^我喜欢(的音乐|的歌曲)?$/.test(pl.name))
+              || playlists.find((pl) => !pl.isSubscribed && pl.name.includes('喜欢'));
+            if (!likedPl || !likedPl.id) {
+              throw new Error('未找到酷狗「我喜欢」云端歌单');
+            }
+            likedCollectionMeta = {
+              id: likedPl.id,
+              listId: collectionListIdMap.get(likedPl.id) || 0,
+              trackCount: likedPl.trackCount,
+              expiresAt: Date.now() + 180000,
+            };
+          }
+          const listId = likedCollectionMeta.listId;
+          if (!listId) {
+            throw new Error('酷狗「我喜欢」歌单缺少 listid，暂无法写入云端收藏');
+          }
+          const wantLiked = Boolean(liked);
+          const clienttime = String(Math.floor(Date.now() / 1000));
+          if (wantLiked) {
+            const artist = song && typeof song === 'object' && Array.isArray(song.artists) && song.artists[0]
+              ? String(song.artists[0]).trim() : '';
+            const title = song && typeof song === 'object' && song.title ? String(song.title).trim() : '';
+            const name = artist && title ? artist + ' - ' + title : (title || hash);
+            const albumId = Number(numericId(song && song.albumId, song && song.album && song.album.id) || 0) || 0;
+            const mixsongid = Number(numericId(song && song.data && song.data.albumAudioId) || 0) || 0;
+            const timelen = Math.max(0, Math.round((Number(song && song.durationMs) || 0) / 1000));
+            const bodyStr = JSON.stringify({
+              userid: auth.uid,
+              token: auth.token,
+              listid: listId,
+              list_ver: 0,
+              type: 0,
+              slow_upload: 1,
+              scene: 'false;null',
+              data: [{
+                number: 1,
+                name,
+                hash,
+                size: 0,
+                sort: 0,
+                timelen,
+                bitrate: 0,
+                album_id: albumId,
+                mixsongid,
+              }],
+            });
+            const q = buildSignedQuery({
+              appid: KUGOU_ANDROID_APPID,
+              clienttime,
+              clientver: KUGOU_PRIV_VER,
+              dfid: auth.dfid,
+              last_area: 'gztx',
+              last_time: clienttime,
+              mid: auth.mid,
+              token: auth.token,
+              userid: auth.uid,
+              uuid: '-',
+            }, true, bodyStr);
+            const res = await coda.net.fetch('https://gateway.kugou.com/cloudlist.service/v6/add_song?' + q, {
+              method: 'POST',
+              cookies: false,
+              body: bodyStr,
+              headers: buildAndroidHeaders(auth, clienttime, { 'Content-Type': 'application/json' }),
+              timeout: 10000,
+            });
+            const payload = await readPlaybackReply(res);
+            if (!payload) throw new Error('酷狗音乐登录状态已失效，请重新登录');
+            if (unsuccessful(payload)) {
+              const code = responseError(payload);
+              throw new Error('酷狗音乐添加喜欢失败' + (code ? '（错误码 ' + code + '）' : ''));
+            }
+          } else {
+            let fileId = numericId(song && song.data && song.data.fileId, song && song.fileid);
+            if (!fileId) {
+              const tracks = await getCloudPlaylistTracks(likedCollectionMeta.id, likedCollectionMeta.trackCount);
+              const matched = tracks.find((t) => t && String(t.id || '').toLowerCase() === hash);
+              fileId = numericId(matched && matched.data && matched.data.fileId);
+            }
+            if (!fileId) {
+              likedCollectionMeta = null;
+              return { ok: true, liked: false };
+            }
+            const bodyStr = JSON.stringify({
+              listid: listId,
+              userid: auth.uid,
+              data: [{ fileid: Number(fileId) }],
+              type: 0,
+              token: auth.token,
+              list_ver: 0,
+            });
+            const q = buildSignedQuery({
+              appid: KUGOU_ANDROID_APPID,
+              clienttime,
+              clientver: KUGOU_PRIV_VER,
+              dfid: auth.dfid,
+              mid: auth.mid,
+              token: auth.token,
+              userid: auth.uid,
+              uuid: '-',
+            }, true, bodyStr);
+            const res = await coda.net.fetch('https://gateway.kugou.com/v4/delete_songs?' + q, {
+              method: 'POST',
+              cookies: false,
+              body: bodyStr,
+              headers: buildAndroidHeaders(auth, clienttime, {
+                'Content-Type': 'application/json',
+                'x-router': 'cloudlist.service.kugou.com',
+              }),
+              timeout: 10000,
+            });
+            const payload = await readPlaybackReply(res);
+            if (!payload) throw new Error('酷狗音乐登录状态已失效，请重新登录');
+            if (unsuccessful(payload)) {
+              const code = responseError(payload);
+              throw new Error('酷狗音乐取消喜欢失败' + (code ? '（错误码 ' + code + '）' : ''));
+            }
+          }
+          likedCollectionMeta = null;
+          return { ok: true, liked: wantLiked };
+        },
       },
     },
   };
