@@ -74,15 +74,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Purge jsDelivr @main cache for catalog, packages and icons
+      - name: Purge jsDelivr cache for catalog, packages and icons
         run: |
           set -euo pipefail
           REPO="${GITHUB_REPOSITORY}"
+          purge_url() {
+            local url="$1"
+            echo "Purging https://purge.jsdelivr.net/${url}"
+            curl -fsSL --max-time 15 "https://purge.jsdelivr.net/${url}" || true
+            echo ""
+          }
           purge_path() {
             local rel="$1"
-            echo "Purging https://purge.jsdelivr.net/gh/${REPO}@main/${rel}"
-            curl -fsSL --max-time 15 "https://purge.jsdelivr.net/gh/${REPO}@main/${rel}" || true
-            echo ""
+            purge_url "gh/${REPO}/${rel}"
+            purge_url "gh/${REPO}@main/${rel}"
           }
           purge_path "dist/catalog.json"
           purge_path "dist/index.html"

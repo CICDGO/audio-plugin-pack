@@ -10,6 +10,13 @@
 - `dist/icons/*.png`：各扩展图标
 - `dist/index.html`：静态浏览与 `codaomni://hub?url=...` 深链引导页
 
+## 静态 CDN 分发
+
+- 目录：`https://cdn.jsdelivr.net/gh/CICDGO/audio-plugin-pack/dist/catalog.json`
+- 页面：`https://cdn.jsdelivr.net/gh/CICDGO/audio-plugin-pack/dist/index.html`
+
+建议使用不带 `@main` 的默认分支地址；jsDelivr 对 `@main` 分支别名的缓存刷新可能晚于默认地址。目录与安装包中的会员档位声明必须保持一致，`npm run verify` 会逐包校验。
+
 ## 构建、校验与本地运行
 
 ```bash
