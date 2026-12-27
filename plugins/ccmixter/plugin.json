@@ -8,7 +8,7 @@
   "version": "1.0.0",
   "author": "Community Contributors",
   "description": "ccMixter 开放音乐社区：XSPF 搜索、趋势推荐、知识共享许可信息与官方音频流",
-  "brandColor": "#F97316",
+  "brandColor": "#60A840",
   "order": 90,
   "overseas": true,
   "authBadges": [],
@@ -30,7 +30,7 @@
       "mark": {
         "glyph": "C",
         "image": "assets/icon.png",
-        "palette": ["#F97316", "#FB923C", "#431407", "#1C0A04"]
+        "palette": ["#60A840", "#8CCB5E", "#14351F", "#08170D"]
       },
       "requires": [
         "recommendations@1",

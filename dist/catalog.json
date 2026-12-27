@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798360337112,
+  "updatedAt": 1798361656645,
   "plugins": [
     {
       "id": "itunes",
@@ -959,8 +959,8 @@
       },
       "iconUrl": "icons/audius.png",
       "url": "packages/audius.codaplugin",
-      "sha256": "c249863ffbe51bc40958f0359c06a8508ec5773b60950c73d243f16d99619eac",
-      "sizeBytes": 6357
+      "sha256": "4aa79c8ac2067f8c6ed64ba30b8a24908db59b34ac4225ecaacd92864a2e7055",
+      "sizeBytes": 27683
     },
     {
       "id": "ccmixter",
@@ -970,12 +970,12 @@
       "version": "1.0.0",
       "author": "Community Contributors",
       "description": "ccMixter 开放音乐社区：XSPF 搜索、趋势推荐、知识共享许可信息与官方音频流",
-      "brandColor": "#F97316",
+      "brandColor": "#60A840",
       "palette": [
-        "#F97316",
-        "#FB923C",
-        "#431407",
-        "#1C0A04"
+        "#60A840",
+        "#8CCB5E",
+        "#14351F",
+        "#08170D"
       ],
       "glyph": "C",
       "order": 90,
@@ -1030,8 +1030,8 @@
       },
       "iconUrl": "icons/ccmixter.png",
       "url": "packages/ccmixter.codaplugin",
-      "sha256": "45ca50a87e1761deedcc6c0465badf192777aa978a740c5388e88b5278251af6",
-      "sizeBytes": 5438
+      "sha256": "7baea0d0fdb1d38b480aaaa47b5467c5a5fcbd180ea22aafb1ccdf181d0cabde",
+      "sizeBytes": 27834
     }
   ]
 }
