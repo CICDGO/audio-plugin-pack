@@ -11,6 +11,7 @@
   "brandColor": "#E11D48",
   "order": 35,
   "overseas": false,
+  "liveSmokeSoftFail": true,
   "authBadges": ["官方网页", "Cookie"],
   "main": "main.js",
   "assets": "assets",

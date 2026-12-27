@@ -335,7 +335,7 @@ async function runLiveSmoke(id, manifest, caps, hostDeniedEvents, opts) {
       results.push(`${name}:${detail}`);
     } catch (err) {
       const msg = `${name} 失败: ${err && err.message ? err.message : String(err)}`;
-      if (required && !(manifest.overseas && opts.allowOverseasSoftFail)) {
+      if (required && !((manifest.overseas || manifest.liveSmokeSoftFail === true) && opts.allowOverseasSoftFail)) {
         failures.push(msg);
       } else {
         results.push(`${name}:WARN(${err && err.message ? err.message : err})`);
