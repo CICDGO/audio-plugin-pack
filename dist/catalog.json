@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798358247959,
+  "updatedAt": 1798360163465,
   "plugins": [
     {
       "id": "itunes",
@@ -109,8 +109,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "283e2115344dadcbed326a4500a71d16d57c739132c08e2dd2380038aa0404c6",
-      "sizeBytes": 21488
+      "sha256": "ed2c431a5b24b803d6d893d5b417b7c214f1a5c7f515f5f30edda6eebf0650cf",
+      "sizeBytes": 21270
     },
     {
       "id": "netease",
@@ -790,8 +790,8 @@
       },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "5261b05c24dfe177cc0678afcbec307ee70d78ccec1e1efc76c034ca9a52cd76",
-      "sizeBytes": 26172
+      "sha256": "ef08dcca6ce906da77074572f308548c4864513ad2af926380bca2cf502cf1cd",
+      "sizeBytes": 26083
     },
     {
       "id": "bilibili",

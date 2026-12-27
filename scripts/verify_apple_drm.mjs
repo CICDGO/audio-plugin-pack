@@ -204,8 +204,10 @@ async function testPlugin() {
   configureMusicPlugin(disabledFiles, '');
   const disabledManifest = JSON.parse(disabledFiles[1].data);
   assert.equal(disabledManifest.sources[0].profile.defaultQuality, 'higher');
-  assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256').available, false);
-  assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'alac').available, false);
+  assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256'), undefined);
+  assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'alac'), undefined);
+  assert.match(disabledManifest.description, /部署 Hub 后可启用会员整曲/);
+  assert.doesNotMatch(disabledManifest.description, /^使用有效订阅账号/);
   const disabled = plugin(disabledFiles[0].data, async () => assert.fail('未启用整曲时不得调用 Hub'));
   const disabledPlayback = disabled.caps['playback.audio@1'];
   const disabledQualities = await disabledPlayback.getTrackQualities(song);

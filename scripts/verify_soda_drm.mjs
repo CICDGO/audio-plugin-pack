@@ -116,7 +116,8 @@ async function testPlugin() {
   configureQishuiPlugin(disabled, '');
   const disabledManifest = JSON.parse(disabled[1].data);
   assert.equal(disabledManifest.sources[0].profile.defaultQuality, 'higher');
-  assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'original').available, false);
+  assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'original'), undefined);
+  assert.match(disabledManifest.description, /部署 Hub 后可启用会员原声/);
   const disabledRuntime = loadQishui(disabled[0].data, async () => assert.fail('未启用时不得请求 Hub'));
   disabledRuntime.caps['auth@1'].restoreSession({ cookie: 'sid=test' });
   assert.equal((await disabledRuntime.caps['playback.audio@1'].getAudioSource(song, 'original')).reason, 'quality_unsupported');

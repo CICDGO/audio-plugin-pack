@@ -23,9 +23,15 @@ jobs:
           node-version: '20'
 
       - name: Build all .codaplugin packages
+        env:
+          APPLE_DRM_ORIGIN: ${{ vars.APPLE_DRM_ORIGIN }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
         run: npm run build
 
       - name: Verify plugin manifests, host whitelists, sandbox contracts and dist sync
+        env:
+          APPLE_DRM_ORIGIN: ${{ vars.APPLE_DRM_ORIGIN }}
+          PUBLIC_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
         run: npm run verify
 
       - name: Ensure built dist artifacts are committed and up to date

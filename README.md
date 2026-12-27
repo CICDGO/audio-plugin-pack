@@ -59,6 +59,8 @@ npm start
 
 只托管静态目录时，先设置 `APPLE_DRM_ORIGIN`（未设置时若 `PUBLIC_BASE_URL` 是合法 HTTPS 来源会自动采用）再执行 `npm run build`，然后分发 `dist/packages/itunes.codaplugin`。Hub 解码服务仍需单独在线运行。
 
+未配置解码来源时，构建器会自动移除 Apple Music 与汽水音乐的会员档位，并把描述改成“部署 Hub 后可启用”，避免发布包声明了会员能力但包内没有服务地址。GitHub Actions 的构建与校验步骤会读取仓库变量 `APPLE_DRM_ORIGIN` 和 `PUBLIC_BASE_URL`；要发布带会员整曲的静态包，请先在仓库 Variables 配置同一公开来源，用相同环境执行 `npm run build` 并提交更新后的 `dist/` 再推送。
+
 | 变量 | 用途 |
 | --- | --- |
 | `APPLE_DRM_ORIGIN` | 写入插件的解码服务公开来源；未设置且 `PUBLIC_BASE_URL` 为 HTTPS 时自动采用 |

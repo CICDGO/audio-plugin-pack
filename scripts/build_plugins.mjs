@@ -57,18 +57,29 @@ export function configureMusicPlugin(files, drmOrigin) {
     source = source.replace(marker, "const DRM_SERVICE_ORIGIN = '" + cleanDrmOrigin + "';");
   }
   main.data = Buffer.from(source);
+  const drmEnabled = Boolean(drmOrigin);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    for (const id of ['aac-256', 'alac']) {
-      const vip = profile.qualities.find((item) => item && item.id === id);
-      if (vip) {
-        vip.available = Boolean(drmOrigin);
-        vip.selectable = Boolean(drmOrigin);
+    const vipIds = ['aac-256', 'alac'];
+    if (drmEnabled) {
+      for (const item of profile.qualities) {
+        if (item && vipIds.includes(item.id)) {
+          item.available = true;
+          item.selectable = true;
+        }
       }
+    } else {
+      profile.qualities = profile.qualities.filter((item) => !item || !vipIds.includes(item.id));
     }
     const available = profile.qualities.filter((item) => item && item.available !== false);
-    profile.defaultQuality = drmOrigin ? 'aac-256' : 'higher';
-    profile.supportsQualitySwitch = Boolean(drmOrigin && available.length > 1);
+    profile.defaultQuality = drmEnabled ? 'aac-256' : 'higher';
+    profile.supportsQualitySwitch = Boolean(drmEnabled && available.length > 1);
+  }
+  if (!drmEnabled) {
+    manifest.description = 'Apple Music 官方试听预览、资料库、歌词与评论；部署 Hub 后可启用会员整曲解码。';
+    if (Array.isArray(manifest.authBadges)) {
+      manifest.authBadges = manifest.authBadges.filter((badge) => !/会员|整曲/.test(String(badge)));
+    }
   }
   meta.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
 }
@@ -87,15 +98,27 @@ export function configureQishuiPlugin(files, drmOrigin = '') {
     source = source.replace(marker, "const DRM_SERVICE_ORIGIN = '" + cleanDrmOrigin + "';");
   }
   main.data = Buffer.from(source);
+  const drmEnabled = Boolean(drmOrigin);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    const vip = profile.qualities.find((item) => item && item.id === 'original');
-    if (vip) {
-      vip.available = Boolean(drmOrigin);
-      vip.selectable = Boolean(drmOrigin);
+    if (drmEnabled) {
+      for (const item of profile.qualities) {
+        if (item && item.id === 'original') {
+          item.available = true;
+          item.selectable = true;
+        }
+      }
+    } else {
+      profile.qualities = profile.qualities.filter((item) => !item || item.id !== 'original');
     }
-    profile.defaultQuality = drmOrigin ? 'original' : 'higher';
+    profile.defaultQuality = drmEnabled ? 'original' : 'higher';
     profile.supportsQualitySwitch = true;
+  }
+  if (!drmEnabled) {
+    manifest.description = '汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；部署 Hub 后可启用会员原声解码。';
+    if (Array.isArray(manifest.authBadges)) {
+      manifest.authBadges = manifest.authBadges.filter((badge) => !/会员|原声/.test(String(badge)));
+    }
   }
   meta.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
 }
