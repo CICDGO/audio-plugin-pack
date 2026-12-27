@@ -287,6 +287,24 @@ function auditStaticUrls(code, manifest) {
   return missingHosts;
 }
 
+function readZipEntry(zip, wantedName) {
+  let offset = 0;
+  while (offset + 30 <= zip.length && zip.readUInt32LE(offset) === 0x04034b50) {
+    const method = zip.readUInt16LE(offset + 8);
+    const compSize = zip.readUInt32LE(offset + 18);
+    const nameLen = zip.readUInt16LE(offset + 26);
+    const extraLen = zip.readUInt16LE(offset + 28);
+    const name = zip.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    if (name === wantedName) {
+      const data = zip.subarray(dataStart, dataStart + compSize);
+      return method === 0 ? data : zlib.inflateRawSync(data);
+    }
+    offset = dataStart + compSize;
+  }
+  return null;
+}
+
 function verifyDistSync(pluginDirs) {
   const errors = [];
   const catalogPath = path.join(DIST_DIR, 'catalog.json');
@@ -321,6 +339,25 @@ function verifyDistSync(pluginDirs) {
     const actualSha = crypto.createHash('sha256').update(fs.readFileSync(pkgPath)).digest('hex');
     if (actualSha !== entry.sha256) {
       errors.push(`${manifest.id} SHA-256 校验不匹配（请重新运行 npm run build）`);
+    }
+    const packagedMeta = readZipEntry(fs.readFileSync(pkgPath), 'plugin.json');
+    if (!packagedMeta) {
+      errors.push(`${manifest.id} 发布包缺少 plugin.json`);
+      continue;
+    }
+    const packagedManifest = JSON.parse(packagedMeta.toString('utf8'));
+    if (JSON.stringify(entry.profile) !== JSON.stringify(packagedManifest.sources?.[0]?.profile)) {
+      errors.push(`${manifest.id} 的 catalog.profile 与发布包内清单不同步（请重新运行 npm run build）`);
+    }
+    if (JSON.stringify(entry.authBadges || []) !== JSON.stringify(packagedManifest.authBadges || [])) {
+      errors.push(`${manifest.id} 的 catalog.authBadges 与发布包内清单不同步（请重新运行 npm run build）`);
+    }
+    if (
+      typeof packagedManifest.description === 'string' &&
+      typeof entry.description === 'string' &&
+      entry.description !== packagedManifest.description
+    ) {
+      errors.push(`${manifest.id} 的 catalog.description 与发布包内清单不同步（请重新运行 npm run build）`);
     }
   }
   return errors;

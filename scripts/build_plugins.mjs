@@ -277,7 +277,7 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     const manifestPath = path.join(pluginDir, 'plugin.json');
     if (!fs.existsSync(manifestPath)) continue;
 
-    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    let manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const id = String(manifest.id || folder);
     const files = walkFiles(pluginDir);
     if (id === 'itunes') {
@@ -289,6 +289,10 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     }
     if (id === 'qishui') {
       configureQishuiPlugin(files, drmOrigin);
+    }
+    if (id === 'itunes' || id === 'qishui') {
+      const configuredMeta = files.find((file) => file.name === 'plugin.json');
+      manifest = JSON.parse(configuredMeta.data.toString('utf8'));
     }
     const zipBuf = buildZipBuffer(files);
     const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
