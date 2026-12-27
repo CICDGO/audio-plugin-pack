@@ -1,0 +1,54 @@
+{
+  "coda": 1,
+  "id": "audius",
+  "name": {
+    "zh-Hans": "Audius",
+    "en": "Audius"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "Audius 开放音乐目录：趋势推荐、歌曲与艺术家搜索、艺术家热门作品与官方音频流",
+  "brandColor": "#CC0FE0",
+  "order": 80,
+  "overseas": true,
+  "authBadges": [],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net"],
+  "hosts": ["api.audius.co"],
+  "sources": [
+    {
+      "id": "audius",
+      "name": {
+        "zh-Hans": "Audius",
+        "en": "Audius"
+      },
+      "shortName": {
+        "zh-Hans": "Audius",
+        "en": "Audius"
+      },
+      "mark": {
+        "glyph": "A",
+        "image": "assets/icon.png",
+        "palette": ["#CC0FE0", "#8B5CF6", "#2A0733", "#12041A"]
+      },
+      "requires": [
+        "recommendations@1",
+        "explore@1",
+        "search@1",
+        "playback.audio@1",
+        "catalog@1"
+      ],
+      "profile": {
+        "defaultQuality": "standard",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          { "id": "standard", "label": "官方音频流", "detail": "Audius 官方原始流", "badge": "AAC", "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": false, "formats": ["mp3", "aac"] },
+        "lyrics": { "formats": [], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": false },
+        "browse": { "searchTypes": ["songs", "artists"], "sections": ["recommendations", "hot"], "categories": ["趋势音乐", "热门艺术家"] }
+      }
+    }
+  ]
+}

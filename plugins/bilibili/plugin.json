@@ -5,9 +5,9 @@
     "zh-Hans": "哔哩哔哩音乐",
     "en": "Bilibili Music"
   },
-  "version": "1.1.4",
+  "version": "1.2.0",
   "author": "Community Contributors",
-  "description": "B 站音乐区排行榜、UP 主与音乐搜索、高清音频流直连与视频热评；支持 B 站官方扫码与收藏夹同步",
+  "description": "B 站音乐区排行榜、UP 主与音乐搜索、FLAC/杜比/高码 DASH 音频流、多 P 展开、视频热评与收藏夹同步",
   "brandColor": "#FB7299",
   "order": 70,
   "overseas": false,
@@ -50,11 +50,13 @@
         "defaultQuality": "exhigh",
         "supportsQualitySwitch": true,
         "qualities": [
+          { "id": "lossless", "label": "无损 FLAC", "detail": "DASH FLAC 音轨（按账号权限）", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
+          { "id": "dolby", "label": "杜比全景声", "detail": "DASH Dolby 音轨（按账号权限）", "badge": "Dolby", "bitrateKbps": 512, "requiresVip": true, "selectable": true },
           { "id": "exhigh", "label": "高码音频流", "detail": "DASH 最高带宽音轨", "badge": "HQ", "bitrateKbps": 320, "requiresVip": false, "selectable": true },
           { "id": "higher", "label": "均衡音频流", "detail": "DASH 中等带宽音轨", "badge": "192k", "bitrateKbps": 192, "requiresVip": false, "selectable": true },
           { "id": "standard", "label": "流畅音频流", "detail": "DASH 基础带宽音轨", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
         ],
-        "playback": { "strictSourceOnly": true, "mayReturnTrial": false, "formats": ["m4s", "aac"] },
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": false, "formats": ["flac", "m4s", "aac"] },
         "lyrics": { "formats": [], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": false },
         "browse": { "searchTypes": ["songs", "artists", "playlists"], "sections": ["recommendations", "charts", "hot"], "categories": ["音乐区排行", "UP 主投稿", "收藏夹"] }
       }

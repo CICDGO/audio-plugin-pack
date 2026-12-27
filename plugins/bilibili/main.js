@@ -148,7 +148,7 @@ function activate(coda) {
     const lim = Math.min(Math.max(Number(limit) || 20, 1), 25);
     const { data } = await apiGet('https://api.bilibili.com/x/web-interface/search/type?search_type=video&tids=3&keyword=' + encodeURIComponent(String(keyword || '')) + '&page_size=' + lim, ck, 10000);
     const arr = (data && data.data && data.data.result) || [];
-    const items = arr.map((it) => {
+    let items = arr.map((it) => {
       const bvid = String(it.bvid || '').trim();
       const title = stripTags(it.title || '');
       if (!bvid || !title) return null;
@@ -164,6 +164,53 @@ function activate(coda) {
         data: { bvid, aid: Number(it.aid || 0) || 0 },
       };
     }).filter(Boolean);
+    // 音乐区常见合集/多 P 投稿：展开前几个视频的全部分 P，并写入 cid 供播放直达。
+    if (lim >= 12 && items.length > 0) {
+      const head = items.slice(0, Math.min(items.length, 4));
+      const expanded = await Promise.all(head.map(async (item) => {
+        try {
+          const { data: viewData } = await apiGet('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(item.id), ck, 2400);
+          const root = viewData && viewData.data;
+          const pages = root && Array.isArray(root.pages) ? root.pages : [];
+          if (!root || pages.length === 0 || !pages[0].cid) return [item];
+          if (pages.length === 1) {
+            return [Object.assign({}, item, { data: Object.assign({}, item.data, { cid: Number(pages[0].cid) || 0 }) })];
+          }
+          const rootTitle = String(root.title || item.title).trim();
+          return pages.slice(0, Math.min(pages.length, lim)).map((page) => {
+            const cid = Number(page.cid) || 0;
+            const part = String(page.part || '').trim();
+            return Object.assign({}, item, {
+              id: item.id + '#' + cid,
+              title: part && part !== rootTitle ? item.title + ' - ' + part : item.title,
+              album: { name: item.title },
+              albumName: item.title,
+              durationMs: (Number(page.duration) || 0) * 1000 || item.durationMs,
+              data: Object.assign({}, item.data, { bvid: item.id, cid, part }),
+            });
+          }).filter((track) => track.id && track.title);
+        } catch (_e) {
+          return [item];
+        }
+      }));
+      const merged = [];
+      const seen = {};
+      for (let i = 0; i < expanded.length; i++) {
+        for (let j = 0; j < expanded[i].length; j++) {
+          const track = expanded[i][j];
+          if (!seen[track.id]) {
+            seen[track.id] = true;
+            merged.push(track);
+          }
+          if (merged.length >= lim) break;
+        }
+        if (merged.length >= lim) break;
+      }
+      for (let i = head.length; i < items.length && merged.length < lim; i++) {
+        if (!seen[items[i].id]) merged.push(items[i]);
+      }
+      items = merged;
+    }
     return { items, total: items.length, hasMore: false };
   }
 
@@ -320,35 +367,83 @@ function activate(coda) {
       'playback.audio@1': {
         async getTrackQualities() {
           return [
+            { id: 'lossless', label: '无损 FLAC', detail: 'DASH FLAC 音轨（按账号权限）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true },
+            { id: 'dolby', label: '杜比全景声', detail: 'DASH Dolby 音轨（按账号权限）', badge: 'Dolby', bitrateKbps: 512, requiresVip: true, available: true, selectable: true },
             { id: 'exhigh', label: '高码音频流', detail: 'DASH 最高带宽音轨', badge: 'HQ', bitrateKbps: 320, requiresVip: false, available: true, selectable: true },
             { id: 'higher', label: '均衡音频流', detail: 'DASH 中等带宽音轨', badge: '192k', bitrateKbps: 192, requiresVip: false, available: true, selectable: true },
             { id: 'standard', label: '流畅音频流', detail: 'DASH 基础带宽音轨', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
           ];
         },
         async getAudioSource(song, quality) {
-          const bvid = song && song.id ? String(song.id) : '';
+          const rawId = song && song.id ? String(song.id) : '';
+          const idParts = rawId.split('#');
+          const bvid = idParts[0];
           if (!bvid) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩音乐缺少有效的 BVID' };
-          let cid = Number((song.data && song.data.cid) || 0) || 0;
+          let cid = Number((song.data && song.data.cid) || idParts[1] || 0) || 0;
           if (cid <= 0) {
             const { data } = await apiGet('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), undefined, 8000);
-            cid = Number((data && data.data && data.data.cid) || 0) || 0;
+            const node = data && data.data;
+            cid = Number((node && node.cid) || (node && Array.isArray(node.pages) && node.pages[0] && node.pages[0].cid) || 0) || 0;
           }
           if (cid <= 0) return { unavailable: true, reason: 'unavailable', message: '未能获取该投稿的分 P 音频信息' };
-          const { data } = await apiGet('https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(bvid) + '&cid=' + cid + '&fnval=16&fourk=0', undefined, 10000);
-          const arr = ((data && data.data && data.data.dash && data.data.dash.audio) || []).slice();
-          if (arr.length === 0) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩未返回可用 DASH 音频流' };
-          arr.sort((a, b) => (Number(a.bandwidth) || 0) - (Number(b.bandwidth) || 0));
+          const { data } = await apiGet('https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(bvid) + '&cid=' + cid + '&fnval=16&fourk=1', undefined, 10000);
+          const dash = (data && data.data && data.data.dash) || {};
+          const toArray = (value) => (Array.isArray(value) ? value : (value && typeof value === 'object' ? [value] : []))
+            .filter((item) => item && (item.baseUrl || item.base_url || item.backupUrl || item.backup_url));
+          const withUrls = (item) => {
+            const urls = [];
+            const primary = item.baseUrl || item.base_url;
+            if (primary) urls.push(normalizeUrl(primary));
+            const backups = item.backupUrl || item.backup_url;
+            if (Array.isArray(backups)) backups.forEach((u) => { if (u) urls.push(normalizeUrl(u)); });
+            else if (backups) urls.push(normalizeUrl(backups));
+            return urls.filter((u, idx) => /^https?:\/\//i.test(u) && urls.indexOf(u) === idx);
+          };
+          const flacArr = toArray(dash.flac && dash.flac.audio);
+          const dolbyArr = toArray(dash.dolby && dash.dolby.audio);
+          const audioArr = toArray(dash.audio).sort((a, b) => (Number(b.bandwidth) || 0) - (Number(a.bandwidth) || 0));
+          const pickFrom = (arr) => {
+            for (let i = 0; i < arr.length; i++) {
+              const urls = withUrls(arr[i]);
+              if (urls.length) return { item: arr[i], url: urls[0], urls };
+            }
+            return null;
+          };
           const q = String(quality || 'exhigh').toLowerCase();
-          let picked;
-          if (q === 'standard') picked = arr[0];
-          else if (q === 'higher' && arr.length >= 2) picked = arr[Math.floor(arr.length / 2)];
-          else picked = arr[arr.length - 1];
-          const url = String(picked.baseUrl || picked.base_url || '');
-          if (!url) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩音频流地址为空' };
-          const bw = Number(picked.bandwidth || 192000) || 192000;
+          let selected = null;
+          let resolvedQuality = 'exhigh';
+          if ((q === 'lossless' || q === 'hires' || q === 'jymaster') && flacArr.length) {
+            selected = pickFrom(flacArr);
+            resolvedQuality = 'lossless';
+          }
+          if (!selected && (q === 'dolby' || q === 'lossless') && dolbyArr.length) {
+            selected = pickFrom(dolbyArr);
+            resolvedQuality = 'dolby';
+          }
+          if (!selected) {
+            let audioItem = null;
+            if (audioArr.length) {
+              if (q === 'standard') audioItem = audioArr[audioArr.length - 1];
+              else if (q === 'higher' && audioArr.length >= 2) audioItem = audioArr[Math.floor(audioArr.length / 2)];
+              else audioItem = audioArr[0];
+            }
+            if (audioItem) {
+              const urls = withUrls(audioItem);
+              if (urls.length) {
+                selected = { item: audioItem, url: urls[0], urls };
+                resolvedQuality = q === 'standard' ? 'standard' : (q === 'higher' ? 'higher' : 'exhigh');
+              }
+            }
+          }
+          if (!selected || !selected.url) return { unavailable: true, reason: 'unavailable', message: '哔哩哔哩未返回可用 DASH 音频流' };
+          const bw = Number(selected.item.bandwidth || (resolvedQuality === 'lossless' ? 999000 : 192000)) || 192000;
           return {
-            url, quality: bw >= 280000 ? 'exhigh' : bw >= 160000 ? 'higher' : 'standard', bitrate: bw,
+            url: selected.url,
+            quality: resolvedQuality,
+            bitrate: bw,
+            backupUrls: selected.urls.slice(1),
             headers: { Referer: BILI_REFERER, 'User-Agent': UA },
+            isTrial: false,
             resolvedBy: '哔哩哔哩音乐',
           };
         },

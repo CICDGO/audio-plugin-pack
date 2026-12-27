@@ -14,11 +14,19 @@ const DIST_DIR = path.join(ROOT, 'dist');
 const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
 const ICONS_DIR = path.join(DIST_DIR, 'icons');
 
-export function musicAuthOrigin(raw = process.env.MUSICKIT_AUTH_ORIGIN) {
+export function appleDrmOrigin(raw = process.env.APPLE_DRM_ORIGIN) {
   if (!raw) return '';
   const url = new URL(raw);
-  if (url.protocol !== 'https:' || ![url.origin, url.origin + '/'].includes(raw)) {
-    throw new Error('MUSICKIT_AUTH_ORIGIN 必须是独立 HTTPS 来源，不含路径、查询、片段或账号');
+  const loopback = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(url.hostname.toLowerCase());
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    ![url.origin, url.origin + '/'].includes(raw) ||
+    !(url.protocol === 'https:' || (url.protocol === 'http:' && loopback))
+  ) {
+    throw new Error('APPLE_DRM_ORIGIN 必须是 HTTPS 来源（本机联调允许回环 HTTP），不含路径、查询、片段或账号');
   }
   return url.origin;
 }
@@ -28,17 +36,67 @@ export function bundleMusicPlugin(main, catalog) {
   return Buffer.concat([catalog, Buffer.from('\n'), main]);
 }
 
-export function configureMusicPlugin(files, origin = musicAuthOrigin()) {
-  if (!origin) return;
+export function configureMusicPlugin(files, drmOrigin) {
+  if (drmOrigin === undefined) {
+    try {
+      drmOrigin = appleDrmOrigin(process.env.APPLE_DRM_ORIGIN || process.env.PUBLIC_BASE_URL || '');
+    } catch {
+      drmOrigin = '';
+    }
+  }
   const main = files.find((file) => file.name === 'main.js');
   const meta = files.find((file) => file.name === 'plugin.json');
   const manifest = JSON.parse(meta.data);
-  const host = new URL(musicAuthOrigin(origin)).hostname;
-  if (!manifest.hosts.includes(host)) manifest.hosts.push(host);
-  const marker = "const MUSIC_AUTH_ORIGIN = '';";
-  const source = main.data.toString('utf8');
-  if (!source.includes(marker)) throw new Error('缺少 MusicKit 授权入口');
-  main.data = Buffer.from(source.replace(marker, "const MUSIC_AUTH_ORIGIN = '" + origin + "';"));
+  let source = main.data.toString('utf8');
+  if (drmOrigin) {
+    const cleanDrmOrigin = appleDrmOrigin(drmOrigin);
+    const host = new URL(cleanDrmOrigin).hostname;
+    if (!manifest.hosts.includes(host)) manifest.hosts.push(host);
+    const marker = "const DRM_SERVICE_ORIGIN = '';";
+    if (!source.includes(marker)) throw new Error('缺少 Apple Music 整曲解码入口');
+    source = source.replace(marker, "const DRM_SERVICE_ORIGIN = '" + cleanDrmOrigin + "';");
+  }
+  main.data = Buffer.from(source);
+  const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
+  if (profile && Array.isArray(profile.qualities)) {
+    for (const id of ['aac-256', 'alac']) {
+      const vip = profile.qualities.find((item) => item && item.id === id);
+      if (vip) {
+        vip.available = Boolean(drmOrigin);
+        vip.selectable = Boolean(drmOrigin);
+      }
+    }
+    const available = profile.qualities.filter((item) => item && item.available !== false);
+    profile.defaultQuality = drmOrigin ? 'aac-256' : 'higher';
+    profile.supportsQualitySwitch = Boolean(drmOrigin && available.length > 1);
+  }
+  meta.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+}
+
+export function configureQishuiPlugin(files, drmOrigin = '') {
+  const main = files.find((file) => file.name === 'main.js');
+  const meta = files.find((file) => file.name === 'plugin.json');
+  const manifest = JSON.parse(meta.data);
+  let source = main.data.toString('utf8');
+  if (drmOrigin) {
+    const cleanDrmOrigin = appleDrmOrigin(drmOrigin);
+    const host = new URL(cleanDrmOrigin).hostname;
+    if (!manifest.hosts.includes(host)) manifest.hosts.push(host);
+    const marker = "const DRM_SERVICE_ORIGIN = '';";
+    if (!source.includes(marker)) throw new Error('缺少汽水音乐会员解码入口');
+    source = source.replace(marker, "const DRM_SERVICE_ORIGIN = '" + cleanDrmOrigin + "';");
+  }
+  main.data = Buffer.from(source);
+  const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
+  if (profile && Array.isArray(profile.qualities)) {
+    const vip = profile.qualities.find((item) => item && item.id === 'original');
+    if (vip) {
+      vip.available = Boolean(drmOrigin);
+      vip.selectable = Boolean(drmOrigin);
+    }
+    profile.defaultQuality = drmOrigin ? 'original' : 'higher';
+    profile.supportsQualitySwitch = true;
+  }
   meta.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
 }
 
@@ -164,8 +222,22 @@ function parseBaseUrlArg() {
   return (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
 }
 
-export function buildAllPlugins(baseUrlOverride = '') {
+export function buildAllPlugins(baseUrlOverride = '', options = {}) {
   const baseUrl = (baseUrlOverride || parseBaseUrlArg()).replace(/\/+$/, '');
+  const env = options.env || process.env;
+  let drmOrigin = '';
+  if (options.appleDrmOrigin !== undefined) {
+    drmOrigin = appleDrmOrigin(options.appleDrmOrigin);
+  } else if (env.APPLE_DRM_ORIGIN) {
+    drmOrigin = appleDrmOrigin(env.APPLE_DRM_ORIGIN);
+  } else if (env.PUBLIC_BASE_URL) {
+    try {
+      drmOrigin = appleDrmOrigin(env.PUBLIC_BASE_URL);
+    } catch {
+      // 兼容已有 HTTP 静态分发部署，未显式配置 APPLE_DRM_ORIGIN 时不启用整曲解码入口。
+      drmOrigin = '';
+    }
+  }
   fs.mkdirSync(PACKAGES_DIR, { recursive: true });
   fs.mkdirSync(ICONS_DIR, { recursive: true });
 
@@ -190,7 +262,10 @@ export function buildAllPlugins(baseUrlOverride = '') {
       const catalogIndex = files.findIndex((file) => file.name === 'catalog.js');
       if (catalogIndex < 0) throw new Error('缺少曲目目录模块');
       main.data = bundleMusicPlugin(main.data, files.splice(catalogIndex, 1)[0].data);
-      configureMusicPlugin(files);
+      configureMusicPlugin(files, drmOrigin);
+    }
+    if (id === 'qishui') {
+      configureQishuiPlugin(files, drmOrigin);
     }
     const zipBuf = buildZipBuffer(files);
     const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
@@ -302,7 +377,7 @@ function renderLandingHtml(catalog) {
 <body>
   <div class="wrap">
     <h1>${escapeHtml(catalog.name)}</h1>
-    <p class="sub">第三方社区维护的开放 <code>.codaplugin</code> 格式音频扩展集合。所有扩展均在用户本地沙盒中运行，本页面仅提供静态包分发，不代理任何音频流，也不接触用户账号凭据。</p>
+    <p class="sub">第三方社区维护的开放 <code>.codaplugin</code> 格式音频扩展集合。所有扩展均在客户端沙盒中运行；启用 Apple Music 会员整曲时，客户端会把授权令牌提交给已配置的 Hub 解码，Hub 不会持久化保存令牌。</p>
     <div class="hero">
       <a id="openApp" class="btn primary" href="#">一键导入到客户端</a>
       <button id="copyUrl" class="btn" type="button">复制目录链接 (catalog.json)</button>

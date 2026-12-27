@@ -1,17 +1,15 @@
 // Apple Music 全能力 .codaplugin 扩展：接入官方 AMP API、iTunes Search、iCloud 资料库歌单分组、AMLL 与官方 TTML 歌词。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
-// 打包时只写入已部署的授权来源，私钥和开发者令牌均不进入插件包。
-const MUSIC_AUTH_ORIGIN = '';
+// 打包时写入公开的 Hub 来源；会员整曲由 Hub 向 Apple 申请许可并解码后返回短期音频流。
+const DRM_SERVICE_ORIGIN = '';
 const APPLE_OFFICIAL_LOGIN_URL = 'https://music.apple.com/cn/login';
 
 function extractMediaUserToken(raw) {
   const trimmed = String(raw || '').trim().replace(/^["']|["']$/g, '');
   if (!trimmed) return '';
-  if (trimmed.startsWith('musickit-v1:')) {
-    const token = trimmed.slice('musickit-v1:'.length);
-    return MUSIC_AUTH_ORIGIN && /^[^\s;\x00-\x1f\x7f]{20,8180}$/.test(token) ? token : '';
-  }
+  // MusicKit 授权流程已停用，只接受 music.apple.com 网页会话的 media-user-token。
+  if (trimmed.startsWith('musickit-v1:')) return '';
   const parts = trimmed.split(';');
   for (let i = 0; i < parts.length; i++) {
     const eq = parts[i].indexOf('=');
@@ -25,6 +23,14 @@ function extractMediaUserToken(raw) {
   }
   if (trimmed.indexOf(';') < 0 && trimmed.length >= 20) return trimmed;
   return '';
+}
+
+function catalogTrackId(song) {
+  const raw = song && song.data && song.data.appleCatalogId
+    ? song.data.appleCatalogId
+    : (song && song.id);
+  const id = String(raw || '').trim();
+  return /^[1-9]\d{0,18}$/.test(id) ? id : '';
 }
 
 function activate(coda) {
@@ -57,43 +63,6 @@ function activate(coda) {
   let cachedDevToken = '';
   let cachedAt = 0;
   let pendingDevToken = null;
-  let expiresAt = 0;
-
-  async function developerToken() {
-    if (cachedDevToken && Date.now() + 60000 < expiresAt) return cachedDevToken;
-    if (pendingDevToken) return pendingDevToken;
-    const task = (async () => {
-      const res = await coda.net.fetch(MUSIC_AUTH_ORIGIN + '/auth/itunes/config', { cookies: false, timeout: 5000 });
-      if (!res.ok) throw new Error('插件运营方尚未启用授权');
-      const config = await res.json();
-      const token = config && config.developerToken;
-      if (typeof token !== 'string' || token.split('.').length !== 3 || !(config.expiresAt > Date.now() + 60000)) {
-        throw new Error('插件授权配置已过期');
-      }
-      expiresAt = Number(config.expiresAt);
-      cachedDevToken = token;
-      return token;
-    })();
-    pendingDevToken = task;
-    try { return await task; } finally { if (pendingDevToken === task) pendingDevToken = null; }
-  }
-
-  async function musicKitRequest(method, path, userToken, bodyObj, retry) {
-    const dev = await developerToken();
-    const headers = { Authorization: 'Bearer ' + dev, Origin: MUSIC_AUTH_ORIGIN };
-    if (userToken) headers['Music-User-Token'] = userToken;
-    const opts = { method, headers, cookies: false, timeout: 9000 };
-    if (bodyObj !== undefined) opts.json = bodyObj;
-    const res = await coda.net.fetch('https://api.music.apple.com' + path, opts);
-    if (res.status === 401 && retry !== false) {
-      expiresAt = 0;
-      return musicKitRequest(method, path, userToken, bodyObj, false);
-    }
-    if (!res.ok) throw new Error('Apple Music 授权或访问失败，请重新确认权限');
-    if (method === 'GET') return res.json();
-    if (res.status === 204) return null;
-    return typeof res.json === 'function' ? res.json().catch(() => null) : null;
-  }
 
   async function getDevToken(forceRefresh) {
     const now = Date.now();
@@ -157,8 +126,7 @@ function activate(coda) {
   }
 
   async function ampRequest(method, pathAndQuery, mutToken, bodyObj, allowRetry) {
-    // 配置授权的插件严格使用开发者自己的 MusicKit 身份，失败时不切换到旧接口。
-    if (MUSIC_AUTH_ORIGIN) return musicKitRequest(method, pathAndQuery, mutToken, bodyObj, allowRetry);
+    // 统一使用 music.apple.com 公开网页身份与 media-user-token 凭据。
     const devToken = await getDevToken(false);
     if (!devToken) throw new Error('无法连接 Apple Music 官方服务');
     const headers = {
@@ -171,7 +139,7 @@ function activate(coda) {
     const opts = { method, cookies: false, headers, timeout: 10000 };
     if (bodyObj !== undefined) opts.json = bodyObj;
     const res = await coda.net.fetch('https://amp-api.music.apple.com' + pathAndQuery, opts);
-    if ((res.status === 401 || res.status === 403) && !mutToken && allowRetry !== false) {
+    if ((res.status === 401 || res.status === 403) && allowRetry !== false) {
       cachedDevToken = '';
       cachedAt = 0;
       const fresh = await getDevToken(true);
@@ -193,7 +161,7 @@ function activate(coda) {
   async function verifyProfile(rawCookie) {
     const mt = extractMediaUserToken(rawCookie);
     if (!mt) throw new Error('缺少有效的 Apple Music 授权');
-    const data = await ampGet('/v1/me/storefront?l=zh-Hans-CN', mt);
+    const data = await ampGet('/v1/me/storefront?l=zh-Hans-CN', mt, true);
     const sf = data && Array.isArray(data.data) ? data.data[0] : null;
     if (!sf || typeof sf.id !== 'string' || !/^[a-z]{2}$/i.test(sf.id)) throw new Error('无法确认 Apple Music 账号区域，请重新授权');
     const sfId = sf.id.toUpperCase();
@@ -464,17 +432,103 @@ function activate(coda) {
         },
       },
       'playback.audio@1': {
-        async getTrackQualities() {
-          return [
-            { id: 'higher', label: '官方试听预览', detail: 'AAC 试听 · 会员整曲请使用官方播放器', badge: '预览', requiresVip: false, available: true, selectable: true },
-          ];
+        async getTrackQualities(song) {
+          const trackId = catalogTrackId(song);
+          const qualities = [];
+          if (DRM_SERVICE_ORIGIN && trackId) {
+            qualities.push({
+              id: 'aac-256',
+              label: '会员整曲 AAC 256K',
+              detail: '使用当前 Apple Music 订阅账号向 Apple 获取 Widevine 许可并解码整曲',
+              badge: 'VIP',
+              requiresVip: true,
+              available: true,
+              selectable: true,
+            });
+            qualities.push({
+              id: 'alac',
+              label: '无损 ALAC（Enhanced HLS）',
+              detail: '需要账号可用的 Widevine 扩展 HLS 许可；仅 FairPlay 的曲目会提示改用 AAC 256K',
+              badge: 'ALAC',
+              requiresVip: true,
+              available: true,
+              selectable: true,
+            });
+          }
+          qualities.push({ id: 'higher', label: '官方试听预览', detail: 'AAC 试听 · 会员整曲请选择会员整曲或使用官方播放器', badge: '预览', requiresVip: false, available: true, selectable: true });
+          return {
+            qualities,
+            defaultQuality: DRM_SERVICE_ORIGIN && trackId ? 'aac-256' : 'higher',
+            supportsQualitySwitch: qualities.length > 1,
+          };
         },
-        async getAudioSource(song, _quality) {
+        async getAudioSource(song, quality) {
+          const id = catalogTrackId(song);
+          const vipQualities = ['aac-256', 'vip', 'alac', 'aac', 'aac-he', 'atmos'];
+          const requestedVipQuality = quality === 'vip' ? 'aac-256' : (quality || 'aac-256');
+          const wantsVip = Boolean(DRM_SERVICE_ORIGIN && id && vipQualities.includes(String(quality || 'aac-256')));
+          if (wantsVip) {
+            const mt = extractMediaUserToken(savedCookie);
+            if (!mt) {
+              return {
+                unavailable: true,
+                reason: 'login_required',
+                message: '请先登录有有效订阅的 Apple Music 账号，再播放会员整曲',
+              };
+            }
+            try {
+              const res = await coda.net.fetch(DRM_SERVICE_ORIGIN + '/api/itunes/drm/resolve', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                json: { trackId: id, mediaUserToken: mt, language: 'zh-Hans-CN', quality: requestedVipQuality },
+                cookies: false,
+                timeout: 12000,
+              });
+              let data = null;
+              try { data = await res.json(); } catch (_e) {}
+              if (!res.ok) {
+                const code = String((data && (data.code || data.error)) || 'network_error');
+                const reason = code === 'decrypt_failed' ? 'drm_protected'
+                  : (['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error'].includes(code) ? code : 'unavailable');
+                return {
+                  unavailable: true,
+                  reason,
+                  message: (data && data.message) || 'Apple Music 会员整曲暂不可用',
+                };
+              }
+              if (!data || typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) {
+                return {
+                  unavailable: true,
+                  reason: 'network_error',
+                  message: 'Apple Music 解码服务没有返回可播放的整曲地址',
+                };
+              }
+              return {
+                url: data.url,
+                quality: data.quality || requestedVipQuality,
+                isTrial: false,
+                resolvedBy: 'Apple Music · Widevine',
+                expiresAt: Number(data.expiresAt) || 0,
+              };
+            } catch (_e) {
+              return {
+                unavailable: true,
+                reason: 'network_error',
+                message: '连接 Apple Music 整曲解码服务失败，请检查网络或 Hub 配置',
+              };
+            }
+          }
+          if (vipQualities.includes(String(quality || ''))) {
+            return {
+              unavailable: true,
+              reason: 'quality_unsupported',
+              message: '当前插件构建未启用 Apple Music 会员整曲解码',
+            };
+          }
           const direct = song && song.data && song.data.previewUrl;
           if (direct && String(direct).startsWith('http')) {
             return { url: direct, quality: 'higher', isTrial: true, resolvedBy: 'Apple Music' };
           }
-          const id = song && song.id ? String(song.id) : '';
           if (!/^[1-9]\d{0,18}$/.test(id)) {
             return { unavailable: true, reason: 'unavailable', message: 'Apple Music 缺少公开曲目 ID' };
           }
@@ -519,13 +573,11 @@ function activate(coda) {
       },
       'auth@1': {
         webLoginUrl: APPLE_OFFICIAL_LOGIN_URL,
-        webLoginAuthorizeUrl: MUSIC_AUTH_ORIGIN ? MUSIC_AUTH_ORIGIN + '/auth/itunes/' : null,
-        loginButtonLabel: MUSIC_AUTH_ORIGIN ? '授权 Apple Music' : 'Apple Music 账号',
+        webLoginAuthorizeUrl: null,
+        loginButtonLabel: '登录 Apple Music',
         webLoginTitle: 'Apple Music',
-        webLoginHint: MUSIC_AUTH_ORIGIN
-          ? '请在 Apple 官方页面授权访问资料库，验证完成后会自动返回。'
-          : '当前插件尚未配置 MusicKit 授权。可以继续使用公开内容，或导入已有的有效凭据。请勿输入 Apple 账号密码。',
-        webLoginTokenLabel: 'Apple Music 授权凭据',
+        webLoginHint: '请先在 Apple Music 官网登录有有效订阅的账号，再粘贴已有网页会话中的 media-user-token 凭据。会员整曲需要有效订阅。请勿输入 Apple 账号密码。',
+        webLoginTokenLabel: 'Apple Music 网页凭据（media-user-token）',
         async validate(creds) {
           await verifyProfile((creds && creds.cookie) || savedCookie);
           return true;
@@ -533,7 +585,7 @@ function activate(coda) {
         restoreSession(creds) {
           const mt = extractMediaUserToken((creds && creds.cookie) || '');
           if (!mt) throw new Error('缺少有效授权');
-          setSession((MUSIC_AUTH_ORIGIN ? 'musickit-v1:' : 'media-user-token=') + mt);
+          setSession('media-user-token=' + mt);
         },
         async getProfile(creds) {
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).profile; } catch (_e) { return null; }

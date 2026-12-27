@@ -100,25 +100,25 @@ function normalizeTimestampMs(raw) {
 
 function parseKugouRow(item) {
   if (!item) return null;
-  const hash = String(item.hash || item.filehash || '').trim();
+  const hash = String(item.hash || item.filehash || item.FileHash || '').trim();
   if (!hash) return null;
-  const filename = String(item.filename || item.name || '');
+  const filename = String(item.filename || item.FileName || item.name || item.Name || '');
   const splitIdx = filename.indexOf(' - ');
   const fbArtist = splitIdx > 0 ? filename.slice(0, splitIdx).trim() : '未知歌手';
   const fbTitle = splitIdx > 0 ? filename.slice(splitIdx + 3).trim() : filename.trim();
-  const title = String(item.songname || '').trim() || fbTitle;
+  const title = String(item.songname || item.SongName || item.songname_original || item.OriSongName || fbTitle).trim();
   if (!title) return null;
   const singerInfo = Array.isArray(item.singerinfo) ? item.singerinfo : [];
-  const artist = String(item.singername || '').trim() || singerInfo.map((x) => x && x.name).filter(Boolean).join(' / ') || fbArtist;
+  const artist = String(item.singername || item.SingerName || '').trim() || singerInfo.map((x) => x && x.name).filter(Boolean).join(' / ') || fbArtist;
   const artistId = String((singerInfo[0] && singerInfo[0].id) || item.singerid || '');
-  const album = String(item.album_name || (item.albuminfo && item.albuminfo.name) || '');
-  const albumId = numericId(item.album_id, item.albumid, item.albuminfo && item.albuminfo.id);
-  const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.duration || 0) || 0) * 1000;
-  const rawCover = String(item.cover || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
-  const albumAudioId = numericId(item.album_audio_id, item.audio_id, item.MixSongID);
-  const fileId = numericId(item.fileid, item.file_id);
-  const hqHash = String(item['320hash'] || item.hqhash || '').trim();
-  const sqHash = String(item.sqhash || item.flac_hash || '').trim();
+  const album = String(item.album_name || item.AlbumName || (item.albuminfo && item.albuminfo.name) || '');
+  const albumId = numericId(item.album_id, item.albumid, item.AlbumID, item.albuminfo && item.albuminfo.id);
+  const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.Duration || item.duration || 0) || 0) * 1000;
+  const rawCover = String(item.cover || item.Image || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
+  const albumAudioId = numericId(item.album_audio_id, item.audio_id, item.MixSongID, item.Audioid);
+  const fileId = numericId(item.fileid, item.file_id, item.FileID);
+  const hqHash = String(item['320hash'] || item.hqhash || item.HQFileHash || '').trim();
+  const sqHash = String(item.sqhash || item.flac_hash || item.SQFileHash || '').trim();
   const extraData = {};
   if (albumAudioId) extraData.albumAudioId = albumAudioId;
   if (fileId) extraData.fileId = fileId;
@@ -602,11 +602,28 @@ function activate(coda) {
   async function searchSongs(keyword, limit, offset) {
     const lim = Math.min(Math.max(Number(limit) || 20, 1), 25);
     const page = Math.floor((Number(offset) || 0) / lim) + 1;
-    const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=' + page + '&pagesize=' + lim, {
-      cookies: false, headers: { 'User-Agent': UA }, timeout: 9000,
-    });
-    const data = await res.json();
-    const items = (((data && data.data && data.data.info) || [])).map(parseKugouRow).filter(Boolean);
+    let rows = [];
+    try {
+      const res = await coda.net.fetch('http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(String(keyword || '')) + '&page=' + page + '&pagesize=' + lim, {
+        cookies: false, headers: { 'User-Agent': UA }, timeout: 7500,
+      });
+      const data = await res.json();
+      rows = (data && data.data && data.data.info) || [];
+    } catch (_e) {}
+    if (!Array.isArray(rows) || rows.length === 0) {
+      try {
+        const res = await coda.net.fetch('https://songsearch.kugou.com/song_search_v2?format=json&platform=WebFilter&keyword='
+          + encodeURIComponent(String(keyword || '')) + '&page=' + page + '&pagesize=' + lim, {
+          cookies: false, headers: { 'User-Agent': UA }, timeout: 9000,
+        });
+        const data = await res.json();
+        rows = ((data && data.data && data.data.lists) || []).map((item) => Object.assign({}, item, {
+          hash: item.FileHash,
+          filename: item.FileName,
+        }));
+      } catch (_e) {}
+    }
+    const items = (Array.isArray(rows) ? rows : []).map(parseKugouRow).filter(Boolean);
     return { items, total: items.length, hasMore: false };
   }
 
@@ -1200,6 +1217,33 @@ function activate(coda) {
                 if (hit && (!trialFallback || (hit.bitrate || 0) > (trialFallback.bitrate || 0))) trialFallback = hit;
               }
             } catch (_e) {}
+          }
+          // 官方 trackercdn v2 兜底：不依赖登录态，适合公开曲目或 V5/V6 网关临时失败。
+          if (!authRejected && remainingMs() >= 500) {
+            const plan = buildAudioCandidatePlan(song, quality);
+            for (let i = 0; i < plan.length; i++) {
+              if (remainingMs() < 500) break;
+              const candidate = plan[i];
+              try {
+                const key = coda.crypto.md5(String(candidate.hash) + 'kgcloudv2', 'hex');
+                const res = await coda.net.fetch('https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=download&pid=1&cmd=21&appid=1001&hash='
+                  + encodeURIComponent(candidate.hash) + '&key=' + encodeURIComponent(key), {
+                  cookies: false, headers: { 'User-Agent': UA }, timeout: callTimeout(2000),
+                });
+                const payload = await readPlaybackReply(res);
+                if (!payload) continue;
+                received = true;
+                const hit = parseV5AudioResponse(payload, song);
+                if (!hit) continue;
+                if (hit.isTrial) {
+                  if (!trialFallback || (hit.bitrate || 0) > (trialFallback.bitrate || 0)) trialFallback = hit;
+                  continue;
+                }
+                const matched = match(hit);
+                if (matched) return matched;
+                if (fullFallback) return fullFallback;
+              } catch (_e) {}
+            }
           }
           if (!authRejected && !hasAuth && remainingMs() >= 500) {
             try {

@@ -2,6 +2,8 @@
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 const PC_QUERY_TAIL = 'aid=386088&app_name=luna_pc&device_platform=web';
+// 打包时写入 Hub 来源；会员原声由 Hub 使用网页凭据取流并执行 Spade 解密。
+const DRM_SERVICE_ORIGIN = '';
 
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
@@ -242,15 +244,95 @@ function activate(coda) {
         },
       },
       'playback.audio@1': {
-        async getTrackQualities() {
-          return [
+        async getTrackQualities(song) {
+          const id = song && song.id ? String(song.id) : '';
+          const qualities = [];
+          if (DRM_SERVICE_ORIGIN && /^[1-9]\d{0,19}$/.test(id)) {
+            qualities.push({
+              id: 'original',
+              label: '会员原声',
+              detail: '使用当前汽水音乐账号获取会员音频流，并由 Hub 执行 Spade 解密',
+              badge: 'VIP',
+              requiresVip: true,
+              available: true,
+              selectable: true,
+            });
+          }
+          qualities.push(
             { id: 'higher', label: '高清音频流', detail: '优先最高可用码率', badge: 'HQ', bitrateKbps: 256, requiresVip: false, available: true, selectable: true },
             { id: 'standard', label: '标准音频流', detail: '基础码率省流播放', badge: '标准', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
-          ];
+          );
+          return {
+            qualities,
+            defaultQuality: DRM_SERVICE_ORIGIN && /^[1-9]\d{0,19}$/.test(id) ? 'original' : 'higher',
+            supportsQualitySwitch: qualities.length > 1,
+          };
         },
         async getAudioSource(song, quality) {
           const id = song && song.id ? String(song.id) : '';
           if (!id) return { unavailable: true, reason: 'unavailable', message: '汽水音乐缺少有效的曲目 ID' };
+          const wantsVip = Boolean(DRM_SERVICE_ORIGIN && (quality === 'original' || quality === 'vip' || !quality));
+          if (wantsVip) {
+            if (!savedCookie) {
+              return {
+                unavailable: true,
+                reason: 'login_required',
+                message: '请先登录有有效会员的汽水音乐账号，再播放会员原声',
+              };
+            }
+            try {
+              const res = await coda.net.fetch(DRM_SERVICE_ORIGIN + '/api/qishui/drm/resolve', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                json: {
+                  trackId: id,
+                  auth: savedCookie,
+                  expectedDurationMs: Number(song.durationMs) || 0,
+                },
+                cookies: false,
+                timeout: 12000,
+              });
+              let data = null;
+              try { data = await res.json(); } catch (_e) {}
+              if (!res.ok) {
+                const code = String((data && (data.code || data.error)) || 'network_error');
+                const reason = code === 'decrypt_failed' ? 'drm_protected'
+                  : (['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error'].includes(code) ? code : 'unavailable');
+                return {
+                  unavailable: true,
+                  reason,
+                  message: (data && data.message) || '汽水音乐会员原声暂不可用',
+                };
+              }
+              if (!data || typeof data.url !== 'string' || !/^https?:\/\//i.test(data.url)) {
+                return {
+                  unavailable: true,
+                  reason: 'network_error',
+                  message: '汽水音乐解码服务没有返回可播放地址',
+                };
+              }
+              return {
+                url: data.url,
+                quality: 'original',
+                isTrial: Boolean(data.isTrial),
+                resolvedBy: '汽水音乐 · Spade',
+                expiresAt: Number(data.expiresAt) || 0,
+              };
+            } catch (_e) {
+              return {
+                unavailable: true,
+                reason: 'network_error',
+                message: '连接汽水音乐解码服务失败，请检查网络或 Hub 配置',
+              };
+            }
+          }
+          if (quality === 'original' || quality === 'vip') {
+            return {
+              unavailable: true,
+              reason: 'quality_unsupported',
+              message: '当前插件构建未启用汽水音乐会员原声解码',
+            };
+          }
           const seo = await fetchSeoTrack(id);
           const vodUrl = seo && seo.track_player && seo.track_player.url_player_info;
           if (!vodUrl || !String(vodUrl).startsWith('http')) {
@@ -343,6 +425,16 @@ function activate(coda) {
       },
       'auth@1': {
         webLoginUrl: 'https://music.douyin.com/',
+        webLoginAuthorizeUrl: null,
+        loginButtonLabel: '登录汽水音乐',
+        webLoginTitle: '汽水音乐',
+        webLoginHint: DRM_SERVICE_ORIGIN
+          ? '请先登录有有效会员的汽水音乐账号，再导入网页会话 Cookie；如有包含 cookies、iid、device_id、x_helios、x_medusa 的完整 JSON 凭据，可直接粘贴 JSON。请勿输入账号密码。'
+          : '请登录汽水音乐后导入网页会话 Cookie；请勿输入账号密码。',
+        webLoginTokenLabel: '汽水音乐网页凭据',
+        async validate(creds) {
+          return Boolean(String((creds && creds.cookie) || '').trim());
+        },
         restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
         getProfile(creds) {
           const ck = String((creds && creds.cookie) || savedCookie || '').trim();

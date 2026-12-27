@@ -26,7 +26,7 @@
 <body>
   <div class="wrap">
     <h1>社区音乐平台扩展集</h1>
-    <p class="sub">第三方社区维护的开放 <code>.codaplugin</code> 格式音频扩展集合。所有扩展均在用户本地沙盒中运行，本页面仅提供静态包分发，不代理任何音频流，也不接触用户账号凭据。</p>
+    <p class="sub">第三方社区维护的开放 <code>.codaplugin</code> 格式音频扩展集合。所有扩展均在客户端沙盒中运行；启用 Apple Music 会员整曲时，客户端会把授权令牌提交给已配置的 Hub 解码，Hub 不会持久化保存令牌。</p>
     <div class="hero">
       <a id="openApp" class="btn primary" href="#">一键导入到客户端</a>
       <button id="copyUrl" class="btn" type="button">复制目录链接 (catalog.json)</button>
@@ -37,10 +37,10 @@
           <img class="icon" src="icons/itunes.png" alt="Apple Music" />
           <div>
             <h3>Apple Music</h3>
-            <span class="ver">v1.2.2 · 20.3 KB</span>
+            <span class="ver">v1.3.0 · 21.0 KB</span>
           </div>
         </div>
-        <p class="desc">Web 端支持通过官方播放器收听订阅曲目，其他音频接口提供试听。可配置 MusicKit 同步资料库。</p>
+        <p class="desc">使用有效订阅账号通过 Apple Music 官方许可解码播放会员整曲，并保留官方试听预览与资料库同步。</p>
         <div class="actions">
           <a class="btn primary" href="packages/itunes.codaplugin" download>下载 .codaplugin</a>
         </div>
@@ -51,10 +51,10 @@
           <img class="icon" src="icons/netease.png" alt="网易云音乐" />
           <div>
             <h3>网易云音乐</h3>
-            <span class="ver">v1.0.6 · 27.7 KB</span>
+            <span class="ver">v1.0.7 · 28.0 KB</span>
           </div>
         </div>
-        <p class="desc">热歌推荐、聚合搜歌、双语歌词、听友热评；支持扫码、手机验证码与密码登录同步歌单</p>
+        <p class="desc">热歌推荐、聚合搜歌、六档音质与官方 EAPI 取流兜底、双语歌词、听友热评；支持扫码、验证码与密码登录同步歌单</p>
         <div class="actions">
           <a class="btn primary" href="packages/netease.codaplugin" download>下载 .codaplugin</a>
         </div>
@@ -79,10 +79,10 @@
           <img class="icon" src="icons/kugou.png" alt="酷狗音乐" />
           <div>
             <h3>酷狗音乐</h3>
-            <span class="ver">v1.1.6 · 31.4 KB</span>
+            <span class="ver">v1.2.0 · 31.9 KB</span>
           </div>
         </div>
-        <p class="desc">酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词、云端个人歌单同步及官方登录态 VIP 音频解析；支持官方扫码与手机验证码登录</p>
+        <p class="desc">酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步</p>
         <div class="actions">
           <a class="btn primary" href="packages/kugou.codaplugin" download>下载 .codaplugin</a>
         </div>
@@ -93,10 +93,10 @@
           <img class="icon" src="icons/migu.png" alt="咪咕音乐" />
           <div>
             <h3>咪咕音乐</h3>
-            <span class="ver">v1.0.1 · 19.5 KB</span>
+            <span class="ver">v1.1.0 · 20.2 KB</span>
           </div>
         </div>
-        <p class="desc">咪咕尖叫热榜、精选歌单、全网单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方公开与登录态音质直链、同步歌词；支持官方网页登录与 Cookie 导入</p>
+        <p class="desc">咪咕尖叫热榜、精选歌单、全网搜索、歌手/专辑/歌单详情、SQ/HQ/PQ 取流、官方加密响应解码、listenSong 兜底与同步歌词</p>
         <div class="actions">
           <a class="btn primary" href="packages/migu.codaplugin" download>下载 .codaplugin</a>
         </div>
@@ -107,10 +107,10 @@
           <img class="icon" src="icons/kuwo.png" alt="酷我音乐" />
           <div>
             <h3>酷我音乐</h3>
-            <span class="ver">v1.1.4 · 34.1 KB</span>
+            <span class="ver">v1.2.0 · 38.5 KB</span>
           </div>
         </div>
-        <p class="desc">酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、高码公开流、同步歌词与听友热评；支持官方网页登录与 Cookie 导入</p>
+        <p class="desc">酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、无损 FLAC 与 320K 取流、同步歌词、听友热评与账号歌单同步</p>
         <div class="actions">
           <a class="btn primary" href="packages/kuwo.codaplugin" download>下载 .codaplugin</a>
         </div>
@@ -121,10 +121,10 @@
           <img class="icon" src="icons/qishui.png" alt="汽水音乐" />
           <div>
             <h3>汽水音乐</h3>
-            <span class="ver">v1.1.2 · 24.2 KB</span>
+            <span class="ver">v1.2.0 · 25.6 KB</span>
           </div>
         </div>
-        <p class="desc">汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页</p>
+        <p class="desc">汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持会员原声取流与 Spade 解密</p>
         <div class="actions">
           <a class="btn primary" href="packages/qishui.codaplugin" download>下载 .codaplugin</a>
         </div>
@@ -135,12 +135,40 @@
           <img class="icon" src="icons/bilibili.png" alt="哔哩哔哩音乐" />
           <div>
             <h3>哔哩哔哩音乐</h3>
-            <span class="ver">v1.1.4 · 19.6 KB</span>
+            <span class="ver">v1.2.0 · 20.9 KB</span>
           </div>
         </div>
-        <p class="desc">B 站音乐区排行榜、UP 主与音乐搜索、高清音频流直连与视频热评；支持 B 站官方扫码与收藏夹同步</p>
+        <p class="desc">B 站音乐区排行榜、UP 主与音乐搜索、FLAC/杜比/高码 DASH 音频流、多 P 展开、视频热评与收藏夹同步</p>
         <div class="actions">
           <a class="btn primary" href="packages/bilibili.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/audius.png" alt="Audius" />
+          <div>
+            <h3>Audius</h3>
+            <span class="ver">v1.0.0 · 6.2 KB</span>
+          </div>
+        </div>
+        <p class="desc">Audius 开放音乐目录：趋势推荐、歌曲与艺术家搜索、艺术家热门作品与官方音频流</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/audius.codaplugin" download>下载 .codaplugin</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="head">
+          <img class="icon" src="icons/ccmixter.png" alt="ccMixter" />
+          <div>
+            <h3>ccMixter</h3>
+            <span class="ver">v1.0.0 · 5.3 KB</span>
+          </div>
+        </div>
+        <p class="desc">ccMixter 开放音乐社区：XSPF 搜索、趋势推荐、知识共享许可信息与官方音频流</p>
+        <div class="actions">
+          <a class="btn primary" href="packages/ccmixter.codaplugin" download>下载 .codaplugin</a>
         </div>
       </article></section>
     <p class="note">免责声明：本仓库扩展仅用于学习与技术研究，请遵守各平台用户协议与版权规范。</p>

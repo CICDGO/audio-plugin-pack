@@ -5,9 +5,9 @@
     "zh-Hans": "汽水音乐",
     "en": "Soda Music"
   },
-  "version": "1.1.2",
+  "version": "1.2.0",
   "author": "Community Contributors",
-  "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持抖音/汽水官方登录页",
+  "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；支持会员原声取流与 Spade 解密",
   "brandColor": "#10B981",
   "order": 50,
   "overseas": false,
@@ -46,10 +46,11 @@
         "defaultQuality": "higher",
         "supportsQualitySwitch": true,
         "qualities": [
+          { "id": "original", "label": "会员原声", "detail": "使用当前汽水音乐账号获取会员音频流，并由 Hub 执行 Spade 解密", "badge": "VIP", "requiresVip": true, "available": false, "selectable": false },
           { "id": "higher", "label": "高清音频流", "detail": "优先最高可用码率", "badge": "HQ", "bitrateKbps": 256, "requiresVip": false, "selectable": true },
           { "id": "standard", "label": "标准音频流", "detail": "基础码率省流播放", "badge": "标准", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
         ],
-        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["m4a", "aac"] },
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["m4a", "mp3", "flac", "aac"] },
         "lyrics": { "formats": ["krc", "yrc", "lrc"], "supportsTranslation": true, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": true },
         "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["热歌榜", "新歌榜", "潮流歌单"] }
       }

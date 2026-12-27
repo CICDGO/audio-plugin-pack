@@ -2,6 +2,123 @@
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 
+// 酷我官方 mobi 接口查询参数加密：参考 musicdl/kuwoutils 的 64 位变体 DES。
+// 使用 32 位高低半区实现，避免部分插件宿主缺少 BigInt。
+const KUWO_ARRAYLS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+const KUWO_ARRAYLSMASK = [0, 0x100001, 0x300003];
+const KUWO_ARRAYE = [31, 0, 1, 2, 3, 4, -1, -1, 3, 4, 5, 6, 7, 8, -1, -1, 7, 8, 9, 10, 11, 12, -1, -1, 11, 12, 13, 14, 15, 16, -1, -1, 15, 16, 17, 18, 19, 20, -1, -1, 19, 20, 21, 22, 23, 24, -1, -1, 23, 24, 25, 26, 27, 28, -1, -1, 27, 28, 29, 30, 31, 30, -1, -1];
+const KUWO_ARRAYIP1 = [39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29, 36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25, 32, 0, 40, 8, 48, 16, 56, 24];
+const KUWO_ARRAYIP2 = [57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7, 56, 48, 40, 32, 24, 16, 8, 0, 58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6];
+const KUWO_ARRAYP = [15, 6, 19, 20, 28, 11, 27, 16, 0, 14, 22, 25, 4, 17, 30, 9, 1, 7, 23, 13, 31, 26, 2, 8, 18, 12, 29, 5, 21, 10, 3, 24];
+const KUWO_ARRAYPC1 = [56, 48, 40, 32, 24, 16, 8, 0, 57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 60, 52, 44, 36, 28, 20, 12, 4, 27, 19, 11, 3];
+const KUWO_ARRAYPC2 = [13, 16, 10, 23, 0, 4, -1, -1, 2, 27, 14, 5, 20, 9, -1, -1, 22, 18, 11, 3, 25, 7, -1, -1, 15, 6, 26, 19, 12, 1, -1, -1, 40, 51, 30, 36, 46, 54, -1, -1, 29, 39, 50, 44, 32, 47, -1, -1, 43, 48, 38, 55, 33, 52, -1, -1, 45, 41, 49, 35, 28, 31, -1, -1];
+const KUWO_SBOX = [
+  [14,4,3,15,2,13,5,3,13,14,6,9,11,2,0,5,4,1,10,12,15,6,9,10,1,8,12,7,8,11,7,0,0,15,10,5,14,4,9,10,7,8,12,3,13,1,3,6,15,12,6,11,2,9,5,0,4,2,11,14,1,7,8,13],
+  [15,0,9,5,6,10,12,9,8,7,2,12,3,13,5,2,1,14,7,8,11,4,0,3,14,11,13,6,4,1,10,15,3,13,12,11,15,3,6,0,4,10,1,7,8,4,11,14,13,8,0,6,2,15,9,5,7,1,10,12,14,2,5,9],
+  [10,13,1,11,6,8,11,5,9,4,12,2,15,3,2,14,0,6,13,1,3,15,4,10,14,9,7,12,5,0,8,7,13,1,2,4,3,6,12,11,0,13,5,14,6,8,15,2,7,10,8,15,4,9,11,5,9,0,14,3,10,7,1,12],
+  [7,10,1,15,0,12,11,5,14,9,8,3,9,7,4,8,13,6,2,1,6,11,12,2,3,0,5,14,10,13,15,4,13,3,4,9,6,10,1,12,11,0,2,5,0,13,14,2,8,15,7,4,15,1,10,7,5,6,12,11,3,8,9,14],
+  [2,4,8,15,7,10,13,6,4,1,3,12,11,7,14,0,12,2,5,9,10,13,0,3,1,11,15,5,6,8,9,14,14,11,5,6,4,1,3,10,2,12,15,0,13,2,8,5,11,8,0,15,7,14,9,4,12,7,10,9,1,13,6,3],
+  [12,9,0,7,9,2,14,1,10,15,3,4,6,12,5,11,1,14,13,0,2,8,7,13,15,5,4,10,8,3,11,6,10,4,6,11,7,9,0,6,4,2,13,1,9,15,3,8,15,3,1,14,12,5,11,0,2,12,14,7,5,10,8,13],
+  [4,1,3,10,15,12,5,0,2,11,9,6,8,7,6,9,11,4,12,15,0,3,10,5,14,13,7,8,13,14,1,2,13,6,14,9,4,1,2,14,11,13,5,0,1,10,8,3,0,11,3,5,9,4,15,2,7,8,12,15,10,7,6,12],
+  [13,7,10,0,6,9,5,15,8,4,3,10,11,14,12,5,2,11,9,6,15,12,0,3,4,1,14,13,1,2,7,8,1,2,12,15,10,4,0,3,13,14,6,9,7,8,9,6,15,1,5,12,3,10,14,5,8,7,11,0,4,13,2,11],
+];
+
+function kuwoShl64(x, s) {
+  if (s === 0) return { hi: x.hi >>> 0, lo: x.lo >>> 0 };
+  if (s >= 32) return { hi: (x.lo << (s - 32)) >>> 0, lo: 0 };
+  return { hi: ((x.hi << s) | (x.lo >>> (32 - s))) >>> 0, lo: (x.lo << s) >>> 0 };
+}
+function kuwoShr64(x, s) {
+  if (s === 0) return { hi: x.hi >>> 0, lo: x.lo >>> 0 };
+  if (s >= 32) return { hi: 0, lo: x.hi >>> (s - 32) };
+  return { hi: x.hi >>> s, lo: ((x.lo >>> s) | (x.hi << (32 - s))) >>> 0 };
+}
+function kuwoOr64(a, b) { return { hi: (a.hi | b.hi) >>> 0, lo: (a.lo | b.lo) >>> 0 }; }
+function kuwoXor64(a, b) { return { hi: (a.hi ^ b.hi) >>> 0, lo: (a.lo ^ b.lo) >>> 0 }; }
+function kuwoBit64(x, idx) {
+  return idx < 32 ? (x.lo >>> idx) & 1 : (x.hi >>> (idx - 32)) & 1;
+}
+function kuwoBitTransform64(map, input) {
+  let hi = 0;
+  let lo = 0;
+  for (let i = 0; i < map.length; i++) {
+    const idx = map[i];
+    if (idx >= 0 && kuwoBit64(input, idx)) {
+      if (i < 32) lo = (lo | (1 << i)) >>> 0;
+      else hi = (hi | (1 << (i - 32))) >>> 0;
+    }
+  }
+  return { hi, lo };
+}
+function kuwoBitTransform32(map, value) {
+  let out = 0;
+  for (let i = 0; i < map.length; i++) {
+    const idx = map[i];
+    if (idx >= 0 && ((value >>> idx) & 1)) out = (out | (1 << i)) >>> 0;
+  }
+  return out >>> 0;
+}
+function kuwoRotStep(x, r) {
+  const mask = KUWO_ARRAYLSMASK[r];
+  const lowMasked = { hi: 0, lo: (x.lo & mask) >>> 0 };
+  const lowRest = { hi: x.hi >>> 0, lo: (x.lo & (~mask >>> 0)) >>> 0 };
+  return kuwoOr64(kuwoShl64(lowMasked, 28 - r), kuwoShr64(lowRest, r));
+}
+function kuwoSubkeys(keyBytes) {
+  let long = { hi: 0, lo: 0 };
+  for (let i = 0; i < 8; i++) {
+    if (i < 4) long.lo = (long.lo | ((keyBytes[i] & 0xFF) << (i * 8))) >>> 0;
+    else long.hi = (long.hi | ((keyBytes[i] & 0xFF) << ((i - 4) * 8))) >>> 0;
+  }
+  let state = kuwoBitTransform64(KUWO_ARRAYPC1, long);
+  const states = [state];
+  for (let i = 0; i < 16; i++) {
+    state = kuwoRotStep(state, KUWO_ARRAYLS[i]);
+    states.push(state);
+  }
+  return states.slice(1).map((item) => kuwoBitTransform64(KUWO_ARRAYPC2, item));
+}
+const KUWO_QUERY_ROUND_KEYS = kuwoSubkeys([121, 108, 122, 115, 120, 107, 119, 109]); // "ylzsxkwm"
+function kuwoDes64(roundKeys, input) {
+  const ip = kuwoBitTransform64(KUWO_ARRAYIP2, input);
+  let left = ip.lo;
+  let right = ip.hi;
+  for (let i = 0; i < 16; i++) {
+    const expanded = kuwoBitTransform64(KUWO_ARRAYE, { hi: 0, lo: right });
+    const mixed = kuwoXor64(expanded, roundKeys[i]);
+    const bytes = [
+      mixed.lo & 0xFF, (mixed.lo >>> 8) & 0xFF, (mixed.lo >>> 16) & 0xFF, (mixed.lo >>> 24) & 0xFF,
+      mixed.hi & 0xFF, (mixed.hi >>> 8) & 0xFF, (mixed.hi >>> 16) & 0xFF, (mixed.hi >>> 24) & 0xFF,
+    ];
+    let sOut = 0;
+    for (let j = 7; j >= 0; j--) sOut = ((sOut << 4) | (KUWO_SBOX[j][bytes[j]] & 0xF)) >>> 0;
+    const permuted = kuwoBitTransform32(KUWO_ARRAYP, sOut);
+    const nextRight = (left ^ permuted) >>> 0;
+    left = right;
+    right = nextRight;
+  }
+  return kuwoBitTransform64(KUWO_ARRAYIP1, { hi: left >>> 0, lo: right >>> 0 });
+}
+function kuwoEncryptBytes(bytes) {
+  const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  const blockCount = Math.floor(input.length / 8);
+  const out = [];
+  for (let block = 0; block <= blockCount; block++) {
+    let lo = 0;
+    let hi = 0;
+    const offset = block * 8;
+    for (let i = 0; i < 8; i++) {
+      const byte = offset + i < input.length ? input[offset + i] & 0xFF : 0;
+      if (i < 4) lo = (lo | (byte << (i * 8))) >>> 0;
+      else hi = (hi | (byte << ((i - 4) * 8))) >>> 0;
+    }
+    const result = kuwoDes64(KUWO_QUERY_ROUND_KEYS, { hi, lo });
+    for (let i = 0; i < 4; i++) out.push((result.lo >>> (i * 8)) & 0xFF);
+    for (let i = 0; i < 4; i++) out.push((result.hi >>> (i * 8)) & 0xFF);
+  }
+  return out;
+}
+
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
@@ -93,9 +210,10 @@ function parseSong(item) {
 
 function activate(coda) {
   let savedCookie = '';
+  const libraryCache = { key: '', value: null, at: 0 };
 
-  async function getJson(url, timeout) {
-    const headers = { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' };
+  async function getJson(url, timeout, extraHeaders) {
+    const headers = Object.assign({ 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' }, extraHeaders || {});
     if (savedCookie) headers.Cookie = savedCookie;
     const budget = timeout || 8500;
     const start = Date.now();
@@ -110,6 +228,105 @@ function activate(coda) {
     }
     if (res.status >= 400) throw new Error('上游请求失败 HTTP ' + res.status);
     return parseLooseJson(await res.text());
+  }
+
+  function encryptKuwoQuery(query) {
+    const bytes = coda.codec.utf8.encode(String(query || ''));
+    return coda.codec.base64.encode(new Uint8Array(kuwoEncryptBytes(bytes)));
+  }
+
+  function parseMobiReply(text) {
+    const raw = String(text || '');
+    const formatMatch = /(?:^|[\r\n])format=([^\r\n]+)/i.exec(raw);
+    const bitrateMatch = /(?:^|[\r\n])bitrate=([^\r\n]+)/i.exec(raw);
+    const urlMatch = /(?:^|[\r\n])url=([^\r\n]+)/i.exec(raw);
+    const url = urlMatch ? normalizeUrl(urlMatch[1].trim()) : '';
+    if (!/^https?:\/\//i.test(url)) return null;
+    const format = String(formatMatch ? formatMatch[1] : '').trim().toLowerCase();
+    const bitrate = Number(bitrateMatch ? bitrateMatch[1] : 0) || 0;
+    let quality = 'standard';
+    let bitrateValue = 128000;
+    if (format === 'flac') {
+      quality = 'lossless';
+      bitrateValue = Math.max(999000, bitrate * 1000);
+    } else if (format === 'mp3' && bitrate >= 320) {
+      quality = 'exhigh';
+      bitrateValue = 320000;
+    } else if (bitrate >= 320) {
+      quality = 'exhigh';
+      bitrateValue = 320000;
+    }
+    return {
+      url,
+      quality,
+      bitrate: bitrateValue,
+      format: format || 'mp3',
+      isTrial: false,
+      resolvedBy: '酷我音乐',
+    };
+  }
+
+  async function fetchMobiAudio(id, quality, timeout) {
+    const req = quality === 'lossless'
+      ? { format: 'flac', br: '2000kflac' }
+      : (quality === 'exhigh' ? { format: 'mp3', br: '320kmp3' } : { format: 'mp3', br: '128kmp3' });
+    const query = 'user=0&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format='
+      + req.format + '&br=' + req.br + '&rid=' + encodeURIComponent(id);
+    const headers = { 'User-Agent': 'okhttp/3.10.0', Referer: 'https://www.kuwo.cn/' };
+    if (savedCookie) headers.Cookie = savedCookie;
+    const res = await coda.net.fetch('https://mobi.kuwo.cn/mobi.s?f=kuwo&q=' + encodeURIComponent(encryptKuwoQuery(query)), {
+      cookies: false,
+      headers,
+      timeout: timeout || 9000,
+    });
+    if (!res.ok) throw new Error('酷我移动取流接口 HTTP ' + res.status);
+    return parseMobiReply(await res.text());
+  }
+
+  function kuwoLibraryHeaders() {
+    const token = getCookieVal(savedCookie, 'kw_token');
+    return token ? { csrf: token, Referer: 'https://www.kuwo.cn/' } : { Referer: 'https://www.kuwo.cn/' };
+  }
+
+  async function getKuwoUserPlaylists() {
+    const uid = getCookieVal(savedCookie, 'userid') || getCookieVal(savedCookie, 'uid');
+    const token = getCookieVal(savedCookie, 'kw_token');
+    if (!uid || !token) return [];
+    const data = await getJson('https://www.kuwo.cn/api/www/user/playlist?uid=' + encodeURIComponent(uid)
+      + '&pn=1&rn=100&httpsStatus=1', 9000, kuwoLibraryHeaders());
+    const list = (data && data.data && Array.isArray(data.data.playlist) && data.data.playlist) || [];
+    return list.map((pl) => {
+      const id = String((pl && (pl.id || pl.playlistId || pl.pid)) || '').trim();
+      const name = cleanEntities((pl && (pl.name || pl.title)) || '');
+      if (!id || !name) return null;
+      const trackCount = Number((pl && (pl.total || pl.songnum || pl.musicNum)) || 0) || 0;
+      return {
+        id: String(id), sourceId: 'kuwo', sourceName: '酷我音乐', name, title: name,
+        coverUrl: upgradeKuwoCover(pl.pic || pl.img || '', pl.hts_MVPIC || ''),
+        creatorName: cleanEntities((pl && (pl.uname || pl.nickname)) || ''),
+        trackCount,
+        isPersonalized: true,
+        groupId: 'kuwo:library',
+        groupName: '我的歌单',
+      };
+    }).filter(Boolean);
+  }
+
+  async function getKuwoLibraryPlaylistDetail(pid) {
+    const data = await getJson('https://www.kuwo.cn/api/www/playlist/playListInfo?pid=' + encodeURIComponent(pid)
+      + '&pn=1&rn=1000&httpsStatus=1', 10000, kuwoLibraryHeaders());
+    const info = (data && data.data) || {};
+    const list = (info.musicList || info.musiclist || info.songs || []);
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const tracks = list.map(parseSong).filter(Boolean);
+    return {
+      id: String(pid), sourceId: 'kuwo', sourceName: '酷我音乐',
+      name: cleanEntities(info.name || info.title || '酷我歌单'),
+      title: cleanEntities(info.name || info.title || '酷我歌单'),
+      coverUrl: normalizeUrl(info.pic || info.img || ''),
+      description: cleanEntities(info.info || info.description || ''),
+      trackCount: tracks.length, tracks, songs: tracks,
+    };
   }
 
   async function searchArtists(keyword, limit) {
@@ -230,6 +447,10 @@ function activate(coda) {
           const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
           if (!pid) return null;
           const data = await getJson('https://nplserver.kuwo.cn/pl.svc?op=getlistinfo&pid=' + encodeURIComponent(pid) + '&pn=0&rn=60&encode=utf8&keyset=pl2012&identity=kuwo&pcmp4=1&vipver=MUSIC_9.0.5.0_W1&newver=1', 9000);
+          if (!data || !Array.isArray(data.musiclist) || data.musiclist.length === 0) {
+            const privateDetail = await getKuwoLibraryPlaylistDetail(pid).catch(() => null);
+            if (privateDetail) return privateDetail;
+          }
           if (!data) return null;
           const title = cleanEntities(data.title || '酷我歌单');
           const tracks = ((data && data.musiclist) || []).map(parseSong).filter(Boolean);
@@ -315,6 +536,7 @@ function activate(coda) {
       'playback.audio@1': {
         async getTrackQualities() {
           return [
+            { id: 'lossless', label: '无损 FLAC', detail: 'FLAC 16bit（按曲目授权）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true },
             { id: 'exhigh', label: '高品 MP3', detail: '320 kbps', badge: '320k', bitrateKbps: 320, requiresVip: false, available: true, selectable: true },
             { id: 'standard', label: '标准 MP3', detail: '128 kbps', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
           ];
@@ -322,25 +544,47 @@ function activate(coda) {
         async getAudioSource(song, quality) {
           const id = String((song && song.id) || '').replace(/^MUSIC_/, '');
           if (!id) return { unavailable: true, reason: 'unavailable', message: '酷我音乐缺少有效的曲目 RID' };
-          const wantHigh = String(quality || '').toLowerCase() === 'exhigh';
+          const requested = String(quality || 'exhigh').toLowerCase();
+          const order = requested === 'lossless' || requested === 'jymaster' || requested === 'hires'
+            ? ['lossless', 'exhigh', 'standard']
+            : (requested === 'standard' ? ['standard'] : ['exhigh', 'standard']);
+          let lastError = null;
+          for (let i = 0; i < order.length; i++) {
+            const tier = order[i];
+            try {
+              const hit = await fetchMobiAudio(id, tier, 9000);
+              if (hit && hit.url) return hit;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          // 旧版公开接口作为兜底；被曲目授权拒绝时仍由上方 mobi 接口给出更准确结果。
+          const wantHigh = requested === 'exhigh' || requested === 'lossless' || requested === 'hires' || requested === 'jymaster';
           const brParam = wantHigh ? '&br=320kmp3' : '&br=128kmp3';
-          let data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3' + brParam);
-          let url = String((data && data.url) || '');
-          if (!url.startsWith('http') && wantHigh) {
-            data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3');
-            url = String((data && data.url) || '');
+          try {
+            let data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3' + brParam, 8000);
+            let url = String((data && data.url) || '');
+            if (!url.startsWith('http') && wantHigh) {
+              data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3', 8000);
+              url = String((data && data.url) || '');
+            }
+            if (url.startsWith('http')) {
+              const resolvedHigh = wantHigh && String(url).includes('320');
+              return {
+                url: normalizeUrl(url),
+                quality: resolvedHigh ? 'exhigh' : 'standard',
+                bitrate: resolvedHigh ? 320000 : 128000,
+                isTrial: false,
+                resolvedBy: '酷我音乐',
+              };
+            }
+          } catch (error) {
+            lastError = error;
           }
-          if (!url.startsWith('http')) {
-            return { unavailable: true, reason: 'copyright_restricted', message: '酷我音乐该曲目受版权或会员限制，暂无法播放' };
+          if (savedCookie && /refuse|denied|权限|会员/i.test(String(lastError && lastError.message || ''))) {
+            return { unavailable: true, reason: 'login_required', message: '酷我音乐未接受当前播放授权，请重新登录' };
           }
-          const resolvedHigh = wantHigh && brParam.includes('320') && String(url).includes('320');
-          return {
-            url,
-            quality: resolvedHigh ? 'exhigh' : 'standard',
-            bitrate: resolvedHigh ? 320000 : 128000,
-            isTrial: false,
-            resolvedBy: '酷我音乐',
-          };
+          return { unavailable: true, reason: 'copyright_restricted', message: '酷我音乐该曲目受版权或会员限制，暂无法播放' };
         },
       },
       'lyrics@1': {
@@ -387,6 +631,15 @@ function activate(coda) {
       },
       'auth@1': {
         webLoginUrl: 'https://www.kuwo.cn/',
+        webLoginAuthorizeUrl: null,
+        loginButtonLabel: '登录酷我音乐',
+        webLoginTitle: '酷我音乐',
+        webLoginHint: '请登录酷我音乐后导入网页会话 Cookie（包含 userid 与 kw_token），请勿输入账号密码。',
+        webLoginTokenLabel: '酷我音乐 Cookie',
+        async validate(creds) {
+          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          return Boolean(getCookieVal(ck, 'userid') || getCookieVal(ck, 'uid'));
+        },
         restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
         getProfile(creds) {
           const ck = String((creds && creds.cookie) || savedCookie || '').trim();
@@ -399,8 +652,42 @@ function activate(coda) {
         getMembership() { return null; },
         logout() { savedCookie = ''; },
       },
+      'library@1': {
+        async getUserPlaylists() {
+          return getKuwoUserPlaylists();
+        },
+        async getLikedSongs() {
+          const playlists = await getKuwoUserPlaylists().catch(() => []);
+          const liked = playlists.find((pl) => /我喜欢|喜欢/.test(pl.name || '')) || playlists[0];
+          if (!liked) return [];
+          const detail = await getKuwoLibraryPlaylistDetail(liked.id).catch(() => null);
+          return (detail && detail.tracks) || [];
+        },
+        async getUserLibrary() {
+          const key = savedCookie;
+          if (libraryCache.key === key && libraryCache.value && Date.now() - libraryCache.at < 60000) {
+            return libraryCache.value;
+          }
+          const playlists = await getKuwoUserPlaylists().catch(() => []);
+          const liked = playlists.find((pl) => /我喜欢|喜欢/.test(pl.name || '')) || playlists[0];
+          const likedDetail = liked ? await getKuwoLibraryPlaylistDetail(liked.id).catch(() => null) : null;
+          const value = {
+            sourceId: 'kuwo',
+            playlists,
+            playlistGroups: playlists.length ? [{ id: 'kuwo:library', name: '我的歌单', sourceId: 'kuwo', sourceName: '酷我音乐', order: 10, count: playlists.length }] : [],
+            likedSongs: (likedDetail && likedDetail.tracks) || [],
+            albums: [],
+            artists: [],
+            recentSongs: [],
+          };
+          libraryCache.key = key;
+          libraryCache.value = value;
+          libraryCache.at = Date.now();
+          return value;
+        },
+      },
     },
   });
 }
 
-module.exports = { activate };
+module.exports = { activate, _kuwoEncryptBytes: kuwoEncryptBytes };

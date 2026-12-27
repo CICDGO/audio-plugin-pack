@@ -1,0 +1,53 @@
+{
+  "coda": 1,
+  "id": "ccmixter",
+  "name": {
+    "zh-Hans": "ccMixter",
+    "en": "ccMixter"
+  },
+  "version": "1.0.0",
+  "author": "Community Contributors",
+  "description": "ccMixter 开放音乐社区：XSPF 搜索、趋势推荐、知识共享许可信息与官方音频流",
+  "brandColor": "#F97316",
+  "order": 90,
+  "overseas": true,
+  "authBadges": [],
+  "main": "main.js",
+  "assets": "assets",
+  "permissions": ["net"],
+  "hosts": ["ccmixter.org"],
+  "sources": [
+    {
+      "id": "ccmixter",
+      "name": {
+        "zh-Hans": "ccMixter",
+        "en": "ccMixter"
+      },
+      "shortName": {
+        "zh-Hans": "ccMixter",
+        "en": "ccMixter"
+      },
+      "mark": {
+        "glyph": "C",
+        "image": "assets/icon.png",
+        "palette": ["#F97316", "#FB923C", "#431407", "#1C0A04"]
+      },
+      "requires": [
+        "recommendations@1",
+        "explore@1",
+        "search@1",
+        "playback.audio@1"
+      ],
+      "profile": {
+        "defaultQuality": "standard",
+        "supportsQualitySwitch": false,
+        "qualities": [
+          { "id": "standard", "label": "CC 原始音频", "detail": "ccMixter 原始 MP3/OGG 流", "badge": "MP3", "requiresVip": false, "selectable": true }
+        ],
+        "playback": { "strictSourceOnly": true, "mayReturnTrial": false, "formats": ["mp3", "ogg"] },
+        "lyrics": { "formats": [], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": false },
+        "browse": { "searchTypes": ["songs"], "sections": ["recommendations", "hot"], "categories": ["社区精选"] }
+      }
+    }
+  ]
+}

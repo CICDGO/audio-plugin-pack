@@ -5,9 +5,9 @@
     "zh-Hans": "咪咕音乐",
     "en": "Migu Music"
   },
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "Community Contributors",
-  "description": "咪咕尖叫热榜、精选歌单、全网单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方公开与登录态音质直链、同步歌词；支持官方网页登录与 Cookie 导入",
+  "description": "咪咕尖叫热榜、精选歌单、全网搜索、歌手/专辑/歌单详情、SQ/HQ/PQ 取流、官方加密响应解码、listenSong 兜底与同步歌词",
   "brandColor": "#E11D48",
   "order": 35,
   "overseas": false,
@@ -19,6 +19,7 @@
     "pd.musicapp.migu.cn",
     "c.musicapp.migu.cn",
     "app.c.nf.migu.cn",
+    "app.pd.nf.migu.cn",
     "d.musicapp.migu.cn",
     "music.migu.cn"
   ],

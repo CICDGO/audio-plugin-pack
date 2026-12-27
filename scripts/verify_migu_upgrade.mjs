@@ -1,0 +1,91 @@
+// 咪咕加密响应解码与 listenSong.do 兜底离线校验。
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const code = readFileSync(new URL('../plugins/migu/main.js', import.meta.url), 'utf8');
+const KEY = Buffer.from('Jk8qzuePiJ1qE3mDYhLQ3T73DtDoAhLP', 'ascii');
+
+function encodeEncrypted(json) {
+  const plain = Buffer.from(JSON.stringify(json), 'utf8');
+  const seed = 0x37;
+  const out = Buffer.alloc(4 + plain.length);
+  out[0] = 0xAB; out[1] = 0xCD; out[2] = 0x01; out[3] = seed;
+  for (let i = 0; i < plain.length; i++) out[4 + i] = (plain[i] + KEY[i % KEY.length] - seed) & 0xFF;
+  return out;
+}
+
+function makeRuntime(fetchImpl) {
+  const coda = {
+    log: { info() {}, warn() {}, error() {} },
+    storage: { get(_k, d) { return d; }, set() {}, delete() {} },
+    codec: {
+      utf8: {
+        encode: (s) => new Uint8Array(Buffer.from(String(s), 'utf8')),
+        decode: (b) => Buffer.from(b).toString('utf8'),
+      },
+    },
+    net: { fetch: fetchImpl },
+  };
+  let source = null;
+  coda.sources = { register: (registered) => { source = registered; } };
+  const context = { module: { exports: {} }, URLSearchParams, Headers, setTimeout, clearTimeout, Date };
+  vm.runInNewContext(code, context);
+  context.module.exports.activate(coda);
+  return source.capabilities;
+}
+
+{
+  const encrypted = encodeEncrypted({
+    code: '000000',
+    data: {
+      url: 'https://freetyst.nf.migu.cn/full_sq.flac',
+      audioFormatType: 'SQ',
+      auditionsLength: 0,
+      song: { duration: 270 },
+    },
+  });
+  const caps = makeRuntime(async (rawUrl) => {
+    if (rawUrl.includes('listen-url/v2.4')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ signature: '1' }),
+        bytes: async () => new Uint8Array(encrypted),
+      };
+    }
+    throw new Error('unexpected ' + rawUrl);
+  });
+  caps['auth@1'].restoreSession({ cookie: 'migu_music_uid=1; migu_music_token=t; aversionid=a' });
+  const res = await caps['playback.audio@1'].getAudioSource({
+    id: 'c1', durationMs: 270000, data: { copyrightId: 'c1', contentId: 'cid1' },
+  }, 'lossless');
+  assert.equal(res.url, 'https://freetyst.nf.migu.cn/full_sq.flac');
+  assert.equal(res.quality, 'lossless');
+  assert.equal(res.isTrial, false);
+}
+
+{
+  let fallbackProbed = false;
+  const caps = makeRuntime(async (rawUrl, opts = {}) => {
+    if (rawUrl.includes('listen-url/v2.4')) {
+      return { ok: true, status: 200, json: async () => ({ code: '000000', data: { cannotCode: '440022' } }) };
+    }
+    if (rawUrl.startsWith('https://app.pd.nf.migu.cn/')) {
+      fallbackProbed = true;
+      assert.equal(opts.method, 'HEAD');
+      assert.equal(opts.redirect, 'manual');
+      return { ok: false, status: 302, headers: new Headers() };
+    }
+    throw new Error('unexpected ' + rawUrl);
+  });
+  const res = await caps['playback.audio@1'].getAudioSource({
+    id: 'c1', durationMs: 270000, data: { copyrightId: 'c1', contentId: 'cid1' },
+  }, 'standard');
+  assert.equal(fallbackProbed, true);
+  assert.match(res.url, /^https:\/\/app\.pd\.nf\.migu\.cn\/MIGUM3\.0\/v1\.0\/content\/sub\/listenSong\.do\?/);
+  assert.equal(res.quality, 'standard');
+}
+
+console.log('[OK] 咪咕加密响应解码与 listenSong 兜底离线验证通过');

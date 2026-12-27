@@ -5,9 +5,9 @@
     "zh-Hans": "酷狗音乐",
     "en": "Kugou Music"
   },
-  "version": "1.1.6",
+  "version": "1.2.0",
   "author": "Community Contributors",
-  "description": "酷狗 TOP500 榜单、精选歌单、全网单曲/歌手/专辑/歌单检索、歌手与专辑详情、标准同步歌词、云端个人歌单同步及官方登录态 VIP 音频解析；支持官方扫码与手机验证码登录",
+  "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
   "brandColor": "#0088FF",
   "order": 30,
   "overseas": false,
@@ -17,6 +17,8 @@
   "permissions": ["net", "storage", "secrets"],
   "hosts": [
     "mobilecdn.kugou.com",
+    "songsearch.kugou.com",
+    "trackercdn.kugou.com",
     "m.kugou.com",
     "gateway.kugou.com",
     "kugouvip.kugou.com",

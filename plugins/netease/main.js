@@ -252,7 +252,7 @@ function activate(coda) {
     return String(encHex).toUpperCase();
   }
 
-  async function postEapi(apiPath, bodyObj, sessionCookie) {
+  async function postEapi(apiPath, bodyObj, sessionCookie, apiHost) {
     const deviceId = getDeviceId();
     const ts = Date.now();
     const suffix = Math.floor(1000 + Math.random() * 8999);
@@ -272,7 +272,7 @@ function activate(coda) {
     const fullBody = Object.assign({}, bodyObj, { header: headerStr, e_r: false });
     const params = encryptEapiParams(apiPath, JSON.stringify(fullBody));
     const eapiSub = apiPath.startsWith('/api/') ? apiPath.slice(5) : apiPath;
-    const url = 'https://interface.music.163.com/eapi/' + eapiSub;
+    const url = (apiHost || 'https://interface.music.163.com') + '/eapi/' + eapiSub;
     const baseCk = 'os=pc; appver=' + DESKTOP_APPVER + '; osver=' + DESKTOP_OSVER + '; channel=netease; deviceId=' + deviceId;
     const res = await coda.net.fetch(url, {
       method: 'POST',
@@ -941,13 +941,31 @@ function activate(coda) {
           const id = song && song.id ? String(song.id) : '';
           if (!id) return { unavailable: true, reason: 'unavailable', message: '网易云音乐缺少有效的曲目 ID' };
           const level = AUDIO_LEVELS.some((tier) => tier.id === quality) ? quality : 'standard';
+          const encodeType = ['jymaster', 'hires', 'lossless'].includes(level) ? 'flac' : 'mp3';
           const data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
             ids: '[' + id + ']',
             level,
-            encodeType: ['jymaster', 'hires', 'lossless'].includes(level) ? 'flac' : 'mp3',
+            encodeType,
           });
-          const item = data && Array.isArray(data.data) ? data.data[0] : null;
-          const rawUrl = item && item.url ? String(item.url) : '';
+          let item = data && Array.isArray(data.data) ? data.data[0] : null;
+          let rawUrl = item && item.url ? String(item.url) : '';
+          // 官方接口在部分风控/版本场景下仅普通表单返回空或试听，使用同账号 EAPI 再请求一次。
+          if (!rawUrl || (item && item.freeTrialInfo)) {
+            try {
+              const eapi = await postEapi('/api/song/enhance/player/url/v1', {
+                ids: '[' + id + ']',
+                level,
+                encodeType,
+                header: JSON.stringify({ os: 'pc', appver: '', osver: '', deviceId: 'pyncm!' }),
+              }, savedCookie, 'https://interface3.music.163.com');
+              const eItem = eapi && eapi.data && Array.isArray(eapi.data.data) ? eapi.data.data[0] : null;
+              if (eItem && eItem.url && (!rawUrl || (!eItem.freeTrialInfo
+                && (Boolean(item.freeTrialInfo) || Number(eItem.br || 0) > Number(item.br || 0))))) {
+                item = eItem;
+                rawUrl = String(eItem.url);
+              }
+            } catch (_e) {}
+          }
           if (!rawUrl) {
             const fee = Number((item && item.fee) ?? (song && song.fee) ?? 0);
             return fee === 1

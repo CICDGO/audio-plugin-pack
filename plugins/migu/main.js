@@ -3,6 +3,22 @@
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
 const MIGU_CHANNEL = '014000D';
 const MIGU_ASSET_ORIGIN = 'https://d.musicapp.migu.cn';
+const MIGU_KEY = [74, 107, 56, 113, 122, 117, 101, 80, 105, 74, 49, 113, 69, 51, 109, 68, 89, 104, 76, 81, 51, 84, 55, 51, 68, 116, 68, 111, 65, 104, 76, 80];
+
+function decodeMiguJson(coda, rawBytes, signatureHeader) {
+  let bytes = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes || []);
+  const magic = bytes.length >= 4 && bytes[0] === 0xAB && bytes[1] === 0xCD && bytes[2] === 0x01;
+  if (String(signatureHeader || '') === '1' || magic) {
+    if (bytes.length < 4) throw new Error('咪咕加密响应长度无效');
+    const seed = bytes[3];
+    const plain = new Uint8Array(bytes.length - 4);
+    for (let i = 0; i < plain.length; i++) {
+      plain[i] = (bytes[i + 4] + seed - MIGU_KEY[i % MIGU_KEY.length]) & 0xFF;
+    }
+    bytes = plain;
+  }
+  return JSON.parse(coda.codec.utf8.decode(bytes));
+}
 
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
@@ -115,6 +131,13 @@ function activate(coda) {
       headers: baseHeaders(o.headers),
       timeout: o.timeout || 8000,
     });
+    if (typeof res.bytes === 'function') {
+      const rawBytes = await res.bytes();
+      const signature = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('signature')
+        : '';
+      return decodeMiguJson(coda, rawBytes, signature);
+    }
     return await res.json();
   }
 
@@ -536,6 +559,34 @@ function activate(coda) {
               };
               if (!hit.isTrial) return hit;
               if (!trialFallback) trialFallback = hit;
+            } catch (_e) {}
+          }
+          // 官方 listenSong.do 作为最后兜底：只探测到可用重定向/音频响应才交给宿主播放。
+          for (let i = 0; i < candidates.length; i++) {
+            const c = candidates[i];
+            const fallbackUrl = 'https://app.pd.nf.migu.cn/MIGUM3.0/v1.0/content/sub/listenSong.do?channel=mx'
+              + '&copyrightId=' + encodeURIComponent(copyrightId)
+              + '&contentId=' + encodeURIComponent(contentId)
+              + '&toneFlag=' + encodeURIComponent(c.toneFlag)
+              + '&resourceType=' + encodeURIComponent(c.resourceType)
+              + '&userId=15548614588710179085069&netType=00';
+            try {
+              const probe = await coda.net.fetch(fallbackUrl, {
+                method: 'HEAD',
+                redirect: 'manual',
+                cookies: false,
+                headers: baseHeaders(extraHeaders),
+                timeout: 4500,
+              });
+              if (probe && probe.status >= 200 && probe.status < 400) {
+                return {
+                  url: fallbackUrl,
+                  quality: c.quality,
+                  bitrate: c.bitrate,
+                  isTrial: false,
+                  resolvedBy: '咪咕音乐',
+                };
+              }
             } catch (_e) {}
           }
           if (trialFallback) return trialFallback;
