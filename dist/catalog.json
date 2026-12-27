@@ -1,14 +1,14 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798361656645,
+  "updatedAt": 1798364184756,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.3.0",
+      "version": "1.3.1",
       "author": "Community Contributors",
       "description": "Apple Music 官方试听预览、资料库、歌词与评论；部署 Hub 后可启用会员整曲解码。",
       "brandColor": "#FA2D48",
@@ -22,7 +22,7 @@
       "order": 5,
       "overseas": true,
       "authBadges": [
-        "网页会话凭据",
+        "应用内官方登录",
         "iCloud 资料库"
       ],
       "capabilities": [
@@ -91,8 +91,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "ed2c431a5b24b803d6d893d5b417b7c214f1a5c7f515f5f30edda6eebf0650cf",
-      "sizeBytes": 21270
+      "sha256": "81b7278548b9f800110fc7041e6a71b4670c5d5cdb6b8daaba7d2c1ec831cd70",
+      "sizeBytes": 21382
     },
     {
       "id": "netease",

@@ -147,7 +147,13 @@ async function testPlugin() {
   const playback = caps['playback.audio@1'];
   const auth = caps['auth@1'];
   assert.equal(auth.webLoginAuthorizeUrl, null);
+  assert.equal(auth.webLoginCookie.loginUrl, 'https://music.apple.com/cn/login');
+  assert.equal(auth.webLoginCookie.cookieUrl, 'https://music.apple.com/');
+  assert.deepEqual(Array.from(auth.webLoginCookie.cookieNames), ['media-user-token']);
+  assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://idmsa.apple.com'));
+  assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://appleid.apple.com'));
   assert.match(auth.webLoginTokenLabel, /media-user-token/);
+  assert.match(auth.webLoginHint, /隔离窗口|自动读取/);
   assert.doesNotMatch(auth.webLoginHint, /F12|控制台|开发者工具|脚本/i);
   assert.match(auth.webLoginUrl, /^https:\/\/music\.apple\.com\//);
   assert.throws(() => auth.restoreSession({ cookie: 'musickit-v1:' + rawToken(vipToken) }), /缺少有效授权/);

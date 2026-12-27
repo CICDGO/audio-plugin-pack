@@ -574,9 +574,22 @@ function activate(coda) {
       'auth@1': {
         webLoginUrl: APPLE_OFFICIAL_LOGIN_URL,
         webLoginAuthorizeUrl: null,
+        webLoginCookie: {
+          loginUrl: APPLE_OFFICIAL_LOGIN_URL,
+          cookieUrl: 'https://music.apple.com/',
+          cookieNames: ['media-user-token'],
+          allowedOrigins: [
+            'https://music.apple.com',
+            'https://beta.music.apple.com',
+            'https://itunes.apple.com',
+            'https://idmsa.apple.com',
+            'https://authorize.music.apple.com',
+            'https://appleid.apple.com',
+          ],
+        },
         loginButtonLabel: '登录 Apple Music',
         webLoginTitle: 'Apple Music',
-        webLoginHint: '请先在 Apple Music 官网登录有有效订阅的账号，再粘贴已有网页会话中的 media-user-token 凭据。会员整曲需要有效订阅。请勿输入 Apple 账号密码。',
+        webLoginHint: '在隔离窗口中登录 Apple Music 官方账号，登录成功后自动读取 media-user-token 并绑定。会员整曲需要有效订阅。',
         webLoginTokenLabel: 'Apple Music 网页凭据（media-user-token）',
         async validate(creds) {
           await verifyProfile((creds && creds.cookie) || savedCookie);

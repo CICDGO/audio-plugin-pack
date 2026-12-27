@@ -83,7 +83,7 @@ npm start
 
 ### 登录与使用
 
-启用整曲解码后，插件默认使用 `media-user-token` 网页会话凭据：在客户端点 Apple Music 登录入口打开官方 `music.apple.com` 登录页，登录有有效订阅的账号后，从浏览器 Cookie 中复制 `media-user-token`，粘贴到客户端的「Apple Music 网页凭据」输入框。插件不会收集 Apple 账号密码，Hub 也不会把该令牌写入日志或磁盘。
+启用整曲解码后，插件使用 `media-user-token` 网页会话凭据。支持 `webLoginCookie` 声明的宿主（当前 Coda-Omni Windows NativeLab）会在隔离 WebView2 中打开 Apple 官方登录页，用户登录后仅读取声明的 `media-user-token` 并交给插件校验，不需要手动复制 Cookie；尚未实现该协议的客户端仍会显示手动粘贴入口作为回退。插件不会收集 Apple 账号密码，Hub 也不会把该令牌写入日志或磁盘。
 
 选择「会员整曲 AAC 256K」后，Hub 异步开始解码并立即返回短期播放地址；客户端的音频请求会等待解码完成后按 Range 读取。播放地址默认 30 分钟过期，令牌只存在于内存任务中，过期后自动删除临时文件。
 
