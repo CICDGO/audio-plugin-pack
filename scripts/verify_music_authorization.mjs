@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { configureMusicPlugin, musicAuthOrigin } from './build_plugins.mjs';
+import { bundleMusicPlugin, configureMusicPlugin, musicAuthOrigin } from './build_plugins.mjs';
 import { createMusicAuthorization } from '../server/music_authorization.mjs';
 
 const origin = 'https://auth.example.test';
@@ -16,6 +16,8 @@ const userToken = 'test-authorization+only/123=';
 const credential = 'musickit-v1:' + userToken;
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url));
 const files = ['main.js', 'plugin.json'].map((name) => ({ name, data: read('plugins/itunes/' + name) }));
+
+files[0].data = bundleMusicPlugin(files[0].data, read('plugins/itunes/catalog.js'));
 
 function plugin(code, fetch) {
   let auth;
@@ -189,3 +191,70 @@ await assert.rejects(auth.validate({ cookie: credential }));
 auth.logout();
 assert.equal((await caps['library@1'].getUserPlaylists()).length, 0);
 console.log('[OK] MusicKit 授权页、临时开发者签名、客户端回调、插件校验与歌单同步离线验证通过');
+
+// 搜索、资料库和试听均在实际插件沙盒中调用，账号区域变化后不能沿用旧目录。
+async function verifySubscriptionPlayer() {
+  const manifest = JSON.parse(files[1].data);
+  const player = manifest.sources[0].profile.playback.webPlayer;
+  assert.ok(manifest.permissions.includes('ui.web'));
+  for (const address of [player.embedOrigin, player.openOrigin]) {
+    assert.ok(manifest.hosts.includes(new URL(address).hostname));
+  }
+  const previewUrl = 'https://audio-ssl.itunes.apple.com/test.m4a';
+  let region = 'jp';
+  let profiles = 0;
+  const response = (body) => ({ ok: true, json: async () => body });
+  const runtime = plugin(files[0].data, async (url, opts) => {
+    assert.equal(opts.cookies, false);
+    const target = new URL(url);
+    if (target.origin === origin) return response(page.config);
+    if (target.hostname === 'itunes.apple.com') {
+      assert.equal(opts.headers, undefined);
+      assert.equal(target.searchParams.get('country'), 'HK');
+      return response({ results: [{ trackId: 12, collectionId: 34, trackName: '公开曲目', previewUrl }] });
+    }
+    assert.equal(target.hostname, 'api.music.apple.com');
+    if (target.pathname === '/v1/me/storefront') {
+      profiles++;
+      return response({ data: [{ id: region }] });
+    }
+    if (target.pathname === '/v1/me/library/songs') {
+      return response({ data: [
+        { id: 'i.private', attributes: { name: '资料库曲目', playParams: { catalogId: '12' } } },
+        { id: 'i.local', attributes: { name: '私人上传' } },
+      ] });
+    }
+    assert.equal(target.pathname, '/v1/catalog/' + region + '/search');
+    return response({ results: { songs: { data: [{
+      id: '12', type: 'songs', attributes: {
+        name: '无试听曲目', url: 'https://music.apple.com/' + region + '/album/test/34?i=12&tracking=discard',
+      },
+    }] } } });
+  });
+  const search = async () => (await runtime['search@1'].searchSongs('曲目', 5)).items[0];
+  const login = runtime['auth@1'];
+  const guest = await search();
+  assert.equal(guest.data.webPlayerPath, '/cn/album/34?i=12');
+  const trial = await runtime['playback.audio@1'].getAudioSource(guest);
+  assert.equal(trial.url, previewUrl);
+  assert.equal(trial.isTrial, true);
+  login.restoreSession({ cookie: credential });
+  const [song, library] = await Promise.all([search(), runtime['library@1'].getLikedSongs()]);
+  assert.equal(profiles, 1);
+  assert.equal(song.data.webPlayerPath, '/jp/album/34?i=12');
+  assert.equal(song.data.previewUrl, '');
+  assert.equal(library[0].data.webPlayerPath, '/jp/song/12');
+  assert.equal(library[1].data.webPlayerPath, undefined);
+  assert.equal((await runtime['playback.audio@1'].getAudioSource(library[1])).reason, 'unavailable');
+  assert.ok(!JSON.stringify([song, library]).includes(userToken));
+  assert.equal((await runtime['playback.audio@1'].getAudioSource(guest)).isTrial, true);
+  region = 'us';
+  login.restoreSession({ cookie: credential + '2' });
+  assert.equal((await search()).data.webPlayerPath, '/us/album/34?i=12');
+  assert.equal(profiles, 2);
+  login.logout();
+  assert.equal((await search()).data.webPlayerPath, '/cn/album/34?i=12');
+}
+
+await verifySubscriptionPlayer();
+console.log('[OK] 订阅播放入口、目录区域、账号切换、无试听曲目和私人上传隔离验证通过');

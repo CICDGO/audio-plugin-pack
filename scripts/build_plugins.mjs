@@ -23,6 +23,11 @@ export function musicAuthOrigin(raw = process.env.MUSICKIT_AUTH_ORIGIN) {
   return url.origin;
 }
 
+// 宿主只执行单个入口，构建和沙盒验证共用同一份目录转换逻辑。
+export function bundleMusicPlugin(main, catalog) {
+  return Buffer.concat([catalog, Buffer.from('\n'), main]);
+}
+
 export function configureMusicPlugin(files, origin = musicAuthOrigin()) {
   if (!origin) return;
   const main = files.find((file) => file.name === 'main.js');
@@ -180,7 +185,13 @@ export function buildAllPlugins(baseUrlOverride = '') {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const id = String(manifest.id || folder);
     const files = walkFiles(pluginDir);
-    if (id === 'itunes') configureMusicPlugin(files);
+    if (id === 'itunes') {
+      const main = files.find((file) => file.name === 'main.js');
+      const catalogIndex = files.findIndex((file) => file.name === 'catalog.js');
+      if (catalogIndex < 0) throw new Error('缺少曲目目录模块');
+      main.data = bundleMusicPlugin(main.data, files.splice(catalogIndex, 1)[0].data);
+      configureMusicPlugin(files);
+    }
     const zipBuf = buildZipBuffer(files);
     const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
 

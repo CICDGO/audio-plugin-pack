@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798264442908,
+  "updatedAt": 1798352104008,
   "plugins": [
     {
       "id": "itunes",
@@ -10,7 +10,7 @@
       "shortName": "Apple",
       "version": "1.2.2",
       "author": "Community Contributors",
-      "description": "Apple 官方榜单、精选歌单与高清封面；支持配置 MusicKit 授权后同步资料库",
+      "description": "Web 端支持通过官方播放器收听订阅曲目，其他音频接口提供试听。可配置 MusicKit 同步资料库。",
       "brandColor": "#FA2D48",
       "palette": [
         "#FA2D48",
@@ -42,9 +42,8 @@
           {
             "id": "higher",
             "label": "官方试听预览",
-            "detail": "256 kbps AAC · 30s 预览",
+            "detail": "AAC 试听 · 会员整曲请使用官方播放器",
             "badge": "预览",
-            "bitrateKbps": 256,
             "requiresVip": false,
             "selectable": true
           }
@@ -55,7 +54,11 @@
           "formats": [
             "m4a",
             "aac"
-          ]
+          ],
+          "webPlayer": {
+            "embedOrigin": "https://embed.music.apple.com",
+            "openOrigin": "https://music.apple.com"
+          }
         },
         "lyrics": {
           "formats": [
@@ -88,8 +91,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "3771bf0941f4ab192a78358eea5ad6fd6d7fa50737a8b515da3d68ec7fceeff7",
-      "sizeBytes": 19708
+      "sha256": "05f28be6fcad8d2e8b1dffb4613ac6d0dcb77752d5ef784f05c59d58c2404bf4",
+      "sizeBytes": 20782
     },
     {
       "id": "netease",

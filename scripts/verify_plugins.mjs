@@ -1,5 +1,6 @@
 // 社区音乐扩展全自动校验与功能对标检测器（零外部依赖）：静态清单/白名单审计 + 沙盒能力契约 + 实网冒烟 + 可选登录态歌单校验。
 
+import { bundleMusicPlugin } from './build_plugins.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -229,7 +230,10 @@ function createSandboxRuntime(manifest) {
 
 function loadPluginInSandbox(pluginDir, manifest, clock = Date) {
   const mainPath = path.join(pluginDir, manifest.main || 'main.js');
-  const code = fs.readFileSync(mainPath, 'utf8');
+  const main = fs.readFileSync(mainPath);
+  const code = (manifest.id === 'itunes'
+    ? bundleMusicPlugin(main, fs.readFileSync(path.join(pluginDir, 'catalog.js')))
+    : main).toString('utf8');
   const mod = { exports: {} };
   const ctx = vm.createContext({
     module: mod,

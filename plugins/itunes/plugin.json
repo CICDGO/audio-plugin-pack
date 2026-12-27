@@ -7,16 +7,17 @@
   },
   "version": "1.2.2",
   "author": "Community Contributors",
-  "description": "Apple 官方榜单、精选歌单与高清封面；支持配置 MusicKit 授权后同步资料库",
+  "description": "Web 端支持通过官方播放器收听订阅曲目，其他音频接口提供试听。可配置 MusicKit 同步资料库。",
   "brandColor": "#FA2D48",
   "order": 5,
   "overseas": true,
   "authBadges": ["MusicKit 可配置", "iCloud 资料库"],
   "main": "main.js",
   "assets": "assets",
-  "permissions": ["net", "storage", "secrets"],
+  "permissions": ["net", "storage", "secrets", "ui.web"],
   "hosts": [
     "music.apple.com",
+    "embed.music.apple.com",
     "amp-api.music.apple.com",
     "api.music.apple.com",
     "itunes.apple.com",
@@ -53,9 +54,17 @@
         "defaultQuality": "higher",
         "supportsQualitySwitch": false,
         "qualities": [
-          { "id": "higher", "label": "官方试听预览", "detail": "256 kbps AAC · 30s 预览", "badge": "预览", "bitrateKbps": 256, "requiresVip": false, "selectable": true }
+          { "id": "higher", "label": "官方试听预览", "detail": "AAC 试听 · 会员整曲请使用官方播放器", "badge": "预览", "requiresVip": false, "selectable": true }
         ],
-        "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["m4a", "aac"] },
+        "playback": {
+          "strictSourceOnly": true,
+          "mayReturnTrial": true,
+          "formats": ["m4a", "aac"],
+          "webPlayer": {
+            "embedOrigin": "https://embed.music.apple.com",
+            "openOrigin": "https://music.apple.com"
+          }
+        },
         "lyrics": { "formats": ["ttml"], "supportsTranslation": true, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": false },
         "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["Apple Music 榜单", "精选歌单", "iCloud 资料库"] }
       }
