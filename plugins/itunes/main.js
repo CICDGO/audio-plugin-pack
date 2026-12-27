@@ -27,126 +27,33 @@ function extractMediaUserToken(raw) {
   return '';
 }
 
-function upgradeArtwork(raw) {
-  return String(raw || '').replace('100x100bb', '600x600bb').replace('100x100-', '600x600-');
-}
-
-function formatAmpArtwork(attr) {
-  const raw = String((attr && attr.artwork && attr.artwork.url) || '');
-  return raw ? raw.replace('{w}', '600').replace('{h}', '600').replace('{f}', 'jpg').replace('{c}', 'bb') : '';
-}
-
-function parseDateMs(raw) {
-  if (raw === undefined || raw === null || raw === '') return undefined;
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw <= 0) return undefined;
-    return raw > 1e12 ? Math.trunc(raw) : Math.trunc(raw * 1000);
-  }
-  const parsed = Date.parse(String(raw));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-function parseAmpSong(item) {
-  if (!item || !item.id || !item.attributes) return null;
-  const attr = item.attributes;
-  const title = String(attr.name || '').trim();
-  if (!title) return null;
-  const catalogId = String((attr.playParams && (attr.playParams.catalogId || attr.playParams.id)) || item.id);
-  const preview = Array.isArray(attr.previews) && attr.previews[0] ? String(attr.previews[0].url || '') : '';
-  const likedAt = parseDateMs(attr.dateAdded);
-  const track = {
-    id: catalogId,
-    sourceId: 'itunes',
-    sourceName: 'Apple Music',
-    title,
-    artists: [String(attr.artistName || 'Apple Music')],
-    album: { name: String(attr.albumName || '') },
-    albumName: String(attr.albumName || ''),
-    durationMs: Number(attr.durationInMillis || 0) || 0,
-    coverUrl: formatAmpArtwork(attr),
-    data: { previewUrl: preview, appleCatalogId: catalogId },
-  };
-  if (likedAt !== undefined) track.likedAt = likedAt;
-  return track;
-}
-
-function parseAmpPlaylist(item, isLibrary) {
-  if (!item || !item.id || !item.attributes) return null;
-  const attr = item.attributes;
-  const name = String(attr.name || '').trim();
-  if (!name) return null;
-  const canEdit = attr.canEdit !== false;
-  const isSubscribed = Boolean(isLibrary) && !canEdit;
-  return {
-    id: String(item.id),
-    sourceId: 'itunes',
-    sourceName: 'Apple Music',
-    name,
-    title: name,
-    coverUrl: formatAmpArtwork(attr),
-    creator: String(attr.curatorName || (isLibrary ? '我的资料库' : 'Apple Music')),
-    description: String((attr.description && (attr.description.standard || attr.description.short)) || ''),
-    isPersonalized: Boolean(isLibrary),
-    groupId: isSubscribed ? 'itunes:subscribed' : 'itunes:created',
-    groupName: isSubscribed ? '收藏的歌单' : '创建的歌单',
-    groupOrder: isSubscribed ? 20 : 10,
-    isSubscribed,
-  };
-}
-
-function parseAmpAlbum(item) {
-  if (!item || !item.id || !item.attributes) return null;
-  const attr = item.attributes;
-  const name = String(attr.name || '').trim();
-  if (!name) return null;
-  const artist = String(attr.artistName || 'Apple Music');
-  return {
-    id: String(item.id),
-    sourceId: 'itunes',
-    sourceName: 'Apple Music',
-    title: name,
-    name,
-    artistName: artist,
-    artists: [artist],
-    coverUrl: formatAmpArtwork(attr),
-    publishDate: String(attr.releaseDate || ''),
-    trackCount: Number(attr.trackCount || 0) || 0,
-  };
-}
-
-function parseItunesItem(item) {
-  if (!item || !item.trackId || !item.trackName) return null;
-  return {
-    id: String(item.trackId),
-    sourceId: 'itunes',
-    sourceName: 'Apple Music',
-    title: String(item.trackName).trim(),
-    artistId: item.artistId ? String(item.artistId) : '',
-    artists: [String(item.artistName || 'Apple Music')],
-    album: { id: item.collectionId ? String(item.collectionId) : '', name: String(item.collectionName || '') },
-    albumId: item.collectionId ? String(item.collectionId) : '',
-    albumName: String(item.collectionName || ''),
-    durationMs: Number(item.trackTimeMillis || 0) || 0,
-    coverUrl: upgradeArtwork(item.artworkUrl100 || ''),
-    data: { previewUrl: String(item.previewUrl || '') },
-  };
-}
-
-function summarizeGroups(playlists) {
-  const map = {};
-  for (let i = 0; i < playlists.length; i++) {
-    const pl = playlists[i];
-    const gid = pl.groupId || 'itunes:created';
-    if (!map[gid]) {
-      map[gid] = { id: gid, name: pl.groupName || '个人歌单', sourceId: 'itunes', sourceName: 'Apple Music', order: Number(pl.groupOrder || 10), count: 0 };
-    }
-    map[gid].count += 1;
-  }
-  return Object.values(map).sort((a, b) => a.order - b.order);
-}
-
 function activate(coda) {
   let savedCookie = '';
+  let accountRegion = '';
+  let pendingRegion = null;
+
+  async function storefront() {
+    if (!savedCookie) return 'cn';
+    if (accountRegion) return accountRegion;
+    const session = savedCookie;
+    if (!pendingRegion) {
+      pendingRegion = verifyProfile(session).then(({ profile }) => {
+        if (session === savedCookie) accountRegion = profile.storefront;
+      }).catch(() => {}).finally(() => {
+        if (session === savedCookie) pendingRegion = null;
+      });
+    }
+    await pendingRegion;
+    return accountRegion || 'cn';
+  }
+
+  function setSession(value) {
+    if (savedCookie === value) return;
+    savedCookie = value;
+    accountRegion = '';
+    pendingRegion = null;
+  }
+
   let cachedDevToken = '';
   let cachedAt = 0;
   let pendingDevToken = null;
@@ -186,10 +93,6 @@ function activate(coda) {
     if (method === 'GET') return res.json();
     if (res.status === 204) return null;
     return typeof res.json === 'function' ? res.json().catch(() => null) : null;
-  }
-
-  async function musicKitGet(path, userToken, retry) {
-    return musicKitRequest('GET', path, userToken, undefined, retry);
   }
 
   async function getDevToken(forceRefresh) {
@@ -292,8 +195,8 @@ function activate(coda) {
     if (!mt) throw new Error('缺少有效的 Apple Music 授权');
     const data = await ampGet('/v1/me/storefront?l=zh-Hans-CN', mt);
     const sf = data && Array.isArray(data.data) ? data.data[0] : null;
-    if (!sf || !sf.id) throw new Error('无法确认 Apple Music 账号区域，请重新授权');
-    const sfId = String(sf.id || 'cn').toUpperCase();
+    if (!sf || typeof sf.id !== 'string' || !/^[a-z]{2}$/i.test(sf.id)) throw new Error('无法确认 Apple Music 账号区域，请重新授权');
+    const sfId = sf.id.toUpperCase();
     const sfName = String((sf.attributes && sf.attributes.name) || 'Apple Music');
     return {
       profile: { nickname: 'Apple Music (' + sfName + ')', storefront: sfId.toLowerCase() },
@@ -301,26 +204,32 @@ function activate(coda) {
     };
   }
 
+  // iTunes 公开搜索在大陆目录可能返回空列表，目录查询和播放器地区分开处理。
+  function publicCountry(region) {
+    return region === 'cn' ? 'HK' : region.toUpperCase();
+  }
+
   const source = {
     id: 'itunes',
     capabilities: {
       'recommendations@1': {
         async getRecommendations() {
+          const region = await storefront();
           const mt = extractMediaUserToken(savedCookie);
           const [recentRes, recsRes, chartsRes] = await Promise.all([
             mt ? ampGet('/v1/me/recent/played/tracks?limit=16&l=zh-Hans-CN', mt).catch(() => null) : Promise.resolve(null),
             mt ? ampGet('/v1/me/recommendations?limit=8&l=zh-Hans-CN', mt).catch(() => null) : Promise.resolve(null),
-            ampGet('/v1/catalog/cn/charts?types=songs,playlists,albums&limit=18&l=zh-Hans-CN', mt || undefined).catch(() => null),
+            ampGet('/v1/catalog/' + region + '/charts?types=songs,playlists,albums&limit=18&l=zh-Hans-CN', mt || undefined).catch(() => null),
           ]);
-          let songs = ((recentRes && recentRes.data) || []).map(parseAmpSong).filter(Boolean);
+          let songs = ((recentRes && recentRes.data) || []).map((item) => parseAmpSong(item, region)).filter(Boolean);
           if (songs.length === 0) {
             const chartSongs = chartsRes && chartsRes.results && chartsRes.results.songs && chartsRes.results.songs[0] && chartsRes.results.songs[0].data;
-            songs = (chartSongs || []).map(parseAmpSong).filter(Boolean);
+            songs = (chartSongs || []).map((item) => parseAmpSong(item, region)).filter(Boolean);
           }
           if (songs.length === 0) {
             try {
-              const r = await coda.net.fetch('https://itunes.apple.com/search?term=%E5%91%A8%E6%9D%B0%E4%BC%A6+%E6%9E%97%E4%BF%8A%E6%9D%B0+%E9%82%93%E7%B4%AB%E6%A3%8B&country=HK&lang=zh_cn&media=music&entity=song&limit=16', { cookies: false, timeout: 9000 });
-              songs = (((await r.json()).results) || []).map(parseItunesItem).filter(Boolean);
+              const r = await coda.net.fetch('https://itunes.apple.com/search?term=%E5%91%A8%E6%9D%B0%E4%BC%A6+%E6%9E%97%E4%BF%8A%E6%9D%B0+%E9%82%93%E7%B4%AB%E6%A3%8B&country=' + publicCountry(region) + '&lang=zh_cn&media=music&entity=song&limit=16', { cookies: false, timeout: 9000 });
+              songs = (((await r.json()).results) || []).map((item) => parseItunesItem(item, region)).filter(Boolean);
             } catch (_e) {}
           }
           const playlists = [];
@@ -353,17 +262,32 @@ function activate(coda) {
       },
       'search@1': {
         async searchSongs(keyword, limit) {
+          const region = await storefront();
           const lim = Math.min(Math.max(Number(limit) || 20, 1), 25);
-          const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(String(keyword || '')) + '&country=HK&lang=zh_cn&media=music&entity=song&limit=' + lim, { cookies: false, timeout: 9000 });
-          const items = (((await res.json()).results) || []).map(parseItunesItem).filter(Boolean);
+          const query = encodeURIComponent(String(keyword || '').trim());
+          if (accountRegion) {
+            const path = '/v1/catalog/' + region + '/search?types=songs&term=' + query + '&limit=' + lim;
+            const result = await ampGet(path, extractMediaUserToken(savedCookie)).catch(() => null);
+            const songs = result && result.results && result.results.songs;
+            if (songs && Array.isArray(songs.data)) {
+              const items = songs.data.map((item) => parseAmpSong(item, region)).filter(Boolean);
+              if (items.length) return { items, total: items.length, hasMore: Boolean(songs.next) };
+            }
+          }
+          const url = 'https://itunes.apple.com/search?term=' + query + '&country=' + publicCountry(region);
+          const res = await coda.net.fetch(url + '&lang=zh_cn&media=music&entity=song&limit=' + lim, {
+            cookies: false, timeout: 9000,
+          });
+          const items = (((await res.json()).results) || []).map((item) => parseItunesItem(item, region)).filter(Boolean);
           return { items, total: items.length, hasMore: false };
         },
         async searchArtists(keyword, limit) {
+          const region = await storefront();
           const lim = Math.min(Math.max(Number(limit) || 12, 1), 20);
           const q = String(keyword || '').trim();
           if (!q) return { items: [], total: 0, hasMore: false };
           try {
-            const amp = await ampGet('/v1/catalog/hk/search?term=' + encodeURIComponent(q) + '&types=artists&limit=' + lim + '&l=zh-Hans-CN');
+            const amp = await ampGet('/v1/catalog/' + region + '/search?term=' + encodeURIComponent(q) + '&types=artists&limit=' + lim + '&l=zh-Hans-CN');
             const arr = (amp && amp.results && amp.results.artists && amp.results.artists.data) || [];
             const mapped = arr.map((row) => {
               const attr = row && row.attributes;
@@ -382,7 +306,7 @@ function activate(coda) {
               return { items: ordered, total: ordered.length, hasMore: false };
             }
           } catch (_e) {}
-          const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&country=HK&lang=zh_cn&media=music&entity=musicArtist&limit=' + lim, { cookies: false, timeout: 9000 });
+          const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&country=' + publicCountry(region) + '&lang=zh_cn&media=music&entity=musicArtist&limit=' + lim, { cookies: false, timeout: 9000 });
           const items = (((await res.json()).results) || []).map((row) => {
             if (!row.artistId || !row.artistName) return null;
             return {
@@ -393,8 +317,9 @@ function activate(coda) {
           return { items, total: items.length, hasMore: false };
         },
         async searchAlbums(keyword, limit) {
+          const region = await storefront();
           const lim = Math.min(Math.max(Number(limit) || 15, 1), 20);
-          const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(String(keyword || '')) + '&country=HK&lang=zh_cn&media=music&entity=album&limit=' + lim, { cookies: false, timeout: 9000 });
+          const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(String(keyword || '')) + '&country=' + publicCountry(region) + '&lang=zh_cn&media=music&entity=album&limit=' + lim, { cookies: false, timeout: 9000 });
           const items = (((await res.json()).results) || []).map((row) => {
             if (!row.collectionId || !row.collectionName) return null;
             const artist = String(row.artistName || 'Apple Music');
@@ -412,17 +337,18 @@ function activate(coda) {
       },
       'catalog@1': {
         async getPlaylistDetail(entity) {
+          const region = await storefront();
           const pid = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
           if (!pid) return null;
           const mt = extractMediaUserToken(savedCookie);
           const path = pid.startsWith('p.')
             ? '/v1/me/library/playlists/' + encodeURIComponent(pid) + '?include=tracks&l=zh-Hans-CN'
-            : '/v1/catalog/cn/playlists/' + encodeURIComponent(pid) + '?include=tracks&l=zh-Hans-CN';
+            : '/v1/catalog/' + region + '/playlists/' + encodeURIComponent(pid) + '?include=tracks&l=zh-Hans-CN';
           const data = await ampGet(path, mt || undefined).catch(() => null);
           const pl = data && Array.isArray(data.data) ? data.data[0] : null;
           if (!pl) return null;
           const attr = pl.attributes || {};
-          const tracks = (((pl.relationships && pl.relationships.tracks && pl.relationships.tracks.data) || [])).map(parseAmpSong).filter(Boolean);
+          const tracks = (((pl.relationships && pl.relationships.tracks && pl.relationships.tracks.data) || [])).map((item) => parseAmpSong(item, region)).filter(Boolean);
           const name = String(attr.name || 'Apple Music 歌单');
           return {
             id: pid, sourceId: 'itunes', sourceName: 'Apple Music', name, title: name,
@@ -432,20 +358,21 @@ function activate(coda) {
           };
         },
         async getArtistDetail(entity) {
+          const region = await storefront();
           let artistId = String((entity && entity.id) || '').trim();
           const fallbackName = String((entity && entity.name) || '').trim();
           if (!/^\d+$/.test(artistId)) {
             const q = fallbackName || artistId;
             if (!q) return null;
-            const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&country=HK&lang=zh_cn&media=music&entity=musicArtist&limit=5', { cookies: false, timeout: 9000 });
+            const res = await coda.net.fetch('https://itunes.apple.com/search?term=' + encodeURIComponent(q) + '&country=' + publicCountry(region) + '&lang=zh_cn&media=music&entity=musicArtist&limit=5', { cookies: false, timeout: 9000 });
             const first = (((await res.json()).results) || [])[0];
             if (!first || !first.artistId) return null;
             artistId = String(first.artistId);
           }
           const [ampAr, alRes, songRes] = await Promise.all([
-            ampGet('/v1/catalog/hk/artists/' + artistId + '?l=zh-Hans-CN').catch(() => null),
-            coda.net.fetch('https://itunes.apple.com/lookup?id=' + artistId + '&entity=album&country=HK&lang=zh_cn&limit=20', { cookies: false, timeout: 9000 }).then((r) => r.json()).catch(() => null),
-            coda.net.fetch('https://itunes.apple.com/lookup?id=' + artistId + '&entity=song&country=HK&lang=zh_cn&limit=30', { cookies: false, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+            ampGet('/v1/catalog/' + region + '/artists/' + artistId + '?l=zh-Hans-CN').catch(() => null),
+            coda.net.fetch('https://itunes.apple.com/lookup?id=' + artistId + '&entity=album&country=' + publicCountry(region) + '&lang=zh_cn&limit=20', { cookies: false, timeout: 9000 }).then((r) => r.json()).catch(() => null),
+            coda.net.fetch('https://itunes.apple.com/lookup?id=' + artistId + '&entity=song&country=' + publicCountry(region) + '&lang=zh_cn&limit=30', { cookies: false, timeout: 9000 }).then((r) => r.json()).catch(() => null),
           ]);
           const ampAttr = ampAr && Array.isArray(ampAr.data) && ampAr.data[0] ? ampAr.data[0].attributes : null;
           const arRow = ((alRes && alRes.results) || []).find((r) => r.wrapperType === 'artist') || {};
@@ -459,7 +386,7 @@ function activate(coda) {
             publishDate: String(row.releaseDate || '').slice(0, 10),
             trackCount: Number(row.trackCount || 0) || 0,
           }));
-          const hotSongs = ((songRes && songRes.results) || []).filter((r) => r.wrapperType === 'track').map(parseItunesItem).filter(Boolean);
+          const hotSongs = ((songRes && songRes.results) || []).filter((r) => r.wrapperType === 'track').map((item) => parseItunesItem(item, region)).filter(Boolean);
           const portrait = formatAmpArtwork(ampAttr);
           const cover = portrait || (albums[0] && albums[0].coverUrl) || (hotSongs[0] && hotSongs[0].coverUrl) || '';
           return {
@@ -471,6 +398,7 @@ function activate(coda) {
           };
         },
         async getAlbumDetail(entity) {
+          const region = await storefront();
           const id = (typeof entity === 'string' ? entity : String((entity && entity.id) || '')).trim();
           if (!id || !/^\d+$/.test(id)) return null;
           function buildItunesAlbum(results) {
@@ -479,7 +407,7 @@ function activate(coda) {
             const title = String(col.collectionName).trim();
             const artist = String(col.artistName || 'Apple Music');
             const cover = upgradeArtwork(col.artworkUrl100 || '');
-            const songs = results.slice(1).filter((r) => r.wrapperType === 'track').map(parseItunesItem).filter(Boolean);
+            const songs = results.slice(1).filter((r) => r.wrapperType === 'track').map((item) => parseItunesItem(item, region)).filter(Boolean);
             return {
               id, sourceId: 'itunes', sourceName: 'Apple Music', title, name: title, coverUrl: cover,
               artistId: col.artistId ? String(col.artistId) : '', artistName: artist, artists: [artist],
@@ -499,7 +427,7 @@ function activate(coda) {
             const description = String((attr.editorialNotes && (attr.editorialNotes.standard || attr.editorialNotes.short)) || '').trim();
             const rawTracks = (alb.relationships && alb.relationships.tracks && Array.isArray(alb.relationships.tracks.data)) ? alb.relationships.tracks.data : [];
             const songs = rawTracks.map((row) => {
-              const s = parseAmpSong(row);
+              const s = parseAmpSong(row, region, id);
               if (!s) return null;
               if (!s.coverUrl && cover) s.coverUrl = cover;
               if (!s.albumId) { s.albumId = id; s.album = { id, name: s.albumName || title }; }
@@ -515,48 +443,48 @@ function activate(coda) {
               album: { id, title, coverUrl: cover, description }, songs, tracks: songs,
             };
           }
-          let hkFallback = null;
-          try {
-            const res = await coda.net.fetch('https://itunes.apple.com/lookup?id=' + id + '&entity=song&country=HK&lang=zh_cn', { cookies: false, timeout: 9000 });
-            const hk = buildItunesAlbum(((await res.json()).results) || []);
-            if (hk && hk.songs.length > 0) return hk;
-            hkFallback = hk;
-          } catch (_e) {}
-          // 推荐榜单来自 CN 区域，HK lookup 为空或无曲目时依次回退 AMP CN/HK 与 iTunes CN。
           const mt = extractMediaUserToken(savedCookie);
-          for (const storefront of ['cn', 'hk']) {
-            const ampData = await ampGet('/v1/catalog/' + storefront + '/albums/' + encodeURIComponent(id) + '?l=zh-Hans-CN', mt || undefined).catch(() => null);
-            const parsed = buildAmpAlbum(ampData);
-            if (parsed && parsed.songs.length > 0) return parsed;
-            if (parsed && !hkFallback) hkFallback = parsed;
+          async function lookup(country) {
+            const url = 'https://itunes.apple.com/lookup?id=' + id + '&entity=song&country=' + country.toUpperCase();
+            const res = await coda.net.fetch(url + '&lang=zh_cn', { cookies: false, timeout: 9000 });
+            return buildItunesAlbum(((await res.json()).results) || []);
           }
-          try {
-            const cnRes = await coda.net.fetch('https://itunes.apple.com/lookup?id=' + id + '&entity=song&country=CN&lang=zh_cn', { cookies: false, timeout: 9000 });
-            const cn = buildItunesAlbum(((await cnRes.json()).results) || []);
-            if (cn && (cn.songs.length > 0 || !hkFallback)) return cn;
-          } catch (_e) {}
-          return hkFallback;
+          let fallback = await lookup(publicCountry(region)).catch(() => null);
+          if (fallback && fallback.songs.length) return fallback;
+          // 登录用户优先匹配账号所在区，游客保留原有的港区与中国大陆目录回退。
+          for (const country of accountRegion ? [region] : ['cn', 'hk']) {
+            const path = '/v1/catalog/' + country + '/albums/' + id + '?l=zh-Hans-CN';
+            const album = buildAmpAlbum(await ampGet(path, mt || undefined).catch(() => null));
+            if (album && album.songs.length) return album;
+            if (!fallback) fallback = album;
+          }
+          if (accountRegion && region !== 'cn') return fallback;
+          const cn = await lookup('cn').catch(() => null);
+          return cn && (cn.songs.length || !fallback) ? cn : fallback;
         },
       },
       'playback.audio@1': {
         async getTrackQualities() {
           return [
-            { id: 'higher', label: '官方试听预览', detail: '256 kbps AAC · 30s 预览', badge: '预览', bitrateKbps: 256, requiresVip: false, available: true, selectable: true },
+            { id: 'higher', label: '官方试听预览', detail: 'AAC 试听 · 会员整曲请使用官方播放器', badge: '预览', requiresVip: false, available: true, selectable: true },
           ];
         },
         async getAudioSource(song, _quality) {
           const direct = song && song.data && song.data.previewUrl;
           if (direct && String(direct).startsWith('http')) {
-            return { url: direct, quality: 'higher', bitrate: 256000, isTrial: true, resolvedBy: 'Apple Music' };
+            return { url: direct, quality: 'higher', isTrial: true, resolvedBy: 'Apple Music' };
           }
           const id = song && song.id ? String(song.id) : '';
-          if (!id) return { unavailable: true, reason: 'unavailable', message: 'Apple Music 缺少有效的曲目 ID' };
-          for (const country of ['HK', 'CN']) {
+          if (!/^[1-9]\d{0,18}$/.test(id)) {
+            return { unavailable: true, reason: 'unavailable', message: 'Apple Music 缺少公开曲目 ID' };
+          }
+          const region = await storefront();
+          for (const country of region === 'cn' ? ['HK', 'CN'] : [region.toUpperCase()]) {
             try {
               const res = await coda.net.fetch('https://itunes.apple.com/lookup?id=' + encodeURIComponent(id) + '&country=' + country, { cookies: false, timeout: 8000 });
               const first = (((await res.json()).results) || [])[0];
               if (first && first.previewUrl) {
-                return { url: first.previewUrl, quality: 'higher', bitrate: 256000, isTrial: true, resolvedBy: 'Apple Music' };
+                return { url: first.previewUrl, quality: 'higher', isTrial: true, resolvedBy: 'Apple Music' };
               }
             } catch (_e) {}
           }
@@ -581,7 +509,8 @@ function activate(coda) {
           const mt = extractMediaUserToken(savedCookie);
           if (!mt) return null;
           try {
-            const data = await ampGet('/v1/catalog/cn/songs/' + encodeURIComponent(id) + '/lyrics?l=zh-Hans-CN', mt);
+            const region = await storefront();
+            const data = await ampGet('/v1/catalog/' + region + '/songs/' + encodeURIComponent(id) + '/lyrics?l=zh-Hans-CN', mt);
             const ttml = data && data.data && data.data[0] && data.data[0].attributes && data.data[0].attributes.ttml;
             if (ttml && String(ttml).trim()) return { main: { format: 'ttml', text: ttml }, ttml, lrc: ttml, provider: 'Apple Music' };
           } catch (_e) {}
@@ -604,7 +533,7 @@ function activate(coda) {
         restoreSession(creds) {
           const mt = extractMediaUserToken((creds && creds.cookie) || '');
           if (!mt) throw new Error('缺少有效授权');
-          savedCookie = (MUSIC_AUTH_ORIGIN ? 'musickit-v1:' : 'media-user-token=') + mt;
+          setSession((MUSIC_AUTH_ORIGIN ? 'musickit-v1:' : 'media-user-token=') + mt);
         },
         async getProfile(creds) {
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).profile; } catch (_e) { return null; }
@@ -612,7 +541,7 @@ function activate(coda) {
         async getMembership(creds) {
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).membership; } catch (_e) { return null; }
         },
-        logout() { savedCookie = ''; },
+        logout() { setSession(''); },
       },
       'library@1': {
         async getUserPlaylists() {
@@ -623,10 +552,11 @@ function activate(coda) {
           return page.data.map((it) => parseAmpPlaylist(it, true)).filter(Boolean);
         },
         async getLikedSongs() {
+          const region = await storefront();
           const mt = extractMediaUserToken(savedCookie);
           if (!mt) return [];
           const page = await ampGet('/v1/me/library/songs?limit=50&l=zh-Hans-CN', mt);
-          return ((page && page.data) || []).map(parseAmpSong).filter(Boolean);
+          return ((page && page.data) || []).map((item) => parseAmpSong(item, region)).filter(Boolean);
         },
         async getUserLibrary() {
           const [playlists, likedSongs] = await Promise.all([
