@@ -1,14 +1,14 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798468123319,
+  "updatedAt": 1798477172610,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.4.3",
+      "version": "1.4.4",
       "author": "Community Contributors",
       "description": "使用有效 Apple Music 订阅账号，通过插件内置纯本地 FairPlay 原生核心自动择优播放无损 ALAC 与高质量 AAC 256K 整曲；登录会话以密文封存至 coda.secrets 槽位并在重启后自动恢复，支持资料库同步与试听。",
       "brandColor": "#FA2D48",
@@ -101,20 +101,20 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "4574384c60ea07d20fb9ea5e723a9dd98a9ad152c94292bb7b3b7c6cc8baaad0",
-      "sizeBytes": 35696,
+      "sha256": "c89bd55959dbfd397effff33c57142544a230b0de5b7d84b96e614af81984705",
+      "sizeBytes": 36342,
       "variants": {
         "windows-x86_64": {
           "targetTriple": "x86_64-pc-windows-msvc",
           "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.4/itunes-windows-x86_64.codaplugin",
-          "sha256": "cf3f190512270ff539703b406a1f85c44bfca2b50e44fdacd54d75d38cd37282",
-          "sizeBytes": 2014264
+          "sha256": "23d32a8439ebd63fb9d25bced5e2e23c993ae56dce40b2ff8f261c08580bdef0",
+          "sizeBytes": 2014909
         },
         "android-arm64-v8a": {
           "targetTriple": "aarch64-linux-android",
           "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.4/itunes-android-arm64-v8a.codaplugin",
-          "sha256": "8f82ed7cc1e7c853065fb70892b2157e14738033ee0e2c42b2e68d4fc3e97a2b",
-          "sizeBytes": 2344282
+          "sha256": "00352156586ce90b07d64c0bc638f90eee2747cd20516d8c528638b43d03d7f3",
+          "sizeBytes": 2344926
         }
       }
     },

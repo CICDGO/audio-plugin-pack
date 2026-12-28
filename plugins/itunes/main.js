@@ -1305,15 +1305,37 @@ function activate(coda) {
           const nativeMode = await detectNativeCoreMode();
           const hasNativeCore = Boolean(nativeMode);
           const defaultQuality = (hasNativeCore || DRM_SERVICE_ORIGIN) && id ? 'lossless' : 'higher';
-          const requested = String(quality || defaultQuality).trim().toLowerCase();
-          const isUnified = requested === 'lossless' || requested === 'vip';
+          const LEGACY_QUALITY_MAP = {
+            lossless: 'lossless',
+            vip: 'lossless',
+            hq: 'lossless',
+            exhigh: 'lossless',
+            high: 'lossless',
+            '320k': 'lossless',
+            standard: 'lossless',
+            '128k': 'lossless',
+            sq: 'lossless',
+            hires: 'lossless',
+            flac: 'lossless',
+            alac: 'alac',
+            'aac-256': 'aac-256',
+            higher: 'higher',
+            preview: 'higher',
+            trial: 'higher',
+          };
+          const rawRequested = String(quality || defaultQuality).trim().toLowerCase();
+          const requested = Object.prototype.hasOwnProperty.call(LEGACY_QUALITY_MAP, rawRequested)
+            ? LEGACY_QUALITY_MAP[rawRequested]
+            : rawRequested;
+          const isUnified = requested === 'lossless';
           const isAlacExplicit = requested === 'alac';
           const isAacExplicit = requested === 'aac-256';
-          if (['aac-he', 'atmos'].includes(requested)) {
+          const isPreviewExplicit = requested === 'higher';
+          if (!isUnified && !isAlacExplicit && !isAacExplicit && !isPreviewExplicit) {
             return {
               unavailable: true,
               reason: 'quality_unsupported',
-              message: '当前本地整曲解码支持会员整曲（无损 ALAC / AAC 256K）；该扩展音质暂不可用',
+              message: '当前本地整曲解码支持会员整曲（无损 ALAC / AAC 256K）与官方试听；该扩展音质暂不可用',
             };
           }
 
@@ -1543,7 +1565,7 @@ function activate(coda) {
             const mt = extractMediaUserToken(savedCookie);
             if (mt) {
               const aacRes = await tryResolveAac('lossless');
-              if (aacRes && !aacRes.unavailable && aacRes.url && !alacAttempt) {
+              if (aacRes && !aacRes.unavailable && aacRes.url && (!alacAttempt || alacAttempt.unavailable)) {
                 return Object.assign({}, aacRes, { needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' });
               }
               return aacRes;
@@ -1581,28 +1603,55 @@ function activate(coda) {
         async getLyrics(song) {
           const id = song && song.id ? String(song.id).trim() : '';
           if (!id) return null;
+          const MAX_TTML_CREDIT_SCAN_CHARS = 65536;
+          const MAX_TTML_SONGWRITERS = 16;
+          const MAX_WRITER_RAW_CHARS = 512;
           const decodeXml = (raw) => String(raw || '')
+            .replace(/&#x([0-9a-fA-F]{1,6});/gi, (_full, hex) => {
+              const cp = Number.parseInt(hex, 16);
+              if (!Number.isFinite(cp) || cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return '';
+              try { return String.fromCodePoint(cp); } catch (_e) { return ''; }
+            })
+            .replace(/&#(\d{1,7});/g, (_full, dec) => {
+              const cp = Number.parseInt(dec, 10);
+              if (!Number.isFinite(cp) || cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return '';
+              try { return String.fromCodePoint(cp); } catch (_e) { return ''; }
+            })
             .replace(/&nbsp;/gi, ' ')
             .replace(/&apos;/gi, "'")
-            .replace(/&#39;/gi, "'")
             .replace(/&quot;/gi, '"')
             .replace(/&lt;/gi, '<')
             .replace(/&gt;/gi, '>')
             .replace(/&amp;/gi, '&')
+            .replace(/\s+/g, ' ')
             .trim();
           const extractTtmlCreditsLrc = (ttmlText) => {
+            const raw = String(ttmlText || '');
+            const boundedPrefix = raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS + 7);
+            const headEnd = boundedPrefix.toLowerCase().indexOf('</head>');
+            const scanText = headEnd >= 0 && headEnd < MAX_TTML_CREDIT_SCAN_CHARS
+              ? boundedPrefix.slice(0, headEnd + 7)
+              : raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS);
+            const lowerScan = scanText.toLowerCase();
             const writers = [];
-            const re = /<songwriter\b[^>]*>([\s\S]*?)<\/songwriter>/gi;
+            const openRe = /<songwriter\b[^>]{0,256}>/gi;
             let m;
-            while ((m = re.exec(ttmlText)) !== null) {
-              const name = decodeXml(m[1].replace(/<[^>]+>/g, ''));
-              if (name && !writers.includes(name)) writers.push(name);
+            while (writers.length < MAX_TTML_SONGWRITERS && (m = openRe.exec(scanText)) !== null) {
+              const contentStart = openRe.lastIndex;
+              const closeIdx = lowerScan.indexOf('</songwriter>', contentStart);
+              if (closeIdx < 0) break;
+              if (closeIdx - contentStart <= MAX_WRITER_RAW_CHARS) {
+                const inner = scanText.slice(contentStart, closeIdx).replace(/<[^>]{0,256}>/g, '');
+                const name = decodeXml(inner);
+                if (name && !writers.includes(name)) writers.push(name);
+              }
+              openRe.lastIndex = closeIdx + 13;
             }
             if (writers.length === 0) {
-              const composer = String((song && song.data && song.data.composerName) || '').trim();
+              const composer = String((song && song.data && song.data.composerName) || '').slice(0, MAX_WRITER_RAW_CHARS).trim();
               if (composer) {
                 composer.split(/[\/、,&]+/).map((s) => s.trim()).filter(Boolean).forEach((n) => {
-                  if (!writers.includes(n)) writers.push(n);
+                  if (writers.length < MAX_TTML_SONGWRITERS && !writers.includes(n)) writers.push(n);
                 });
               }
             }

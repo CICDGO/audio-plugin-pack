@@ -188,7 +188,7 @@ async function testPlugin() {
   assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://idmsa.apple.com'));
   assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://appleid.apple.com'));
   assert.match(auth.webLoginTokenLabel, /media-user-token/);
-  // v1.4.3：统一登录方式声明（隐藏多余 +86 区号，原生扩展守卫）、两步登录元数据与独立封存槽位。
+  // v1.4.4：统一登录方式声明（隐藏多余 +86 区号，原生扩展守卫）、两步登录元数据与独立封存槽位。
   assert.equal(auth.passwordAccountKind, 'email');
   assert.equal(auth.requiresCountryCode, false);
   assert.equal(auth.passwordRequiresNativeAddon, true);
@@ -236,13 +236,25 @@ async function testPlugin() {
 
   const trial = await playback.getAudioSource(song, 'higher');
   assert.equal(trial.isTrial, true);
+  const trialByPreview = await playback.getAudioSource(song, 'preview');
+  assert.equal(trialByPreview.isTrial, true);
+  assert.equal(trialByPreview.quality, 'higher');
   assert.equal(hubCalls, 2);
+  const legacyHq = await playback.getAudioSource(song, 'hq');
+  assert.equal(legacyHq.isTrial, false);
+  assert.equal(legacyHq.quality, 'lossless');
+  assert.equal(legacyHq.needsRelogin, true);
+  const legacyStandard = await playback.getAudioSource(song, 'standard');
+  assert.equal(legacyStandard.isTrial, false);
+  assert.equal(legacyStandard.quality, 'lossless');
+  assert.equal(legacyStandard.needsRelogin, true);
+  assert.equal(hubCalls, 4);
   // 外部 Hub 处于暂停态：动态列表不含 ALAC，显式请求被 Hub 真实状态拒绝。
   const alacAttempt = await playback.getAudioSource(song, 'alac');
   assert.equal(alacAttempt.unavailable, true);
   assert.equal(alacAttempt.reason, 'quality_unsupported');
   assert.match(alacAttempt.message, /暂不可用/); // 外部旧 Hub 自己的暂停说明由插件透传
-  assert.equal(hubCalls, 2);
+  assert.equal(hubCalls, 4);
 
   // 通用宿主原语模式 1（coda.native.call + coda.media.publishLocalFile）：不走任何 HTTP Hub，也不依赖平台专有 coda.apple。
   let nativeHostCalls = 0;
@@ -379,7 +391,7 @@ async function testPlugin() {
   assert.equal(nativeLoggedOutQualities.qualities[0].label, '高质量');
   const alacNeedLogin = await playback.getAudioSource(song, 'alac');
   assert.equal(alacNeedLogin.reason, 'login_required');
-  assert.equal(hubCalls, 2);
+  assert.equal(hubCalls, 4);
 
   // 已登录但尚无本次实网验证：仍标为「高质量」，不虚报「无损」。
   nativeGateway = 'loggedInUnverified';
