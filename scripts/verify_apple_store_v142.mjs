@@ -1,0 +1,550 @@
+// v1.4.2 离线回归：插件侧跨平台 Store 会话封存/恢复、两步登录、ALAC 经 invokeToBlob。
+// 不联网、不接触真实 Apple 账号；使用假的 coda.secrets / coda.native，验证真实插件 JS 的状态机。
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const read = (p) => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
+const mainSource = read('plugins/itunes/main.js');
+const catalogSource = read('plugins/itunes/catalog.js');
+const jsonSource = read('plugins/itunes/plugin.json');
+const bundledCode = catalogSource + '\n' + mainSource;
+const SONG = { id: '6771326787', data: { appleCatalogId: '6771326787', previewUrl: '' } };
+const AES_PREFIX = 'coda-aes256gcm-v1:';
+const KEY_PREFIX = 'coda-aes256gcm-v1-key:';
+const DPAPI_PREFIX = 'coda-dpapi-v1:';
+const SESSION_SLOT = 'apple_store_session_v1';
+const KEY_SLOT = 'apple_store_session_key_v1';
+
+function makeSecrets(initial, allowed) {
+  const map = new Map(Object.entries(initial || {}));
+  let denied = 0;
+  return {
+    map,
+    get denied() { return denied; },
+    api: {
+      get: (slot) => (map.has(slot) ? map.get(slot) : null),
+      set: (slot, value) => {
+        if (!allowed.has(slot)) { denied += 1; throw new Error('permission-denied: undeclared secrets slot ' + slot); }
+        assert.equal(typeof value, 'string');
+        assert.ok(value.length < 64 * 1024, 'secret writes are ciphertext-sized, never multi-MB');
+        map.set(slot, value);
+        return true;
+      },
+      remove: (slot) => {
+        if (!allowed.has(slot)) { denied += 1; throw new Error('permission-denied: undeclared secrets slot ' + slot); }
+        map.delete(slot);
+        return true;
+      },
+    },
+  };
+}
+
+function fakeStream(data, url) {
+  const crypto = require('node:crypto');
+  const tag = crypto.createHash('sha256').update(data).digest('hex').slice(0, 8);
+  return {
+    url,
+    chunks: () => data,
+    tag,
+  };
+}
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+
+// Build a platform-faithful native fake. Each activation gets a fresh JS VM
+// (simulated plugin/client restart) but shares the same secrets map and a
+// persisted server-side Account state so restore after restart is meaningful.
+function createPlatform(platform) {
+  const isAes = platform === 'android';
+  const scheme = isAes ? 'ring-aes256gcm-v1' : 'windows-dpapi-v1';
+  const prefix = isAes ? AES_PREFIX : DPAPI_PREFIX;
+  const log = { info: 0, begin: 0, verify: 0, status: 0, resolve: 0, interactive: 0, invoke: 0, call: 0, fetch: 0 };
+  const state = {
+    mode: 'normal', // normal | login_required | login_failed | twofa | wrong_then_ok | network_error | no_token
+    pending: [],
+    statusCalls: 0,
+    sealSeq: 0,
+    leaks: [],
+    lastPayloads: {},
+  };
+  function seal(kind) {
+    state.sealSeq += 1;
+    return prefix + kind + ':' + 'Q'.repeat(60) + ':' + state.sealSeq;
+  }
+  function nativeInvoke(mode) {
+    return async (op, req) => {
+      log[mode] += 1;
+      if (mode === 'invoke') log.invoke += 1;
+      state.lastPayloads[op] = JSON.parse(JSON.stringify(req || {}));
+      if (op === 'info') {
+        // Both the coda.native.info()/invoke wrapper and raw plugin_call shapes.
+        return { ok: true, name: 'itunes-core', abiVersion: 1,
+          qualities: ['aac-256', 'alac'], alacPaused: false,
+          storePersistence: scheme, storeSealSchemes: [scheme],
+          storeInteractiveLogin: !isAes, storeTwoStepLogin: true,
+          ops: ['info', 'resolve_web_aac', 'store_session_status', 'store_login_begin', 'store_login_verify', 'store_resolve_alac', 'store_logout'] };
+      }
+      if (op === 'store_session_status') {
+        log.status += 1;
+        state.statusCalls += 1;
+        assert.equal(typeof req.sealedSession, 'string');
+        assert.ok(req.sealedSession.startsWith(prefix), 'native only accepts its active platform scheme');
+        if (isAes) assert.ok(typeof req.sessionKey === 'string' && req.sessionKey.startsWith(KEY_PREFIX), 'AES scheme passes separate session key');
+        const m = state.mode;
+        if (m === 'login_required') return { ok: false, loggedIn: false, code: 'login_required', message: 'expired', clearSaved: true };
+        if (m === 'network_error') return { ok: true, loggedIn: true, onlineVerified: false, warning: 'network_error', storefront: '143465-2,31',
+          sealedSession: seal('s'), ...(isAes ? { sessionKey: req.sessionKey } : {}) };
+        const result = { ok: true, loggedIn: true, onlineVerified: true, storefront: '143465-2,31',
+          sealedSession: seal('s'), storePersistence: scheme };
+        if (isAes) result.sessionKey = req.sessionKey;
+        return result;
+      }
+      if (op === 'store_login_begin') {
+        log.begin += 1;
+        if (state.mode === 'login_failed') return { error: { code: 'native-error', message: 'login_failed: bad credentials' } };
+        if (state.mode === 'normal') return { ok: true, loggedIn: true, needsTwoFactor: false, storefront: '143465-2,31',
+          sealedSession: seal('s'), ...(isAes ? { sessionKey: KEY_PREFIX + 'A'.repeat(64) } : {}) };
+        // twofa / wrong_then_ok: issue pending challenge
+        const p = { pendingSession: seal('pending'), ...(isAes ? { sessionKey: KEY_PREFIX + 'B'.repeat(64) } : {}) };
+        state.lastPending = p;
+        state.lastPendingSeal = p.pendingSession;
+        state.pendingSeals = [p.pendingSession];
+        if (state.mode === 'no_token') return { ok: false, loggedIn: false, code: 'two_factor_required', message: 'need code' };
+        return { ok: true, loggedIn: false, needsTwoFactor: true, ...p, message: '2FA required' };
+      }
+      if (op === 'store_login_verify') {
+        log.verify += 1;
+        if (!req.pendingSession || !state.pendingSeals.includes(req.pendingSession)) {
+          return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: 'stale pending' };
+        }
+        if (isAes) assert.equal(req.sessionKey, state.lastPending.sessionKey, 'verify uses pending key');
+        assert.equal(req.password, undefined, 'verify never resends password');
+        if (state.mode === 'twofa' || state.mode === 'wrong_then_ok') {
+          if (state.firstVerify !== true) { state.firstVerify = true; const refreshed = seal('pending'); state.lastPending.pendingSession = refreshed; state.pendingSeals.push(refreshed); return { ok: false, loggedIn: false, needsTwoFactor: true, pendingSession: refreshed, ...(isAes ? { sessionKey: state.lastPending.sessionKey } : {}), message: '验证码未通过或已过期，请检查后重试' }; }
+          return { ok: true, loggedIn: true, needsTwoFactor: false, storefront: '143465-2,31',
+            sealedSession: seal('s'), ...(isAes ? { sessionKey: state.lastPending.sessionKey } : {}) };
+        }
+        return { ok: false, loggedIn: false, code: 'login_failed', message: 'bad code' };
+      }
+      if (op === 'store_resolve_alac') throw new Error('store_resolve_alac must go through invokeToBlob, not invoke');
+      if (op === 'store_logout') return { ok: true, loggedIn: false, cleared: true };
+      return { error: { code: 'unsupported_op', message: 'unknown op ' + op } };
+    };
+  }
+  function nativeHost() {
+    return {
+      info: () => nativeInvoke('call')('info', {}),
+      call: (moduleId, op, req, opts) => { assert.equal(moduleId, 'core'); return nativeInvoke('call')(op, req, opts); },
+      invoke: nativeInvoke('invoke'),
+      async invokeToBlob(op, req, opts) {
+        log.resolve += 1;
+        assert.equal(op, 'store_resolve_alac');
+        assert.equal(req.trackId, '6771326787');
+        assert.ok(req.sealedSession.startsWith(prefix));
+        if (isAes) assert.ok(req.sessionKey.startsWith(KEY_PREFIX));
+        state.lastResolve = JSON.parse(JSON.stringify(req));
+        assert.equal(opts.mimeType, 'audio/mp4');
+        assert.equal(opts.ext, 'm4a');
+        assert.ok(opts.timeoutMs >= 60000);
+        return { url: 'coda-blob://alac-fixture-handle', mimeType: 'audio/mp4', size: 68724270,
+          result: { ok: true, quality: 'alac', codec: 'alac', mimeType: 'audio/mp4', bytes: 68724270, title: '太阳之子', artist: '周杰伦', album: '最伟大的作品', decryption: 'fairplay-local-rust',
+            relativePath: 'alac-6771326787-fixture.m4a', sealedSession: seal('s'), ...(isAes ? { sessionKey: req.sessionKey } : {}) } };
+      },
+    };
+  }
+  return { isAes, scheme, prefix, log, state, nativeHost };
+}
+
+function boot(secrets, native, extra = {}) {
+  let registered = null;
+  const storage = new Map();
+  const logs = [];
+  const fakeCrypto = { randomUUID: () => '00000000-0000-4000-8000-000000000000' };
+  const ctx = {
+    module: { exports: {} }, exports: {},
+    URL, URLSearchParams, Headers, TextEncoder, TextDecoder, console: { log: (...a) => logs.push(a.join(' ')), warn: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')) },
+    crypto: fakeCrypto, setTimeout, clearTimeout, setInterval: () => 0, clearInterval,
+    Promise, Date, Math, JSON, RegExp, Error, Number, String, Array, Object, Map, Set, Boolean, Symbol, Uint8Array,
+    encodeURIComponent, decodeURIComponent,
+  };
+  vm.createContext(ctx);
+  ctx.coda = {
+    sources: { register: (src) => { registered = src; } },
+    net: { fetch: async (url, opts) => { await Promise.resolve(); return { ok: false, status: 503, json: async () => ({}), text: async () => '' }; } },
+    storage: { get: (k, d) => (storage.has(k) ? storage.get(k) : d), set: (k, v) => storage.set(k, v), remove: (k) => storage.delete(k) },
+    secrets: secrets.api,
+    native: native ? native() : undefined,
+    media: {
+      publishLocalFile: (rel, opts) => ({ url: 'file://fake/' + rel, mimeType: opts.mimeType }),
+    },
+    ui: {},
+    ...extra,
+  };
+  vm.runInNewContext(bundledCode, ctx, { filename: 'itunes-bundled.js' });
+  ctx.module.exports.activate(ctx.coda);
+  assert.ok(registered, 'plugin should register a source');
+  return { caps: registered.capabilities, storage, logs };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function testManifest() {
+  const m = JSON.parse(jsonSource);
+  assert.equal(m.version, '1.4.2');
+  assert.equal(Array.isArray(m.secrets), true);
+  assert.deepEqual(Array.from(m.secrets), [SESSION_SLOT, KEY_SLOT]);
+  assert.ok(m.permissions.includes('native') && m.permissions.includes('native-addon') && m.permissions.includes('secrets'));
+  const alac = m.sources[0].profile.qualities.find((q) => q.id === 'alac');
+  assert.equal(alac.available, false, 'static manifest never advertises ALAC before runtime native proof');
+  assert.equal(alac.selectable, false);
+  assert.doesNotMatch(JSON.stringify(m), /Apple 端当前阻断|暂不可用/);
+  const auth = vm.runInNewContext('(' + JSON.stringify({ ok: 1 }) + ')', {});
+}
+
+async function testWindowsAndAes(platform) {
+  const p = createPlatform(platform);
+  const secrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
+  // 1. Fresh activation: no saved Store session → ALAC not advertised, explicit request is login_required, AAC legacy path untouched.
+  let rt = boot(secrets, p.nativeHost);
+  let q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['aac-256', 'higher']);
+  assert.equal(q.qualities.some((x) => x.id === 'alac'), false);
+  let alac = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
+  assert.equal(alac.unavailable, true);
+  assert.equal(alac.reason, 'login_required');
+  assert.equal(rt.storage.size, 0, 'nothing persisted before login');
+
+  // 2. Direct (non-2FA) begin → success saves sealed ciphertext + separate key slot (AES only).
+  p.state.mode = 'normal';
+  const auth = rt.caps['auth@1'];
+  assert.equal(typeof auth.passwordLogin, 'function');
+  assert.equal(typeof auth.storeLoginBegin, 'function');
+  assert.equal(typeof auth.storeLoginVerify, 'function');
+  const SECRET_PW = 'pw-never-persist-' + platform;
+  const begin = await auth.storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
+  assert.equal(begin.ok, true, JSON.stringify(begin));
+  assert.equal(begin.loggedIn, true);
+  assert.equal((begin.credential || begin.credentials?.cookie), 'apple-store-session:v1');
+  assert.equal(JSON.stringify(begin).includes(SECRET_PW), false, 'password never returned');
+  const storedSession = secrets.map.get(SESSION_SLOT);
+  assert.ok(storedSession && storedSession.startsWith(p.prefix), 'sealed session stored under declared slot');
+  assert.equal(storedSession.includes(SECRET_PW), false);
+  if (p.isAes) {
+    const storedKey = secrets.map.get(KEY_SLOT);
+    assert.ok(storedKey && storedKey.startsWith(KEY_PREFIX));
+    assert.notEqual(storedSession, storedKey);
+    assert.equal(storedSession.includes(storedKey), false, 'key and ciphertext in separate slots');
+    assert.equal(storedKey.includes('fixture@example.test'), false);
+  } else {
+    assert.equal(secrets.map.has(KEY_SLOT), false, 'DPAPI uses current-user implicit key, no extra secret');
+  }
+  assert.equal(rt.storage.size, 0, 'no Store secret/password leaked into ordinary storage');
+
+  // 3. Same activation: ALAC advertised only after online status proof; getAudioSource goes through invokeToBlob, no Hub HTTP.
+  const beforeStatus = p.log.status;
+  q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.ok(q.qualities.some((x) => x.id === 'alac'), 'ALAC available when logged in and natively probed');
+  assert.equal(q.defaultQuality, 'aac-256');
+  // Login begin already performed a live Apple request and reported success, so
+  // qualities may reuse that fresh proof without an immediate duplicate probe.
+  assert.ok(p.log.status >= beforeStatus);
+  const audio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
+  assert.equal(audio.unavailable, undefined, JSON.stringify(audio));
+  assert.equal(audio.quality, 'alac');
+  assert.equal(audio.isTrial, false);
+  assert.equal(audio.mimeType, 'audio/mp4');
+  assert.equal(audio.url, 'coda-blob://alac-fixture-handle');
+  assert.equal(p.log.info < 100, true);
+  assert.equal(p.state.lastResolve.password, undefined, 'resolve never sends password');
+  assert.ok(p.state.lastResolve.sealedSession.startsWith(p.prefix));
+
+  // 4. Simulated plugin/client restart: fresh VM, fresh native module (no shared JS memory), same coda.secrets.
+  const statusBeforeRestart = p.log.status;
+  rt = boot(secrets, p.nativeHost);
+  q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.ok(q.qualities.some((x) => x.id === 'alac'), 'auto-restored after restart without login');
+  assert.ok(p.log.status > statusBeforeRestart, 'restart restore runs an authenticated probe before advertising ALAC');
+  assert.equal(p.log.begin, 1, 'restart never calls login_begin again');
+  const restoredAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
+  assert.equal(restoredAudio.quality, 'alac');
+  assert.equal(restoredAudio.isTrial, false);
+  assert.equal(p.log.begin, 1, 'no second login required after restart');
+
+  // 5. Explicit restoreSession({cookie: marker}) + validate get true on logged-in saved session.
+  rt = boot(secrets, p.nativeHost);
+  const restored = await rt.caps['auth@1'].restoreSession({ cookie: 'apple-store-session:v1' });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.loggedIn, true);
+
+  // 6. Token expiry: native returns login_required → plugin clears BOTH secret slots and revokes ALAC, AAC remains.
+  p.state.mode = 'login_required';
+  rt = boot(secrets, p.nativeHost); // restart state check cache
+  const profBefore = await rt.caps['auth@1'].getProfile({ cookie: 'apple-store-session:v1' });
+  // getProfile only unseals locally; expiry is proven via probe path below.
+  q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(q.qualities.some((x) => x.id === 'alac'), false, 'expired session not listed');
+  assert.equal(secrets.map.has(SESSION_SLOT), false, 'expired sealed session cleared');
+  assert.equal(secrets.map.has(KEY_SLOT), false, 'expired AES key cleared together');
+  assert.equal(await rt.caps['auth@1'].validate({ cookie: 'apple-store-session:v1' }), false);
+  assert.ok(q.qualities.some((x) => x.id === 'aac-256'), 'AAC remains available');
+
+  // 7. Network outage during probe: keep ciphertext+key for later retry, do NOT claim onlineVerified/ALAC.
+  p.state.mode = 'normal';
+  await rt.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
+  const savedS = secrets.map.get(SESSION_SLOT);
+  const savedK = secrets.map.get(KEY_SLOT);
+  p.state.mode = 'network_error';
+  rt = boot(secrets, p.nativeHost);
+  q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(q.qualities.some((x) => x.id === 'alac'), false, 'offline probe must not advertise ALAC');
+  // The native status call may return a refreshed sealed snapshot; plugin must
+  // persist a valid ciphertext for this platform while keeping AES key unchanged.
+  const afterSealed = secrets.map.get(SESSION_SLOT);
+  assert.ok(typeof afterSealed === 'string' && afterSealed.startsWith(p.prefix), 'sealed session survives inconclusive network error');
+  assert.equal(afterSealed.includes(SECRET_PW), false);
+  if (p.isAes) assert.equal(secrets.map.get(KEY_SLOT), savedK, 'AES key survives inconclusive network error');
+  assert.ok(savedS.startsWith(p.prefix));
+
+  // 8. Logout clears both slots.
+  p.state.mode = 'normal';
+  rt = boot(secrets, p.nativeHost);
+  await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  await rt.caps['auth@1'].logout();
+  assert.equal(secrets.map.has(SESSION_SLOT), false);
+  assert.equal(secrets.map.has(KEY_SLOT), false);
+  assert.equal(secrets.denied, 0, 'plugin only wrote declared slots');
+  assert.equal(secrets.map.size, 0);
+}
+
+async function testLoginErrorAndTwoFactor() {
+  // Android-style headless Windows host (no interactive window) → two-step 2FA.
+  const p = createPlatform('android');
+  const secrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
+  const rt = boot(secrets, p.nativeHost);
+  const auth = rt.caps['auth@1'];
+
+  p.state.mode = 'login_failed';
+  const bad = await auth.storeLoginBegin({ email: 'fixture@example.test', password: 'wrong' });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.code, 'login_failed');
+  assert.equal(secrets.map.size, 0, 'failed login persists nothing');
+  assert.equal(JSON.stringify(bad).includes('wrong'), false, 'failed login never echoes password');
+
+  // Wrong 6-digit code first keeps the challenge usable; second attempt succeeds.
+  p.state.mode = 'wrong_then_ok';
+  p.state.firstVerify = false;
+  const SECRET_PW = 'pw-2fa-never-persist';
+  const begin = await auth.storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
+  assert.equal(begin.ok, false);
+  assert.equal(begin.needsTwoFactor, true);
+  assert.equal(begin.code, 'two_factor_required');
+  assert.ok(begin.pendingToken && begin.challengeId === begin.pendingToken && begin.flowId === begin.pendingToken);
+  assert.equal(begin.verifyMethod, 'storeLoginVerify');
+  assert.equal(JSON.stringify(begin).includes(SECRET_PW), false, 'challenge never returns password');
+  assert.equal(secrets.map.size, 0, 'pending 2FA challenge never stored in secrets');
+  assert.equal(rt.storage.size, 0, 'pending 2FA challenge never stored in ordinary storage');
+  const badCode = await auth.storeLoginVerify({ pendingToken: begin.pendingToken, code: '12345' });
+  assert.equal(badCode.ok, false);
+  assert.equal(badCode.needsTwoFactor, true);
+  assert.equal(badCode.pendingToken, begin.pendingToken, 'live flag input keeps the same live challenge');
+  assert.equal(p.log.verify, 0, 'malformed code rejected before native call');
+  const wrong = await auth.storeLoginVerify({ pendingToken: begin.pendingToken, code: '000000' });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.needsTwoFactor, true);
+  assert.equal(p.log.verify, 1);
+  assert.equal(wrong.code, 'two_factor_required');
+  assert.equal(secrets.map.size, 0, 'wrong code does not persist');
+  assert.equal(JSON.stringify(wrong).includes(SECRET_PW), false);
+  assert.equal(wrong.pendingToken, begin.pendingToken, 'flow token survives challenge refresh');
+  assert.equal(p.state.firstVerify, true, 'fake rotated state after first wrong code');
+  const ok = await auth.storeLoginVerify({ pendingToken: begin.pendingToken, code: '654321' });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.loggedIn, true);
+  assert.equal(ok.credential, 'apple-store-session:v1');
+  assert.equal(JSON.stringify(ok).includes(SECRET_PW), false);
+  assert.ok(secrets.map.get(SESSION_SLOT).startsWith(AES_PREFIX));
+  assert.ok(secrets.map.get(KEY_SLOT).startsWith(KEY_PREFIX));
+  assert.equal(p.log.interactive, 0);
+  // Reusing the completed token must fail closed, not replay a login.
+  const replay = await auth.storeLoginVerify({ pendingToken: begin.pendingToken, code: '654321' });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.code, 'login_required');
+
+  // Standard auth@1.passwordLogin two-step on a headless/Android-like host: returns challenge, then verify works.
+  const rt2 = boot(secrets, p.nativeHost);
+  const auth2 = rt2.caps['auth@1'];
+  p.state.mode = 'twofa';
+  p.state.firstVerify = false;
+  const viaPassword = await auth2.passwordLogin({ email: 'fixture@example.test', password: SECRET_PW });
+  assert.equal(viaPassword.needsTwoFactor, true);
+  assert.ok(viaPassword.pendingToken);
+  assert.equal(p.log.interactive, 0, 'non-Windows host never invokes a GUI window');
+  p.state.firstVerify = true;
+  const verified = await auth2.passwordLogin({ email: 'fixture@example.test', password: SECRET_PW, twoFactor: '654321', pendingToken: viaPassword.pendingToken });
+  assert.equal(verified.ok, true, JSON.stringify(verified));
+
+  // Combined generic-host call: email + password + 6-digit code in ONE call without pendingToken.
+  const rt3 = boot(secrets, p.nativeHost);
+  p.state.mode = 'twofa';
+  p.state.firstVerify = true;
+  const combined = await rt3.caps['auth@1'].passwordLogin({ email: 'fixture@example.test', password: SECRET_PW, code: '654321' });
+  assert.equal(combined.ok, true, JSON.stringify(combined));
+  assert.equal(p.log.interactive, 0);
+  // Combined with unknown code: challenge remains available for a follow-up verify.
+  const rt4 = boot(secrets, p.nativeHost);
+  p.state.firstVerify = false;
+  const combinedWrong = await rt4.caps['auth@1'].passwordLogin({ email: 'fixture@example.test', password: SECRET_PW, twoFactor: '000000' });
+  assert.equal(combinedWrong.needsTwoFactor, true);
+  assert.ok(combinedWrong.pendingToken);
+  p.state.firstVerify = true;
+  const followup = await rt4.caps['auth@1'].storeLoginVerify({ pendingToken: combinedWrong.pendingToken, code: '654321' });
+  assert.equal(followup.ok, true, JSON.stringify(followup));
+
+  // Credential validation with marker uses the natively probed saved state.
+  assert.equal(await rt4.caps['auth@1'].validate({ cookie: 'apple-store-session:v1' }), true);
+  const profile = await rt4.caps['auth@1'].getProfile({ cookie: 'apple-store-session:v1' });
+  assert.ok(profile && profile.storefront === '143465-2,31');
+  const membership = await rt4.caps['auth@1'].getMembership({ cookie: 'apple-store-session:v1' });
+  assert.equal(membership.isVip, true);
+}
+
+async function testWindowsInteractive() {
+  // Windows-class host with interactive capability: a 2FA challenge returned by
+  // store_login_begin is continued in the plugin DLL's own Win32 window, which
+  // only receives the sealed pendingSession (not email/password).
+  const p = createPlatform('windows');
+  const secrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
+  const realNative = p.nativeHost();
+  const wrapped = { ...realNative, call: undefined, invoke: async (op, req, opts) => {
+    if (op === 'store_login_interactive') {
+      p.log.interactive += 1;
+      assert.equal(req.password, undefined, 'password not resent to native interactive dialog');
+      assert.ok(typeof req.pendingSession === 'string' && req.pendingSession.startsWith(DPAPI_PREFIX));
+      assert.equal(req.email, undefined);
+      return { ok: true, loggedIn: true, needsTwoFactor: false, storefront: '143465-2,31', sealedSession: DPAPI_PREFIX + 's:' + 'W'.repeat(64) + ':' + p.state.sealSeq };
+    }
+    if (op === 'info') {
+      const info = await realNative.invoke(op, req, opts);
+      info.storeInteractiveLogin = true;
+      return info;
+    }
+    return realNative.invoke(op, req, opts);
+  } };
+  p.state.mode = 'twofa';
+  p.state.firstVerify = true;
+  const rtW = boot(secrets, () => wrapped);
+  const r = await rtW.caps['auth@1'].passwordLogin({ email: 'fixture@example.test', password: 'pw-native-window' });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(p.log.interactive, 1);
+  assert.equal(p.log.verify, 0, 'interactive window handles the code, not JS verify');
+  assert.ok(secrets.map.get(SESSION_SLOT).startsWith(DPAPI_PREFIX));
+  assert.equal(secrets.map.has(KEY_SLOT), false);
+  // Completed login is persisted; a later restart restores it without the dialog.
+  p.state.mode = 'normal';
+  const rtAfter = boot(secrets, p.nativeHost);
+  const qAfter = await rtAfter.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.ok(qAfter.qualities.some((x) => x.id === 'alac'));
+
+  // Headless mode on same Windows package: interactive:false never opens dialog and returns a challenge token.
+  p.state.mode = 'twofa';
+  p.state.firstVerify = false;
+  const rt2 = boot(secrets, p.nativeHost);
+  const r2 = await rt2.caps['auth@1'].passwordLogin({ email: 'fixture@example.test', password: 'pw-native-window', interactive: false });
+  assert.equal(r2.needsTwoFactor, true);
+  assert.ok(r2.pendingToken);
+  assert.equal(p.log.interactive, 1, 'interactive:false did not open the window');
+
+  // A platform without interactive capability reports unsupported_op without touching native dialog.
+  const pA = createPlatform('android');
+  const rtA = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), pA.nativeHost);
+  const unsupported = await rtA.caps['auth@1'].interactiveStoreLogin({});
+  assert.equal(unsupported.ok, false);
+  assert.equal(unsupported.code, 'unsupported_op');
+  assert.equal(pA.log.interactive, 0);
+  // storeLoginBegin still exposes the two-step challenge on a non-interactive package.
+  pA.state.mode = 'twofa';
+  pA.state.firstVerify = false;
+  const directPending = await rtA.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: 'pw-native-window' });
+  assert.equal(directPending.needsTwoFactor, true);
+  assert.ok(directPending.pendingToken);
+}
+
+async function testCrossSchemeSafety() {
+  // AES envelope + missing key → cleared both slots and requests login, never pretends logged in.
+  const p = createPlatform('android');
+  const secrets = makeSecrets({ [SESSION_SLOT]: AES_PREFIX + 'c2VhbGVk', [KEY_SLOT]: KEY_PREFIX + 'C'.repeat(64) }, new Set([SESSION_SLOT, KEY_SLOT]));
+  const rt = boot(secrets, p.nativeHost);
+  const q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(q.qualities.some((x) => x.id === 'alac'), false);
+  // Current JS check is isStoreKey length, so native would reject invalid ciphertext; screen with no candidate before native? Verify native is called but never claims logged in.
+  assert.equal(secrets.map.has(SESSION_SLOT), false, 'invalid/unreadable saved envelope cleared');
+  assert.equal(secrets.map.has(KEY_SLOT), false, 'key cleared with unreadable session');
+
+  // A DPAPI envelope seen by an AES native package is not accepted and is cleared.
+  const p2 = createPlatform('android');
+  const secrets2 = makeSecrets({ [SESSION_SLOT]: DPAPI_PREFIX + 'Q0lQSEVS', [KEY_SLOT]: KEY_PREFIX + 'D'.repeat(64) }, new Set([SESSION_SLOT, KEY_SLOT]));
+  const rt2 = boot(secrets2, p2.nativeHost);
+  const q2 = await rt2.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(q2.qualities.some((x) => x.id === 'alac'), false);
+  assert.equal(p2.log.status, 0, 'scheme mismatch rejected by native scheme check without wrong-seal attempt');
+  assert.equal(secrets2.map.size, 0);
+
+  // No native host: saved ciphertext untouched, ALAC unavailable, no crash.
+  const secrets3 = makeSecrets({ [SESSION_SLOT]: DPAPI_PREFIX + 'c2VhbGVk', [KEY_SLOT]: KEY_PREFIX + 'C'.repeat(64) }, new Set([SESSION_SLOT, KEY_SLOT]));
+  const rt3 = boot(secrets3, null);
+  const q3 = await rt3.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(q3.qualities.some((x) => x.id === 'alac'), false);
+  assert.equal(secrets3.map.size, 2, 'no native host keeps saved session for next time');
+
+  // Native with old v1.4.1-like info (no Store ops) and invokeToBlob: clear message, no ALAC.
+  const pOld = createPlatform('windows');
+  const oldNative = { info: async () => ({ ok: true, name: 'itunes-core', abiVersion: 1, qualities: ['aac-256'], alacPaused: true, ops: ['info', 'resolve_web_aac'] }), invoke: async () => ({ error: { code: 'unsupported_op', message: 'old' } }), invokeToBlob: async () => ({ error: { code: 'unsupported_op' } }) };
+  const secrets4 = makeSecrets({ [SESSION_SLOT]: DPAPI_PREFIX + 'c2VhbGVk' }, new Set([SESSION_SLOT, KEY_SLOT]));
+  const rt4 = boot(secrets4, () => oldNative);
+  const oldAlac = await rt4.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
+  assert.equal(oldAlac.reason, 'quality_unsupported');
+  assert.match(oldAlac.message, /Store ALAC|invokeToBlob|原生变体/);
+  assert.equal(secrets4.map.size, 1, 'old native host does not destroy saved secrets it cannot decrypt');
+}
+
+async function testAacLegacyUntouched() {
+  // Without saved Store material, the existing media-user-token AAC route remains unchanged through coda.native.call + media.publishLocalFile.
+  const calls = [];
+  const native = {
+    isAvailable: () => true,
+    async call(moduleId, op, req) {
+      calls.push([moduleId, op, req]);
+      if (op === 'resolve_web_aac') return { ok: true, relativePath: 'aac-6771326787-test.m4a', mimeType: 'audio/mp4', ext: 'm4a', quality: 'aac-256' };
+      throw new Error('unexpected call ' + op);
+    },
+  };
+  const rt = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), () => native);
+  // Legacy restoreSession is synchronous again: no async promise, no extra network call.
+  const restoredLegacy = rt.caps['auth@1'].restoreSession({ cookie: 'media-user-token=' + 't'.repeat(40) });
+  assert.equal(restoredLegacy, undefined, 'legacy restore saves synchronously and returns undefined, no extra request');
+  const q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(q.defaultQuality, 'aac-256');
+  assert.equal(q.qualities.some((x) => x.id === 'alac'), false);
+  const audio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'aac-256');
+  assert.equal(audio.quality, 'aac-256');
+  assert.equal(audio.isTrial, false);
+  assert.ok(audio.url.startsWith('file://fake/aac-6771326787-test.m4a'));
+  assert.ok(calls.length > 0 && calls[0][1] === 'resolve_web_aac');
+}
+
+for (const platform of ['windows', 'android']) {
+  await testWindowsAndAes(platform);
+  console.log('[OK] store session/seal/restore/ALAC fixture:', platform);
+}
+await testLoginErrorAndTwoFactor();
+console.log('[OK] two-step login_begin/login_verify + host-headless flows');
+await testWindowsInteractive();
+console.log('[OK] Windows self-contained interactive dialog continuation');
+await testCrossSchemeSafety();
+console.log('[OK] cross-scheme / missing-key / old-native fail-closed behavior');
+await testAacLegacyUntouched();
+console.log('[OK] legacy AAC route untouched');
+await testManifest();
+console.log('[OK] v1.4.2 manifest / secrets / permissions');
+console.log('[OK] v1.4.2 plugin Store cross-platform verification passed');

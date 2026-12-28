@@ -133,12 +133,12 @@ itunes-<target>.codaplugin (ZIP)
 
 | 目标标识（`<os>-<arch>`） | 文件名 | 原始体积（release 实测） | ZIP Deflate 预估 | 备注 |
 | --- | --- | --- | --- | --- |
-| `windows-x86_64` | `itunes_core.dll` | ~2.0–2.5 MB | ~1.0–1.2 MB | 纯 Rust，零外部 DLL 依赖 |
-| `android-arm64-v8a` | `libitunes_core.so` | 2.43 MB | ~1.1 MB | 16 KiB 页对齐，仅依赖 `libc/libdl/libm` |
-| `android-armeabi-v7a` | `libitunes_core.so` | 1.60 MB | ~0.7 MB | 16 KiB 页对齐 |
-| `android-x86_64` | `libitunes_core.so` | 2.73 MB | ~1.2 MB | 16 KiB 页对齐（模拟器/平板） |
+| `windows-x86_64` | `itunes_core.dll` | **4,088,832 B**（v1.4.2 `apple-auth` + DPAPI） | 包 2,013,984 B | 静态链接 app-auth/mbedtls；系统仅用自带 DLL |
+| `android-arm64-v8a` | `libitunes_core.so` | **4,594,456 B**（v1.4.2 `apple-auth` + ring AES-GCM） | 包 2,344,002 B | ELF64 AArch64，4×PT_LOAD `0x4000` 对齐，静态链接 C++ 运行时 |
+| `android-armeabi-v7a` | `libitunes_core.so` | 1,637,240 B（旧纯 AAC stage） | ~0.7 MB | **无预建 Store SDK**：只支持纯 AAC；不虚报 ALAC |
+| `android-x86_64` | `libitunes_core.so` | 2,791,904 B（旧纯 AAC stage） | ~1.2 MB | 同上：仅纯 AAC；不虚报 ALAC |
 
-> 相比此前需要 `libcoda_apple_core.so` + `libcoda_apple_android.so` + `CodaAppleNative.kt`，采用通用 `coda_plugin_native_v1` ABI 后，Android 侧每 ABI 仅需**单一 `libitunes_core.so`**，主端无需任何平台绑定 Kotlin 类。
+> 相比此前需要 `libcoda_apple_core.so` + `libcoda_apple_android.so` + `CodaAppleNative.kt`，采用通用 `coda_plugin_native_v1` ABI 后，Android 侧每 ABI 仅需**单一 `libitunes_core.so`**，主端无需任何平台绑定 Kotlin 类。v1.4.2 的 Store/ALAC 交付只覆盖 `windows-x86_64` 与 `android-arm64-v8a` 两个变体；其余 Android ABI 不构建 `apple-auth`，仍可纯 AAC/试听回退。
 
 ### 2.2 `plugin.json` 新增的 `native` 清单扩展
 
@@ -146,7 +146,7 @@ itunes-<target>.codaplugin (ZIP)
 {
   "coda": 1,
   "id": "itunes",
-  "version": "1.5.0",
+  "version": "1.4.2",
   "permissions": ["net", "storage", "secrets", "ui.web", "native"],
   "native": {
     "abi": 1,
@@ -177,6 +177,7 @@ itunes-<target>.codaplugin (ZIP)
 ```
 
 - **向后兼容**：不支持 `native` 字段的旧版宿主直接忽略该字段，仅加载 `main.js` 并自动走试听预览，不报错、不崩溃。
+- **v1.4.2 补充**：变体 `plugin.json` 由打包器写入 `nativeAddons["x86_64-pc-windows-msvc"]` 与 `nativeAddons["aarch64-linux-android"]`（path+sha256）；顶层 `secrets:["apple_store_session_v1","apple_store_session_key_v1"]` 为 `coda.secrets` 白名单（实际宿主 Rust `models` 将顶层 `secrets` 作为 allowed_secrets；未声明会被 permission-denied）；`permissions` 含 `native`、`native-addon`。顶层纯 JS 包保持 `aac-256` 可选、`alac` 静态 `available:false,selectable:false`（“需要 Store 登录”），运行时 `getTrackQualities` 探测原生能力与会话后才动态列出 ALAC；旧宿主仍可加载纯 JS 包播 AAC/试听预览。
 
 ### 2.3 `dist/catalog.json` 平台变体分发（避免 Git 仓库膨胀与移动端误下 `.dll`）
 
@@ -185,30 +186,22 @@ itunes-<target>.codaplugin (ZIP)
 ```json
 {
   "id": "itunes",
-  "version": "1.5.0",
+  "version": "1.4.2",
   "url": "packages/itunes.codaplugin",
   "sha256": "<纯 JS 兼容包 sha256，约 23 KB>",
   "sizeBytes": 23350,
   "variants": {
     "windows-x86_64": {
-      "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/itunes-v1.5.0/itunes-windows-x86_64.codaplugin",
+      "targetTriple": "x86_64-pc-windows-msvc",
+      "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.2/itunes-windows-x86_64.codaplugin",
       "sha256": "<64-hex>",
-      "sizeBytes": 1200000
+      "sizeBytes": 2014000
     },
     "android-arm64-v8a": {
-      "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/itunes-v1.5.0/itunes-android-arm64-v8a.codaplugin",
+      "targetTriple": "aarch64-linux-android",
+      "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.2/itunes-android-arm64-v8a.codaplugin",
       "sha256": "<64-hex>",
-      "sizeBytes": 1150000
-    },
-    "android-armeabi-v7a": {
-      "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/itunes-v1.5.0/itunes-android-armeabi-v7a.codaplugin",
-      "sha256": "<64-hex>",
-      "sizeBytes": 760000
-    },
-    "android-x86_64": {
-      "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/itunes-v1.5.0/itunes-android-x86_64.codaplugin",
-      "sha256": "<64-hex>",
-      "sizeBytes": 1250000
+      "sizeBytes": 2344000
     }
   }
 }
@@ -217,7 +210,7 @@ itunes-<target>.codaplugin (ZIP)
 - **拉取规则**：
   - 支持 `coda.native` 的新版宿主插件中心按本机 `<os>-<arch>` 匹配 `variants[target]` 下载并校验 SHA-256（每台设备仅下 ~1 MB）；
   - 未命中对应架构或旧版宿主自动回退顶层 `url`（23 KB 纯 JS 包），零破坏性升级。
-- **本地离线打包**：`scripts/build_plugins.mjs` 后续新增可选 `--native-dir <dir>` 参数，读取预先构建好的 `windows-x86_64/` 与 `android-*/` 目录，自动计算各动态库 SHA-256、写入 `plugin.json.native` 并产出按平台分包或单文件 Fat 包（~4.2 MB）。
+- **本地离线打包（已实装）**：`node scripts/build_plugins.mjs --native-dir <dir>` 读取预先构建好的 `windows-x86_64/itunes_core.dll`（或 `coda_apple_core.dll`）与 `arm64-v8a/libcoda_apple_core.so`，自动计算 SHA-256、写入 `plugin.json.native` 与 `nativeAddons`，产出 `dist/variants/itunes-windows-x86_64.codaplugin` 与 `itunes-android-arm64-v8a.codaplugin`（v1.4.2 实测体积/SHA 见 `docs/native-apple-core.md` 第 3 节）。
 
 ---
 
@@ -263,3 +256,39 @@ return {
 3. **双仓协作分工清单**：
    - **`Coda-Omni`（主端，严格零平台代码）**：实现通用 `coda.native`（Windows `libloading` / Android 通用 `dlopen` JNI 加载器）、通用 `coda.media.publishLocalFile`（Windows 受控本地文件票据 / Android `file://`）、`catalog.json` `variants` 按架构选包、超时放宽与 `webLoginCookie` / `oaep-sha256` 补齐。
    - **`Coda-Omni-Hub`（插件仓，承载全部平台逻辑与二进制）**：在 `native/apple-core/src/lib.rs` 增加 `coda_plugin_abi_version` / `coda_plugin_call` / `coda_plugin_buffer_free` 导出、`scripts/build_plugins.mjs` 支持打包 `native/<os>-<arch>/` 与 `variants`、`plugins/itunes/main.js` 切换调用 `coda.native` + `coda.media` 并移除对 `coda.apple` 与默认 Node Hub 的依赖。
+
+---
+
+## 五、v1.4.2 跨平台持久 Store 会话、自包含登录与 `invokeToBlob` ALAC
+
+### 5.1 跨平台封存与存储槽位（全部插件侧，主端仅给通用 `coda.secrets`）
+
+- `plugin.json` 顶层 `secrets` 声明两槽：`apple_store_session_v1`（封存会话）与 `apple_store_session_key_v1`（仅 AES 平台密钥）；`permissions` 含 `secrets`、`native`、`native-addon`。
+- 原生核心 `info` 返回 `storePersistence`（当前生效：Windows `windows-dpapi-v1`；Android/非 Windows `ring-aes256gcm-v1`）、`storeSealSchemes`、`storeInteractiveLogin`、`storeTwoStepLogin`、`alacPaused:false`（`apple-auth` 构建）与 `qualities:["aac-256","alac"]`。插件 `nativeStoreScheme(info)` 动态接受任一已声明方案，**不写死 DPAPI**；需要 `ops` 包含 `store_session_status,store_resolve_alac,store_login_begin,store_login_verify`、`aac-256+alac` 与宿主 `coda.native.invokeToBlob`。
+- Windows：`coda-dpapi-v1:` + Base64(DPAPI blob，当前用户、固定应用 entropy、UI_FORBIDDEN)；无需第二密钥槽（`store_session_key_v1` 不存在或被清理）。
+- 非 Windows/Android：`coda-aes256gcm-v1:<base64(nonce12||ciphertext||tag16)>`，AAD=`coda-omni-hub/apple-store-session/aes-256-gcm/v1`；密钥随机 32 B，`coda-aes256gcm-v1-key:<64-hex>` 只存独立槽；每次封存 re-random nonce，解封校验标签；缺钥/错钥/篡改/跨方案信封（如把 DPAPI 密文给 AES 包）均清两槽并要求重登。
+- 自动恢复：插件激活时若存在 `coda.native` 与 `coda.secrets` 则后台预热（纯 JS 宿主不发起任何探测）；`getTrackQualities` 对已保存密文调用原生 `store_session_status(probe:true)` 并经真实 Apple Store 认证探测成功才展示 ALAC（`onlineVerified` 只来自探测）；网络错误保留密文/密钥、`onlineVerified:false` 且不误报 ALAC；`login_required/login_failed` 清两槽；`logout` 清两槽与内存临时 2FA 流；插件/客户端关闭重开后从槽中密文自动恢复，无需重新登录（Apple 会话仍有效即可）。
+
+### 5.2 两步登录状态机（无 Win32 弹窗平台必用）
+
+1. `auth@1.storeLoginBegin({email,password})` → 原生 `store_login_begin`：直接成功则返回 `{ok:true,loggedIn:true,credential:"apple-store-session:v1",...}` 并持久化密文(+密钥)；Apple 要求 2FA 则返回 `{ok:false,loggedIn:false,needsTwoFactor:true,pendingToken,challengeId,flowId,verifyMethod:"storeLoginVerify",expiresAt}`。`pendingToken` 是插件 JS 每次登录流随机生成的 opaque id（仅本进程内存 Map、10 分钟 TTL、不落盘、不写 storage/secrets/日志）；封密的原生 `pendingSession`（原生密封临时凭据挑战，含 email/password+SDK 中断状态）只在 JS 闭包 Map 中用于下一次原生调用，AES 平台连同该临时密钥仅在本次内存流内循环使用，不写入 `coda.secrets`。插件 JS **不保存密码**，原生返回也从不回显密码。
+2. `auth@1.storeLoginVerify({pendingToken,code})` 或 `passwordLogin({pendingToken,twoFactor})` → 原生 `store_login_verify(pendingSession,twoFactor[,sessionKey])`：原生短暂解封挑战、调用 SDK 2FA 回调登录、清零明文；成功返回最终 `sealedSession`(+`sessionKey`) 并提交到两槽；错码/临时网络错误返回仍可用的刷新挑战（同一 flow token，无需重输密码）；挑战过期/篡改返回 `login_required` 并清除该 flow；完成后旧 flow 再验证 fail-closed。`passwordLogin` 另兼容无 `pendingToken` 时按邮箱匹配最新挑战、或一次调用同时带 `email+password+6位码`，以及 Windows 平台 `interactive:false`/`preferTwoStep` 强制纯两步不弹窗。
+3. Windows 原生包：`passwordLogin` 在 begin 返回 2FA 挑战后调用原生 `store_login_interactive`，由插件 DLL 自绘 Win32 登录窗口（邮箱/密码/6 位验证码、状态、登录/验证/取消；密码只进 DLL 内存并退出即清零；窗口续验只接收密封 `pendingSession`，无需主端 Apple 表单）；取消/窗口异常仍可用两步 `storeLoginVerify` 完成。直接 `interactiveStoreLogin` 也可在 Windows 开窗首登，其他平台返回 `unsupported_op`。
+4. `auth@1` 同时保留既有 `validate` / `restoreSession` / `credentialLogin` / `getProfile` / `getMembership` / `logout` / `webLogin*`。Store 凭据用非秘密标记 `apple-store-session:v1`；`restoreSession` 对 marker 异步自动恢复并返回 `{ok,loggedIn,storefront,onlineVerified}`（失效返回 `{ok:false,loggedIn:false,reason:"login_required"}`）；旧 `media-user-token` 路径保持**同步、零额外网络请求**，避免影响现有资料库/离线回归。
+5. 插件 JS 还输出仅供提示的 `loginUi*` 与 `storeLogin{beginMethod,verifyMethod,fields,...}`；宿主不需要解析业务，只需用通用登录容器承接 `passwordLogin`/`storeLoginBegin/Verify` 的文本/OTP 输入。
+
+### 5.3 ALAC 经 `coda.native.invokeToBlob`（零 64MB Base64、零 Hub 回环）
+
+- 插件 `resolveStoreAlac(trackId,mode,scheme)`：读取当前方案会话（+AES 独立密钥）→ `coda.native.invokeToBlob('store_resolve_alac',{sealedSession,trackId,sessionKey?},{mimeType:'audio/mp4',ext:'m4a',timeoutMs:60000})` → 宿主分配 staging 临时输出并直传 `outputPath` 给原生核心（若宿主以 `work_dir` 方式传目录则原生回退为 `work_dir` 内自动命名并由宿主发布为 Blob）→ 原生 `store_resolve_alac` 解码 ALAC M4A 直写该文件并刷新 `sealedSession`(+`sessionKey`) → 插件校验 `quality==='alac'&&codec==='alac'`、持久化刷新密文并返回 `{url:'coda-blob://...',mimeType,quality:'alac',isTrial:false,resolvedBy:...}`。成功音频不转入 JS 内存，全曲实测 **68,724,270 B**，超过主端当前 `MAX_SINGLE_BLOB_BYTES=64MiB`；宿主需自行放宽该通用上限（用户确认由主端自行调整，本仓不改主端）。
+- AAC 256K 与试听/资料库路径保持 v1.4.1 行为（`resolve_web_aac` + `publishLocalFile`/Blob 回退；不强制新接口）；当宿主只有旧 `coda.native.call` 无 `invokeToBlob` 时 ALAC 在调用原生前即明确返回 `quality_unsupported`，不访问 Hub、不报不存在的注册阻断。
+
+### 5.4 主端后续需补齐的**通用壳子**清单（Coda-Omni；不含任何 Apple 业务/UI；本次未改主端）
+
+> 原则：主端仅提供平台无关通用能力；登录表单、2FA、Apple Account 流程、会话加解密与 ALAC 全部在本仓库插件与自带原生库中。下面只是把当前通用壳子能力缺口单列，便于排期；本仓实现不阻塞、不依赖主端加 Apple 专有代码。
+
+1. **Android 通用 C-ABI 动态库加载器（阻断 Android Store AAC/ALAC 真机验收）**：截至本次检查，Android `QuickJsPluginHost` 的 `PluginNativeBridge.kt` 里 `native_info` 返回 `null`，`native_invoke` / `native_invoke_blob` 返回 `native-not-approved`（尚未实际 `dlopen` 插件自带 `libitunes_core.so`）。需落地平台无关的 `dlopen(path, RTLD_LOCAL|RTLD_NOW) + dlsym`（解析 `coda_plugin_abi_version/coda_plugin_call/coda_plugin_buffer_free` 及/或 `coda_addon_abi_version/info/invoke/free`）、按 `plugin.json.native.modules.core.targets["android-arm64-v8a"].sha256` 校验、解压只读 `0444` 到应用私有目录、后台 IO 执行、超时放宽至 ≥60s（本插件 `store_resolve_alac` 请求 60,000 ms，ALAC 实测约 9s、登录可能更长）。
+2. **`coda.native.invokeToBlob` 在 Android 的真实实现与输出直写**：给 native 传 staging `outputPath`（或允许 `work_dir` 由原生直写后 `finish_external`/发布为 Blob）；要求允许输出文件 >64MiB（实测 ALAC 68,724,270 B，主端 `MAX_SINGLE_BLOB_BYTES`/暂存/读取/播放链路均需同步放宽，用户已表示自行放开）并按临时文件清理；保证 MIME `audio/mp4`/ext `m4a` 且 Range 播放由 Media3/支持 ALAC 的本机解码链路承担。
+3. **`coda.secrets` 在 Android 的安全落地与白名单**：`plugin.json` 顶层 `secrets` 两槽（`apple_store_session_v1`、`apple_store_session_key_v1`）需被宿主实际放行（Android 目前仅 Rust 端检查到 allowed_secrets 机制；Android `QuickJsPluginHost` 的 `secrets` 实现需确认/补齐权限声明、独立原子存储与只读生命周期）；可选：在 Android Keystore/加密存储内包裹这两槽，提供平台级密钥保护（插件现在的 AES-GCM+独立密钥槽已与普通 storage 隔离，不要求主端知道 Apple 协议）。
+4. **通用登录容器 / 两步验证输入承接**：主端无需任何 Apple 专有表单，但需要一个平台无关的插件登录 UI 壳子，能：调用 `auth@1.passwordLogin(params)` / `storeLoginBegin(params)` 显示邮箱+密码（密码不落盘、不进日志）；读取返回的通用提示字段 `needsTwoFactor`/`pendingToken` 后弹出 6 位数字输入框并调用 `passwordLogin({...,twoFactor,pendingToken})` 或 `storeLoginVerify({pendingToken,code})`；展示 `message`、支持重试/取消；将 `credential/cookie=apple-store-session:v1` 按现有 auth session 机制保存并在启动时调用 `restoreSession`/`validate`（返回 `loggedIn/ok` 决定登录状态）；宿主不接触明文 Apple SDK 快照、不写 Apple 代码。若暂时不做通用 OTP 框，插件也能在宿主只支持旧 `passwordLogin` 时通过重复调用/一步带码回退完成登录（见 5.2）。
+5. **（可选）通用 `coda.media` 发布接口形态统一**：Windows 目前走 `invokeToBlob` Blob 句柄，Android 侧可复用相同 `coda-blob://` URL 或 `publishLocalFile` 票据；只要返回 `{url,mimeType,expiresAt}` 与 Range 可播，插件已验证兼容。
+6. 以上之外无需改主端：Windows `coda.native` / `invokeToBlob`、`coda.secrets`、`auth@1` 已可支撑 v1.4.2 原生插件包；旧 Hub 模式的 `alacPaused` 默认值与账号登录接口属于旧服务端网关，不在本次主线。

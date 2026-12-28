@@ -199,8 +199,9 @@ export function configureMusicPlugin(files, drmOrigin, options = {}) {
   const vipEnabled = Boolean(drmEnabled || nativeHostEnabled);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    // AAC 256K 优先由插件包自带纯 Rust 核心经通用 coda.native + coda.media 承担，零 Node.js；
-    // ALAC 无损因 Apple 端阻断新设备 Store 注册暂不可用，静态清单明确标为不可选并提供通用 reason。
+    // AAC 256K 与 Store ALAC 均由插件包自带原生核心经通用 coda.native + coda.media 承担，零 Node.js。
+    // 静态清单无法预知宿主是否加载了原生包/是否已登录 Store，ALAC 保持 available=false，
+    // 由运行时 getTrackQualities 在原生核心探测和设备持久会话校验通过后动态列为可用。
     const vipIds = ['alac', 'aac-256'];
     if (vipEnabled) {
       for (const item of profile.qualities) {
@@ -209,10 +210,10 @@ export function configureMusicPlugin(files, drmOrigin, options = {}) {
           item.available = !isAlac;
           item.selectable = !isAlac;
           if (isAlac) {
-            item.label = '无损 ALAC 整曲（暂不可用）';
-            item.badge = '暂停';
-            item.reason = 'ALAC 无损暂不可用，请改用会员整曲 AAC 256K';
-            item.detail = 'ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K';
+            item.label = '无损 ALAC 整曲（需要 Store 登录）';
+            item.badge = 'Store';
+            delete item.reason;
+            item.detail = '安装对应平台原生插件变体后，在插件 Store 登录流程中使用 Apple Account 登录（支持两步 2FA）；会话以 DPAPI（Windows）或 ring AES-256-GCM 封存到 coda.secrets 槽位，重启后自动恢复；运行时由 getTrackQualities 实测后决定是否展示';
           } else {
             item.detail = drmEnabled
               ? '使用当前 Apple Music 订阅账号，通过本地纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（支持插件原生核心与已配置 Hub）'

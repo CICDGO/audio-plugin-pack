@@ -130,12 +130,13 @@ async function testPlugin() {
   assert.doesNotMatch(vipTier.detail, /wrapper/i);
   const alacTier = profile.qualities.find((item) => item.id === 'alac');
   assert.ok(alacTier);
-  // 静态清单明确标注 ALAC 暂不可用，不误导宿主。
+  // v1.4.2：静态清单不预知宿主是否加载原生包/已登录 Store，标为需要 Store 登录且保持不可选；运行时实测后动态展示。
   assert.equal(alacTier.available, false);
   assert.equal(alacTier.selectable, false);
-  assert.match(alacTier.label, /暂不可用/);
-  assert.match(alacTier.detail, /暂不可用/);
-  assert.doesNotMatch(alacTier.detail, /wrapper/i);
+  assert.match(alacTier.label, /Store 登录/);
+  assert.match(alacTier.detail, /DPAPI|AES-256-GCM/);
+  assert.doesNotMatch(alacTier.detail, /暂不可用|wrapper/i);
+  assert.equal(String(alacTier.detail).includes('Apple 端当前阻断'), false);
 
   let hubMode = 'ok';
   let nativeGateway = 'paused';
@@ -192,9 +193,18 @@ async function testPlugin() {
   assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://idmsa.apple.com'));
   assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://appleid.apple.com'));
   assert.match(auth.webLoginTokenLabel, /media-user-token/);
-  assert.match(auth.webLoginHint, /隔离窗口|自动读取/);
+  // v1.4.2：通用登录外壳提示、两步登录元数据与独立封存槽位声明。
+  assert.equal(auth.loginUi, 'plugin-store-native-or-two-step');
+  assert.equal(auth.storeLogin.beginMethod, 'storeLoginBegin');
+  assert.equal(auth.storeLogin.verifyMethod, 'storeLoginVerify');
+  assert.equal(typeof auth.storeLoginBegin, 'function');
+  assert.equal(typeof auth.storeLoginVerify, 'function');
+  assert.match(auth.webLoginHint, /网页登录/);
   assert.doesNotMatch(auth.webLoginHint, /F12|控制台|开发者工具|脚本/i);
+  assert.doesNotMatch(String(auth.loginUiHint), /F12|控制台|开发者工具|脚本/i);
   assert.match(auth.webLoginUrl, /^https:\/\/music\.apple\.com\//);
+  assert.deepEqual(Array.from(manifest.secrets), ['apple_store_session_v1', 'apple_store_session_key_v1']);
+  assert.ok(manifest.permissions.includes('native') && manifest.permissions.includes('native-addon'));
   assert.throws(() => auth.restoreSession({ cookie: 'musickit-v1:' + rawToken(vipToken) }), /缺少有效授权/);
   const song = {
     id: '1440857781',
@@ -229,11 +239,11 @@ async function testPlugin() {
   const trial = await playback.getAudioSource(song, 'higher');
   assert.equal(trial.isTrial, true);
   assert.equal(hubCalls, 2);
-  // ALAC 默认暂停：动态列表不含 ALAC，显式请求返回 quality_unsupported 与清晰说明。
+  // 外部 Hub 处于暂停态：动态列表不含 ALAC，显式请求被 Hub 真实状态拒绝。
   const alacAttempt = await playback.getAudioSource(song, 'alac');
   assert.equal(alacAttempt.unavailable, true);
   assert.equal(alacAttempt.reason, 'quality_unsupported');
-  assert.match(alacAttempt.message, /暂不可用/);
+  assert.match(alacAttempt.message, /暂不可用/); // 外部旧 Hub 自己的暂停说明由插件透传
   assert.equal(hubCalls, 2);
 
   // 通用宿主原语模式 1（coda.native.call + coda.media.publishLocalFile）：不走任何 HTTP Hub，也不依赖平台专有 coda.apple。
@@ -291,11 +301,12 @@ async function testPlugin() {
   assert.equal(genericAudio.mimeType, 'audio/mp4');
   assert.match(genericAudio.url, /^file:\/\//);
   assert.equal(nativeHostCalls, 1);
-  // 通用原生宿主下显式请求 ALAC 直接返回暂不可用，不访问 127.0.0.1 Hub。
+  // 通用原生宿主（旧 v1.4.1 info 无 Store 能力、无 invokeToBlob）下显式请求 ALAC 返回 quality_unsupported，不访问 127.0.0.1 Hub。
   const genericAlac = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'alac');
   assert.equal(genericAlac.unavailable, true);
   assert.equal(genericAlac.reason, 'quality_unsupported');
-  assert.match(genericAlac.message, /暂不可用/);
+  assert.match(genericAlac.message, /Store ALAC|invokeToBlob/);
+  assert.equal(genericAlac.message.includes('Apple 端当前阻断'), false);
   // 通用原生宿主直接透传 `{ ok: false, code, message }` 错误结构。
   nativeHostMode = 'vip_err';
   const genericVipErr = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
