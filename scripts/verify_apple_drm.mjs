@@ -121,22 +121,17 @@ async function testPlugin() {
   assert.ok(files[0].data.toString('utf8').includes("const DRM_SERVICE_ORIGIN = 'https://hub.example.test';"));
   assert.ok(!files[0].data.toString('utf8').includes('MUSIC_AUTH_ORIGIN'));
   const profile = manifest.sources[0].profile;
-  assert.equal(profile.defaultQuality, 'aac-256');
+  assert.equal(profile.defaultQuality, 'lossless');
   assert.equal(profile.supportsQualitySwitch, true);
-  const vipTier = profile.qualities.find((item) => item.id === 'aac-256');
+  assert.deepEqual(Array.from(profile.qualities, (item) => item.id), ['lossless', 'higher']);
+  const vipTier = profile.qualities.find((item) => item.id === 'lossless');
   assert.equal(vipTier.available, true);
   assert.equal(vipTier.selectable, true);
-  assert.match(vipTier.detail, /本地.*解码/);
-  assert.doesNotMatch(vipTier.detail, /wrapper/i);
-  const alacTier = profile.qualities.find((item) => item.id === 'alac');
-  assert.ok(alacTier);
-  // v1.4.2：静态清单不预知宿主是否加载原生包/已登录 Store，标为需要 Store 登录且保持不可选；运行时实测后动态展示。
-  assert.equal(alacTier.available, false);
-  assert.equal(alacTier.selectable, false);
-  assert.match(alacTier.label, /Store 登录/);
-  assert.match(alacTier.detail, /DPAPI|AES-256-GCM/);
-  assert.doesNotMatch(alacTier.detail, /暂不可用|wrapper/i);
-  assert.equal(String(alacTier.detail).includes('Apple 端当前阻断'), false);
+  assert.equal(vipTier.label, '无损');
+  assert.match(vipTier.detail, /ALAC 无损.*AAC 256 kbps/);
+  assert.doesNotMatch(JSON.stringify(profile.qualities), /Store|暂不可用|wrapper/i);
+  const previewTier = profile.qualities.find((item) => item.id === 'higher');
+  assert.equal(previewTier.label, '试听');
 
   let hubMode = 'ok';
   let nativeGateway = 'paused';
@@ -193,15 +188,18 @@ async function testPlugin() {
   assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://idmsa.apple.com'));
   assert.ok(auth.webLoginCookie.allowedOrigins.includes('https://appleid.apple.com'));
   assert.match(auth.webLoginTokenLabel, /media-user-token/);
-  // v1.4.2：通用登录外壳提示、两步登录元数据与独立封存槽位声明。
+  // v1.4.3：统一登录方式声明（隐藏多余 +86 区号，原生扩展守卫）、两步登录元数据与独立封存槽位。
+  assert.equal(auth.passwordAccountKind, 'email');
+  assert.equal(auth.requiresCountryCode, false);
+  assert.equal(auth.passwordRequiresNativeAddon, true);
   assert.equal(auth.loginUi, 'plugin-store-native-or-two-step');
   assert.equal(auth.storeLogin.beginMethod, 'storeLoginBegin');
   assert.equal(auth.storeLogin.verifyMethod, 'storeLoginVerify');
   assert.equal(typeof auth.storeLoginBegin, 'function');
   assert.equal(typeof auth.storeLoginVerify, 'function');
-  assert.match(auth.webLoginHint, /网页登录/);
-  assert.doesNotMatch(auth.webLoginHint, /F12|控制台|开发者工具|脚本/i);
-  assert.doesNotMatch(String(auth.loginUiHint), /F12|控制台|开发者工具|脚本/i);
+  assert.match(auth.webLoginHint, /重新登录|Apple Account/);
+  assert.doesNotMatch(auth.webLoginHint, /F12|控制台|开发者工具|脚本|Store/i);
+  assert.doesNotMatch(String(auth.loginUiHint), /F12|控制台|开发者工具|脚本|Store/i);
   assert.match(auth.webLoginUrl, /^https:\/\/music\.apple\.com\//);
   assert.deepEqual(Array.from(manifest.secrets), ['apple_store_session_v1', 'apple_store_session_key_v1']);
   assert.ok(manifest.permissions.includes('native') && manifest.permissions.includes('native-addon'));
@@ -214,12 +212,12 @@ async function testPlugin() {
     },
   };
   const qualities = await playback.getTrackQualities(song);
-  assert.equal(qualities.defaultQuality, 'aac-256');
+  assert.equal(qualities.defaultQuality, 'lossless');
   assert.equal(qualities.supportsQualitySwitch, true);
-  assert.equal(qualities.qualities[0].id, 'aac-256');
+  assert.deepEqual(Array.from(qualities.qualities, (item) => item.id), ['lossless', 'higher']);
+  assert.equal(qualities.qualities[0].label, '高质量');
   assert.equal(qualities.qualities[0].requiresVip, true);
-  assert.equal(qualities.qualities.some((item) => item.id === 'alac'), false);
-  assert.ok(qualities.qualities.some((item) => item.id === 'higher'));
+  assert.equal(qualities.qualities[1].label, '试听');
 
   const noLogin = await playback.getAudioSource(song, 'aac-256');
   assert.equal(noLogin.reason, 'login_required');
@@ -293,19 +291,21 @@ async function testPlugin() {
   );
   genericCallRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
   const genericQualities = await genericCallRuntime.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(genericQualities.defaultQuality, 'aac-256');
-  assert.equal(genericQualities.qualities.some((q) => q.id === 'alac'), false);
+  assert.equal(genericQualities.defaultQuality, 'lossless');
+  assert.deepEqual(Array.from(genericQualities.qualities, (q) => q.id), ['lossless', 'higher']);
+  assert.equal(genericQualities.qualities[0].label, '高质量');
+  assert.equal(genericQualities.qualities[0].needsRelogin, true);
   const genericAudio = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
   assert.equal(genericAudio.isTrial, false);
   assert.equal(genericAudio.quality, 'aac-256');
   assert.equal(genericAudio.mimeType, 'audio/mp4');
   assert.match(genericAudio.url, /^file:\/\//);
   assert.equal(nativeHostCalls, 1);
-  // 通用原生宿主（旧 v1.4.1 info 无 Store 能力、无 invokeToBlob）下显式请求 ALAC 返回 quality_unsupported，不访问 127.0.0.1 Hub。
+  // 通用原生宿主（旧 v1.4.1 info 无 ALAC 能力、无 invokeToBlob）下显式请求 ALAC 返回 quality_unsupported，不访问 127.0.0.1 Hub。
   const genericAlac = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'alac');
   assert.equal(genericAlac.unavailable, true);
   assert.equal(genericAlac.reason, 'quality_unsupported');
-  assert.match(genericAlac.message, /Store ALAC|invokeToBlob/);
+  assert.match(genericAlac.message, /无损 ALAC|invokeToBlob/);
   assert.equal(genericAlac.message.includes('Apple 端当前阻断'), false);
   // 通用原生宿主直接透传 `{ ok: false, code, message }` 错误结构。
   nativeHostMode = 'vip_err';
@@ -364,7 +364,7 @@ async function testPlugin() {
   );
   blobRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
   const blobQualities = await blobRuntime.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(blobQualities.defaultQuality, 'aac-256');
+  assert.equal(blobQualities.defaultQuality, 'lossless');
   const blobAudio = await blobRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
   assert.equal(blobFinished, true);
   assert.equal(Buffer.concat(blobChunks).toString('utf8'), 'FAKE_M4A_AAC_STREAM_BYTES');
@@ -372,26 +372,30 @@ async function testPlugin() {
   assert.equal(blobAudio.isTrial, false);
   assert.equal(blobAudio.quality, 'aac-256');
 
-  // Hub 实验性开启 ALAC 但尚未登录 Store 账号：不把 ALAC 列为可播放档位；
-  // 显式请求 alac 如实返回 login_required。
+  // Hub 实验性开启 ALAC 但尚未登录统一账号：统一档标为「高质量」，显式请求 alac 如实返回 login_required。
   nativeGateway = 'nativeLoggedOut';
   const nativeLoggedOutQualities = await playback.getTrackQualities(song);
-  assert.equal(nativeLoggedOutQualities.defaultQuality, 'aac-256');
-  const alacLoggedOut = nativeLoggedOutQualities.qualities.find((item) => item.id === 'alac');
-  assert.equal(alacLoggedOut, undefined);
+  assert.equal(nativeLoggedOutQualities.defaultQuality, 'lossless');
+  assert.equal(nativeLoggedOutQualities.qualities[0].label, '高质量');
   const alacNeedLogin = await playback.getAudioSource(song, 'alac');
   assert.equal(alacNeedLogin.reason, 'login_required');
   assert.equal(hubCalls, 2);
 
-  // Store 已登录但尚无本次实网许可/解码验证：仍不把 ALAC 列入可播放档位。
+  // 已登录但尚无本次实网验证：仍标为「高质量」，不虚报「无损」。
   nativeGateway = 'loggedInUnverified';
   const loggedInUnverifiedQualities = await playback.getTrackQualities(song);
-  assert.equal(loggedInUnverifiedQualities.qualities.some((item) => item.id === 'alac'), false);
+  assert.equal(loggedInUnverifiedQualities.qualities[0].label, '高质量');
   nativeGateway = 'loggedIn';
-  // Hub 报告本次实测验证成功后，插件仅发送曲目 ID 与质量，不发送网页 token。
+  // Hub 报告实测验证成功后，统一主档升级为「无损」；调用 lossless 自动择优 ALAC，显式 alac 仍兼容。
   const verifiedQualities = await playback.getTrackQualities(song);
-  assert.equal(verifiedQualities.defaultQuality, 'aac-256');
-  assert.equal(verifiedQualities.qualities.some((item) => item.id === 'alac'), true);
+  assert.equal(verifiedQualities.defaultQuality, 'lossless');
+  assert.equal(verifiedQualities.qualities[0].id, 'lossless');
+  assert.equal(verifiedQualities.qualities[0].label, '无损');
+  const unifiedAlac = await playback.getAudioSource(song, 'lossless');
+  assert.equal(unifiedAlac.isTrial, false);
+  assert.equal(unifiedAlac.quality, 'lossless');
+  assert.equal(unifiedAlac.actualQuality, 'alac');
+  assert.match(unifiedAlac.url, /\/api\/itunes\/drm\/stream\/alac/);
   const alacVip = await playback.getAudioSource(song, 'alac');
   assert.equal(alacVip.isTrial, false);
   assert.equal(alacVip.quality, 'alac');
@@ -429,10 +433,10 @@ async function testPlugin() {
   const zeroNodeManifest = JSON.parse(zeroNodeFiles[1].data);
   assert.equal(zeroNodeManifest.hosts.includes('127.0.0.1'), false);
   assert.ok(zeroNodeFiles[0].data.toString('utf8').includes("const DRM_SERVICE_ORIGIN = '';"));
-  assert.equal(zeroNodeManifest.sources[0].profile.defaultQuality, 'aac-256');
+  assert.equal(zeroNodeManifest.sources[0].profile.defaultQuality, 'lossless');
   assert.equal(zeroNodeManifest.sources[0].profile.supportsQualitySwitch, true);
-  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256').available, true);
-  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'alac').available, false);
+  assert.deepEqual(Array.from(zeroNodeManifest.sources[0].profile.qualities, (item) => item.id), ['lossless', 'higher']);
+  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'lossless').available, true);
   const zeroNodeNoHost = plugin(zeroNodeFiles[0].data, async () => assert.fail('默认无 Hub 包不得请求任何外部 Hub'));
   const zeroNodeNoHostQualities = await zeroNodeNoHost.caps['playback.audio@1'].getTrackQualities(song);
   assert.equal(zeroNodeNoHostQualities.defaultQuality, 'higher');
@@ -459,8 +463,15 @@ async function testPlugin() {
   );
   zeroNodeWithHost.caps['auth@1'].restoreSession({ cookie: vipToken });
   const zeroNodeNativeQualities = await zeroNodeWithHost.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(zeroNodeNativeQualities.defaultQuality, 'aac-256');
-  assert.deepEqual(Array.from(zeroNodeNativeQualities.qualities, (item) => item.id), ['aac-256', 'higher']);
+  assert.equal(zeroNodeNativeQualities.defaultQuality, 'lossless');
+  assert.deepEqual(Array.from(zeroNodeNativeQualities.qualities, (item) => item.id), ['lossless', 'higher']);
+  assert.equal(zeroNodeNativeQualities.qualities[0].label, '高质量');
+  assert.equal(zeroNodeNativeQualities.qualities[0].needsRelogin, true);
+  const zeroNodeNativeUnified = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'lossless');
+  assert.equal(zeroNodeNativeUnified.isTrial, false);
+  assert.equal(zeroNodeNativeUnified.quality, 'lossless');
+  assert.equal(zeroNodeNativeUnified.actualQuality, 'aac-256');
+  assert.equal(zeroNodeNativeUnified.needsRelogin, true);
   const zeroNodeNativeAudio = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
   assert.equal(zeroNodeNativeAudio.isTrial, false);
   assert.equal(zeroNodeNativeAudio.quality, 'aac-256');
@@ -606,28 +617,28 @@ async function testPlugin() {
   assert.equal(sawSubscriptionCheck, true);
   assert.deepEqual(
     JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getProfile({ cookie: vipToken }))),
-    { nickname: 'Apple Music (United States)', storefront: 'us' },
+    { nickname: 'Apple Music (United States)', storefront: 'us', needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' },
   );
   assert.deepEqual(
     JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
-    { isVip: true, label: 'Apple Music · US' },
+    { isVip: true, label: 'Apple Music · US（重新登录解锁无损）', needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' },
   );
   subscriptionMode = 'inactive';
   assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
   assert.deepEqual(
     JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
-    { isVip: false, label: 'Apple Music · US' },
+    { isVip: false, label: 'Apple Music · US', needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' },
   );
   subscriptionMode = 'restricted';
   assert.deepEqual(
     JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
-    { isVip: false, label: 'Apple Music · US' },
+    { isVip: false, label: 'Apple Music · US', needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' },
   );
   subscriptionMode = 'error';
   assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
   assert.deepEqual(
     JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
-    { isVip: false, label: 'Apple Music · US' },
+    { isVip: false, label: 'Apple Music · US', needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' },
   );
   subscriptionMode = 'active';
   webRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });

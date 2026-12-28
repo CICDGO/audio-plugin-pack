@@ -199,25 +199,18 @@ export function configureMusicPlugin(files, drmOrigin, options = {}) {
   const vipEnabled = Boolean(drmEnabled || nativeHostEnabled);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    // AAC 256K 与 Store ALAC 均由插件包自带原生核心经通用 coda.native + coda.media 承担，零 Node.js。
-    // 静态清单无法预知宿主是否加载了原生包/是否已登录 Store，ALAC 保持 available=false，
-    // 由运行时 getTrackQualities 在原生核心探测和设备持久会话校验通过后动态列为可用。
-    const vipIds = ['alac', 'aac-256'];
+    // 统一会员整曲档位（id='lossless'）：可用时自动优先无损 ALAC，否则流畅播放 AAC 256K，不再把无损与会员整曲拆成两条割裂展示。
+    const vipIds = ['lossless', 'aac-256', 'alac'];
     if (vipEnabled) {
       for (const item of profile.qualities) {
         if (item && vipIds.includes(item.id)) {
-          const isAlac = item.id === 'alac';
-          item.available = !isAlac;
-          item.selectable = !isAlac;
-          if (isAlac) {
-            item.label = '无损 ALAC 整曲（需要 Store 登录）';
-            item.badge = 'Store';
-            delete item.reason;
-            item.detail = '安装对应平台原生插件变体后，在插件 Store 登录流程中使用 Apple Account 登录（支持两步 2FA）；会话以 DPAPI（Windows）或 ring AES-256-GCM 封存到 coda.secrets 槽位，重启后自动恢复；运行时由 getTrackQualities 实测后决定是否展示';
-          } else {
-            item.detail = drmEnabled
-              ? '使用当前 Apple Music 订阅账号，通过本地纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（支持插件原生核心与已配置 Hub）'
-              : '使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A（零 Node.js）';
+          item.available = true;
+          item.selectable = true;
+          delete item.reason;
+          if (item.id === 'lossless') {
+            item.label = '无损';
+            item.badge = '无损';
+            item.detail = 'ALAC 无损 · AAC 256 kbps';
           }
         }
       }
@@ -225,7 +218,7 @@ export function configureMusicPlugin(files, drmOrigin, options = {}) {
       profile.qualities = profile.qualities.filter((item) => !item || !vipIds.includes(item.id));
     }
     const available = profile.qualities.filter((item) => item && item.available !== false);
-    profile.defaultQuality = vipEnabled ? 'aac-256' : 'higher';
+    profile.defaultQuality = vipEnabled ? 'lossless' : 'higher';
     profile.supportsQualitySwitch = Boolean(vipEnabled && available.length > 1);
   }
   if (!vipEnabled) {

@@ -53,6 +53,8 @@ function parseAmpSong(item, region, albumId) {
     data: playbackData(catalogId, preview, region, albumId, attr.url),
   };
   if (item.type && !['songs', 'library-songs'].includes(item.type)) delete track.data.webPlayerPath;
+  const composer = String(attr.composerName || '').trim();
+  if (composer) track.data.composerName = composer;
   if (likedAt !== undefined) track.likedAt = likedAt;
   return track;
 }
