@@ -1,7 +1,7 @@
 // Apple Music 全能力 .codaplugin 扩展：接入官方 AMP API、iTunes Search、iCloud 资料库歌单分组、AMLL 与官方 TTML 歌词。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
-// 打包时写入本地 Hub 来源；会员整曲由本机 Hub 向 Apple 申请许可并在本地解码后返回短期音频流。
+// 可选外部 Hub 来源；默认留空，双端优先通过宿主内置原生核心（coda.apple）零 Node.js 解码会员整曲。
 const DRM_SERVICE_ORIGIN = '';
 const APPLE_OFFICIAL_LOGIN_URL = 'https://music.apple.com/cn/login';
 
@@ -183,6 +183,16 @@ function activate(coda) {
   // iTunes 公开搜索在大陆目录可能返回空列表，目录查询和播放器地区分开处理。
   function publicCountry(region) {
     return region === 'cn' ? 'HK' : region.toUpperCase();
+  }
+
+  function hasNativeAppleCore() {
+    if (!coda.apple || typeof coda.apple.resolvePlayback !== 'function') return false;
+    if (typeof coda.apple.isAvailable !== 'function') return true;
+    try {
+      return coda.apple.isAvailable('aac-256') !== false;
+    } catch (_e) {
+      return false;
+    }
   }
 
   const source = {
@@ -442,28 +452,32 @@ function activate(coda) {
       'playback.audio@1': {
         async getTrackQualities(song) {
           const trackId = catalogTrackId(song);
-          const hasNativeHost = Boolean(
-            coda.apple &&
-            typeof coda.apple.resolvePlayback === 'function' &&
-            (typeof coda.apple.isAvailable !== 'function' || (() => { try { return coda.apple.isAvailable('aac-256') !== false; } catch (_e) { return false; } })()),
-          );
+          const hasNativeHost = hasNativeAppleCore();
           const qualities = [];
+          let vipReady = false;
           if ((hasNativeHost || DRM_SERVICE_ORIGIN) && trackId) {
             // ALAC 无损因 Apple 端阻断新设备 Store 注册暂不可用，默认不展示；
-            // 仅当本机 Hub 显式未暂停且同时完成登录与实测验证时才动态开放。
+            // 未提供宿主内置核心时，先确认显式配置的外部 Hub 可达再暴露会员档，避免无 Node.js 环境误报可用。
             let alacVerified = false;
-            if (DRM_SERVICE_ORIGIN && !hasNativeHost) {
+            if (hasNativeHost) {
+              vipReady = true;
+            } else if (DRM_SERVICE_ORIGIN) {
               let nativeAccount = null;
+              let hubOk = false;
               try {
                 const statusRes = await coda.net.fetch(DRM_SERVICE_ORIGIN + '/api/itunes/drm/status', {
                   method: 'GET', cookies: false, timeout: 2000,
                 });
-                if (statusRes && statusRes.ok) nativeAccount = await statusRes.json();
+                if (statusRes && statusRes.ok) {
+                  hubOk = true;
+                  nativeAccount = await statusRes.json().catch(() => null);
+                }
               } catch (_e) {}
+              vipReady = Boolean(hubOk && (!nativeAccount || nativeAccount.enabled !== false));
               const notPaused = Boolean(nativeAccount && nativeAccount.alacPaused === false);
               const nativeReady = Boolean(nativeAccount && nativeAccount.native && nativeAccount.native.available);
               const loggedIn = Boolean(nativeAccount && nativeAccount.account && nativeAccount.account.loggedIn);
-              alacVerified = Boolean(notPaused && nativeReady && loggedIn && nativeAccount.native.liveVerified);
+              alacVerified = Boolean(vipReady && notPaused && nativeReady && loggedIn && nativeAccount.native.liveVerified);
             }
             if (alacVerified) {
               qualities.push({
@@ -476,31 +490,32 @@ function activate(coda) {
                 selectable: true,
               });
             }
-            qualities.push({
-              id: 'aac-256',
-              label: '会员整曲 AAC 256K',
-              detail: '使用当前 Apple Music 订阅账号，通过本机纯本地 FairPlay 核心解码为完整 AAC 256K M4A（ALAC 暂不可用）',
-              badge: 'VIP',
-              requiresVip: true,
-              available: true,
-              selectable: true,
-            });
+            if (vipReady) {
+              qualities.push({
+                id: 'aac-256',
+                label: '会员整曲 AAC 256K',
+                detail: hasNativeHost
+                  ? '使用当前 Apple Music 订阅账号，通过客户端内置纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（ALAC 暂不可用）'
+                  : '使用当前 Apple Music 订阅账号，通过本地纯本地 FairPlay 核心解码为完整 AAC 256K M4A（ALAC 暂不可用）',
+                badge: 'VIP',
+                requiresVip: true,
+                available: true,
+                selectable: true,
+              });
+            }
           }
           qualities.push({ id: 'higher', label: '官方试听预览', detail: 'AAC 试听 · 会员整曲请选择会员整曲或使用官方播放器', badge: '预览', requiresVip: false, available: true, selectable: true });
           return {
             qualities,
-            defaultQuality: (hasNativeHost || DRM_SERVICE_ORIGIN) && trackId ? 'aac-256' : 'higher',
+            defaultQuality: vipReady ? 'aac-256' : 'higher',
             supportsQualitySwitch: qualities.length > 1,
           };
         },
         async getAudioSource(song, quality) {
           const id = catalogTrackId(song);
-          const hasNativeHost = Boolean(
-            coda.apple &&
-            typeof coda.apple.resolvePlayback === 'function' &&
-            (typeof coda.apple.isAvailable !== 'function' || (() => { try { return coda.apple.isAvailable('aac-256') !== false; } catch (_e) { return false; } })()),
-          );
-          const requested = String(quality || 'aac-256').trim().toLowerCase();
+          const hasNativeHost = hasNativeAppleCore();
+          const defaultQuality = (hasNativeHost || DRM_SERVICE_ORIGIN) && id ? 'aac-256' : 'higher';
+          const requested = String(quality || defaultQuality).trim().toLowerCase();
           const isAlac = requested === 'alac';
           const isAacVip = requested === 'aac-256' || requested === 'vip';
           if (['aac-he', 'atmos'].includes(requested)) {
@@ -566,7 +581,13 @@ function activate(coda) {
           const requestedVipQuality = 'aac-256';
           if (isAacVip) {
             if ((!hasNativeHost && !DRM_SERVICE_ORIGIN) || !id) {
-              return { unavailable: true, reason: 'quality_unsupported', message: '当前插件构建未启用 Apple Music 会员整曲解码' };
+              return {
+                unavailable: true,
+                reason: 'quality_unsupported',
+                message: !id
+                  ? 'Apple Music 缺少公开曲目 ID，无法解码会员整曲'
+                  : '当前客户端未内置 Apple Music 本地原生核心（无需 Node.js），请更新客户端或使用官方试听预览',
+              };
             }
             const mt = extractMediaUserToken(savedCookie);
             if (!mt) {

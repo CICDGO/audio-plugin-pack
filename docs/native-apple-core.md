@@ -57,9 +57,9 @@ scripts/build_native_android.ps1                          # Android 多 ABI（ar
 - `int32_t coda_apple_store_playback_proof(...)`
 - `void coda_apple_buffer_free(CodaBuffer *buffer)`
 
-### `itunes` 插件与宿主 `coda.apple` 桥接契约（Android / 进程内宿主）
+### `itunes` 插件与宿主 `coda.apple` 桥接契约（Windows `bridge-rs` / Android 统一零 Node.js 方案）
 
-当客户端（如 `Coda-Omni` Android）在插件运行时注入 `coda.apple`：
+当客户端（`Coda-Omni` Windows `bridge-rs` 或 Android）在插件运行时注入 `coda.apple`：
 
 ```js
 coda.apple = {

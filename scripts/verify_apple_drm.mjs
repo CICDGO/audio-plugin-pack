@@ -123,7 +123,7 @@ async function testPlugin() {
   const vipTier = profile.qualities.find((item) => item.id === 'aac-256');
   assert.equal(vipTier.available, true);
   assert.equal(vipTier.selectable, true);
-  assert.match(vipTier.detail, /本机.*解码/);
+  assert.match(vipTier.detail, /本地.*解码/);
   assert.doesNotMatch(vipTier.detail, /wrapper/i);
   const alacTier = profile.qualities.find((item) => item.id === 'alac');
   assert.ok(alacTier);
@@ -140,6 +140,9 @@ async function testPlugin() {
   let lastHubBody = null;
   const runtime = plugin(files[0].data, async (url, opts) => {
     if (url === drmOrigin + '/api/itunes/drm/status') {
+      if (nativeGateway === 'offline') {
+        throw new Error('ECONNREFUSED');
+      }
       return response(200, {
         alacPaused: nativeGateway === 'paused',
         alacPausedReason: nativeGateway === 'paused' ? 'ALAC 无损暂不可用，请使用会员 AAC 256K' : '',
@@ -313,15 +316,63 @@ async function testPlugin() {
   hubMode = 'bad';
   assert.equal((await playback.getAudioSource(song, 'aac-256')).reason, 'network_error');
 
+  // 配置了外部 Hub 但服务未运行/不可达时，getTrackQualities 不得误报 aac-256 可用。
+  nativeGateway = 'offline';
+  const offlineHubQualities = await playback.getTrackQualities(song);
+  assert.equal(offlineHubQualities.defaultQuality, 'higher');
+  assert.deepEqual(Array.from(offlineHubQualities.qualities, (item) => item.id), ['higher']);
+  nativeGateway = 'paused';
+
   const privateSong = { id: 'i.private', data: { previewUrl: '' } };
   const privateQualities = await playback.getTrackQualities(privateSong);
   assert.deepEqual(Array.from(privateQualities.qualities, (item) => item.id), ['higher']);
   assert.equal((await playback.getAudioSource(privateSong, 'aac-256')).reason, 'quality_unsupported');
   assert.equal(runtime.fetchCalls > 0, true);
 
+  // 默认静态 CDN 构建（无外部 Node.js Hub）：不写入 127.0.0.1:47900，不添加 127.0.0.1 白名单，
+  // 静态清单保留 aac-256 供 Windows bridge-rs / Android 进程内 coda.apple 使用；
+  // 若宿主暂未挂载 coda.apple，则零网络探测并安全回退试听预览（quality_unsupported）。
+  const zeroNodeFiles = baseFiles.map((file) => ({ ...file, data: Buffer.from(file.data) }));
+  zeroNodeFiles[0].data = bundleMusicPlugin(zeroNodeFiles[0].data, read('plugins/itunes/catalog.js'));
+  configureMusicPlugin(zeroNodeFiles, '');
+  const zeroNodeManifest = JSON.parse(zeroNodeFiles[1].data);
+  assert.equal(zeroNodeManifest.hosts.includes('127.0.0.1'), false);
+  assert.ok(zeroNodeFiles[0].data.toString('utf8').includes("const DRM_SERVICE_ORIGIN = '';"));
+  assert.equal(zeroNodeManifest.sources[0].profile.defaultQuality, 'aac-256');
+  assert.equal(zeroNodeManifest.sources[0].profile.supportsQualitySwitch, true);
+  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256').available, true);
+  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'alac').available, false);
+  const zeroNodeNoHost = plugin(zeroNodeFiles[0].data, async () => assert.fail('默认无 Hub 包不得请求任何外部 Hub'));
+  const zeroNodeNoHostQualities = await zeroNodeNoHost.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(zeroNodeNoHostQualities.defaultQuality, 'higher');
+  assert.deepEqual(Array.from(zeroNodeNoHostQualities.qualities, (item) => item.id), ['higher']);
+  assert.equal((await zeroNodeNoHost.caps['playback.audio@1'].getAudioSource(song, 'aac-256')).reason, 'quality_unsupported');
+  assert.equal((await zeroNodeNoHost.caps['playback.audio@1'].getAudioSource(song)).isTrial, true);
+  const zeroNodeWithHost = plugin(
+    zeroNodeFiles[0].data,
+    async () => assert.fail('进程内 coda.apple 宿主解析时不得请求任何 HTTP Hub'),
+    {
+      apple: {
+        isAvailable: (q) => q === 'aac-256',
+        async resolvePlayback(req) {
+          assert.equal(req.trackId, '1440857781');
+          return { url: 'file:///cache/apple/1440857781.m4a', quality: 'aac-256' };
+        },
+      },
+    },
+  );
+  zeroNodeWithHost.caps['auth@1'].restoreSession({ cookie: vipToken });
+  const zeroNodeNativeQualities = await zeroNodeWithHost.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(zeroNodeNativeQualities.defaultQuality, 'aac-256');
+  assert.deepEqual(Array.from(zeroNodeNativeQualities.qualities, (item) => item.id), ['aac-256', 'higher']);
+  const zeroNodeNativeAudio = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(zeroNodeNativeAudio.isTrial, false);
+  assert.equal(zeroNodeNativeAudio.quality, 'aac-256');
+  assert.match(zeroNodeNativeAudio.url, /^file:\/\//);
+
   const disabledFiles = baseFiles.map((file) => ({ ...file, data: Buffer.from(file.data) }));
   disabledFiles[0].data = bundleMusicPlugin(disabledFiles[0].data, read('plugins/itunes/catalog.js'));
-  configureMusicPlugin(disabledFiles, '');
+  configureMusicPlugin(disabledFiles, '', { nativeHost: false });
   const disabledManifest = JSON.parse(disabledFiles[1].data);
   assert.equal(disabledManifest.sources[0].profile.defaultQuality, 'higher');
   assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256'), undefined);

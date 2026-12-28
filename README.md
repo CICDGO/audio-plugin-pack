@@ -60,10 +60,9 @@ npm start
    - 使用目录 `https://cdn.jsdelivr.net/gh/CICDGO/audio-plugin-pack/dist/catalog.json`（或本机 Hub `/catalog.json`）安装更新后的 `itunes.codaplugin`（v1.4.0）。
    - 插件清单明确将 `aac-256` 设为默认 VIP 档位，并将 `alac` 标记为 `暂不可用`（`available: false, selectable: false`）。
    - 用户只需在应用内官方登录窗口完成**一次** `music.apple.com` 登录捕获 `media-user-token` 即可同步资料库并播放 AAC 256K 整曲。
-2. **Windows 端接入（本机 Hub）**：
-   - 构建原生核心：`pwsh -NoProfile -File scripts/build_native_windows.ps1`（生成 `native/apple-core/target/release/coda-apple-core.exe` 与 `coda_apple_core.dll`，或直接从 GitHub Release 下载预编译产物并通过 `APPLE_DRM_NATIVE_WORKER` 指定路径）。
-   - 启动 Hub：`node server/hub_server.mjs`（默认监听 `47900`，与 `dist/packages/itunes.codaplugin` 内置的 `http://127.0.0.1:47900` 对齐）。
-   - Hub 收到 `POST /api/itunes/drm/resolve`（`quality: "aac-256"`）后优先调用纯 Rust `coda-apple-core.exe`（`op: "web-aac"`），输出支持 `Range` 拖动的短期 M4A 流。
+2. **Windows 端接入（推荐进程内零 Node.js 方案，可选 Hub 模式）**：
+   - **零 Node.js 进程内接入（推荐）**：构建 `coda_apple_core.dll`（`pwsh -NoProfile -File scripts/build_native_windows.ps1`）或直接将 `native/apple-core` 作为 Rust crate 链接进 `Coda-Omni` `bridge-rs`，在 QuickJS 沙盒注入与 Android 同构的 `coda.apple`（`isAvailable` / `resolvePlayback`），端到端免装 Node.js、不访问 `127.0.0.1:47900`。
+   - **可选开发/自托管 Hub 模式**：默认静态 CDN 包 `dist/packages/itunes.codaplugin` 不再硬编码 `http://127.0.0.1:47900`。仅在显式配置 `APPLE_DRM_ORIGIN=http://127.0.0.1:47900`（或 HTTPS 来源）并重新构建启动 `node server/hub_server.mjs` 时，插件才回退到外部 Hub 的 `POST /api/itunes/drm/resolve`。
 3. **Android 端接入（手机独立运行，无需 PC Hub）**：
    - 构建或下载 3 个 ABI 的原生库：`pwsh -NoProfile -File scripts/build_native_android.ps1 -Abis arm64-v8a,armeabi-v7a,x86_64 -Profile release`。
    - 将每个 ABI 目录下的 `libcoda_apple_core.so` 与 `libcoda_apple_android.so` 放入 `shared/src/main/jniLibs/<abi>/`，并拷入 `native/apple-core/android/kotlin/CodaAppleNative.kt`。
@@ -88,7 +87,7 @@ pwsh -NoProfile -File scripts/build_native_android.ps1 -Abis arm64-v8a,armeabi-v
 
 | 变量 | 用途 |
 | --- | --- |
-| `APPLE_DRM_ORIGIN` | 写入插件的本机 Hub 来源；默认 `http://127.0.0.1:47900` |
+| `APPLE_DRM_ORIGIN` | 可选：写入插件的外部 Hub 来源（默认留空，不硬编码 `127.0.0.1:47900`，优先走客户端内置 `coda.apple`） |
 | `PUBLIC_BASE_URL` | Hub 对外地址，用于生成短期音频流 URL |
 | `APPLE_DRM_NATIVE_WORKER` | 原生 `coda-apple-core` 可执行文件路径，默认 `native/apple-core/target/release/coda-apple-core(.exe)` |
 | `APPLE_DRM_PREFER_PYTHON` | 设为 `1` 时强制优先走 Python worker（默认优先纯 Rust 核心） |

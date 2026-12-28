@@ -37,7 +37,7 @@ export function bundleMusicPlugin(main, catalog) {
   return Buffer.concat([catalog, Buffer.from('\n'), main]);
 }
 
-export function configureMusicPlugin(files, drmOrigin) {
+export function configureMusicPlugin(files, drmOrigin, options = {}) {
   if (drmOrigin === undefined) {
     const configured = process.env.APPLE_DRM_ORIGIN || process.env.PUBLIC_BASE_URL || '';
     if (configured) {
@@ -47,7 +47,7 @@ export function configureMusicPlugin(files, drmOrigin) {
         drmOrigin = '';
       }
     } else {
-      drmOrigin = LOCAL_APPLE_DRM_ORIGIN;
+      drmOrigin = '';
     }
   }
   const main = files.find((file) => file.name === 'main.js');
@@ -64,13 +64,16 @@ export function configureMusicPlugin(files, drmOrigin) {
   }
   main.data = Buffer.from(source);
   const drmEnabled = Boolean(drmOrigin);
+  // 默认静态包面向 Windows bridge-rs / Android 进程内原生核心（coda.apple），不要求本机运行 Node.js Hub；
+  // 仅在显式传 { nativeHost: false } 且未配置外部 Hub 时才移除静态 VIP 音质声明。
+  const nativeHostEnabled = options.nativeHost !== false;
+  const vipEnabled = Boolean(drmEnabled || nativeHostEnabled);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    // 本机 Hub 统一调度：AAC 256K 走现有会员 AAC worker；ALAC 是原生 Rust
-    // Store/FairPlay 的高端预留档，必须等 Hub 运行态实测通过才开放动态选项。
-    // 插件不含凭据；静态清单不宣称未验证的 ALAC 已可播放。
+    // AAC 256K 优先由客户端进程内纯 Rust 核心（coda.apple）承担，无需 Node.js；
+    // ALAC 无损因 Apple 端阻断新设备 Store 注册暂不可用，静态清单明确标为不可选。
     const vipIds = ['alac', 'aac-256'];
-    if (drmEnabled) {
+    if (vipEnabled) {
       for (const item of profile.qualities) {
         if (item && vipIds.includes(item.id)) {
           const isAlac = item.id === 'alac';
@@ -81,7 +84,9 @@ export function configureMusicPlugin(files, drmOrigin) {
             item.badge = '暂停';
             item.detail = 'ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K';
           } else {
-            item.detail = '使用当前 Apple Music 订阅账号，通过本机纯本地 FairPlay 核心解码为完整 AAC 256K M4A（支持 Windows Hub 与 Android 独立原生核心）';
+            item.detail = drmEnabled
+              ? '使用当前 Apple Music 订阅账号，通过本地纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（支持客户端内置核心与已配置 Hub）'
+              : '使用当前 Apple Music 订阅账号，通过客户端内置纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（无需 Node.js 或外部服务）';
           }
         }
       }
@@ -89,12 +94,10 @@ export function configureMusicPlugin(files, drmOrigin) {
       profile.qualities = profile.qualities.filter((item) => !item || !vipIds.includes(item.id));
     }
     const available = profile.qualities.filter((item) => item && item.available !== false);
-    // ALAC 是可选的高端原生档位，不把“已编出二进制”当成“已验证可播放”；
-    // 默认质量保持在外部已验证的 AAC 256K，避免未实测能力成为默认播放路径。
-    profile.defaultQuality = drmEnabled ? 'aac-256' : 'higher';
-    profile.supportsQualitySwitch = Boolean(drmEnabled && available.length > 1);
+    profile.defaultQuality = vipEnabled ? 'aac-256' : 'higher';
+    profile.supportsQualitySwitch = Boolean(vipEnabled && available.length > 1);
   }
-  if (!drmEnabled) {
+  if (!vipEnabled) {
     manifest.description = 'Apple Music 官方试听预览、资料库、歌词与评论；未启用本机会员整曲解码。';
     if (Array.isArray(manifest.authBadges)) {
       manifest.authBadges = manifest.authBadges.filter((badge) => !/会员|整曲/.test(String(badge)));
@@ -306,9 +309,9 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
       const catalogIndex = files.findIndex((file) => file.name === 'catalog.js');
       if (catalogIndex < 0) throw new Error('缺少曲目目录模块');
       main.data = bundleMusicPlugin(main.data, files.splice(catalogIndex, 1)[0].data);
-      // Apple 会员整曲默认写入本机回环 Hub 地址，不依赖公网在线解码服务；
-      // 显式传入空字符串才禁用，便于构建冒烟测试。
-      configureMusicPlugin(files, explicitDrmOrigin ? drmOrigin : (drmOrigin || LOCAL_APPLE_DRM_ORIGIN));
+      // 默认不写入本机 Node.js Hub 地址（127.0.0.1:47900），双端优先走客户端内置
+      // coda.apple 原生核心；仅当显式配置 APPLE_DRM_ORIGIN / PUBLIC_BASE_URL 时才启用外部 Hub 回退。
+      configureMusicPlugin(files, drmOrigin, { nativeHost: !explicitDrmOrigin || Boolean(drmOrigin) });
     }
     if (id === 'qishui') {
       configureQishuiPlugin(files, drmOrigin);
