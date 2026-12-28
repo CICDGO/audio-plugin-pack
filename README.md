@@ -56,8 +56,8 @@ npm start
 
 ### Coda-Omni 接入方式
 
-1. **插件订阅（Windows / Android 共用同一个 `itunes v1.4.0` 插件包）**：
-   - 使用目录 `https://cdn.jsdelivr.net/gh/CICDGO/audio-plugin-pack/dist/catalog.json`（或本机 Hub `/catalog.json`）安装更新后的 `itunes.codaplugin`（v1.4.0）。
+1. **插件订阅（Windows / Android 共用同一个 `itunes v1.4.1` 插件包）**：
+   - 使用目录 `https://cdn.jsdelivr.net/gh/CICDGO/audio-plugin-pack/dist/catalog.json`（或本机 Hub `/catalog.json`）安装更新后的 `itunes.codaplugin`（v1.4.1）。
    - 插件清单明确将 `aac-256` 设为默认 VIP 档位，并将 `alac` 标记为 `暂不可用`（`available: false, selectable: false`）。
    - 用户只需在应用内官方登录窗口完成**一次** `music.apple.com` 登录捕获 `media-user-token` 即可同步资料库并播放 AAC 256K 整曲。
 2. **Windows 端接入（推荐进程内零 Node.js 方案，可选 Hub 模式）**：
