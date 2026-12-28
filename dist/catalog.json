@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798459422357,
+  "updatedAt": 1798461875449,
   "plugins": [
     {
       "id": "itunes",
@@ -385,7 +385,7 @@
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
       "brandColor": "#0088FF",
@@ -455,11 +455,12 @@
         },
         "lyrics": {
           "formats": [
+            "krc",
             "lrc"
           ],
-          "supportsTranslation": false,
-          "supportsRomanization": false,
-          "supportsWordByWord": false,
+          "supportsTranslation": true,
+          "supportsRomanization": true,
+          "supportsWordByWord": true,
           "allowCommunityFallback": true
         },
         "browse": {
@@ -484,15 +485,15 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "4d2fbc9409b00f4cf056a0da521fee8bb4ebd1a330a74c244e83e1ececa5d100",
-      "sizeBytes": 32661
+      "sha256": "639f0a0a4e7478bc1d78232ca024113ecc1898d601036afaf425d9284dd5c522",
+      "sizeBytes": 34000
     },
     {
       "id": "migu",
       "sourceId": "migu",
       "name": "咪咕音乐",
       "shortName": "咪咕",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "author": "Community Contributors",
       "description": "咪咕尖叫热榜、精选歌单、全网搜索、歌手/专辑/歌单详情、SQ/HQ/PQ 取流、官方加密响应解码、listenSong 兜底与同步歌词",
       "brandColor": "#E11D48",
@@ -562,7 +563,7 @@
           "formats": [
             "lrc"
           ],
-          "supportsTranslation": false,
+          "supportsTranslation": true,
           "supportsRomanization": false,
           "supportsWordByWord": false,
           "allowCommunityFallback": true
@@ -588,15 +589,15 @@
       },
       "iconUrl": "icons/migu.png",
       "url": "packages/migu.codaplugin",
-      "sha256": "d36985408bf8f2ee6b080b0df10abadb7b769fe100ee957e273adc35e678d32c",
-      "sizeBytes": 20680
+      "sha256": "059d1a3b31b6160abe6a4377da2f6925fe2cb4a3160517e20de59d4983f85a0b",
+      "sizeBytes": 20873
     },
     {
       "id": "kuwo",
       "sourceId": "kuwo",
       "name": "酷我音乐",
       "shortName": "酷我",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "author": "Community Contributors",
       "description": "酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、无损 FLAC 与 320K 取流、同步歌词、听友热评与账号歌单同步",
       "brandColor": "#F59E0B",
@@ -668,7 +669,7 @@
           "formats": [
             "lrc"
           ],
-          "supportsTranslation": false,
+          "supportsTranslation": true,
           "supportsRomanization": false,
           "supportsWordByWord": false,
           "allowCommunityFallback": true
@@ -695,8 +696,8 @@
       },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "15b372a792e354a2af6db2080da3b068ace3da789d07bf33142d45aa145828a6",
-      "sizeBytes": 39384
+      "sha256": "0ff4fdb57f4fe3663dff667765e2948705105293ff983242c88ceafd1e1aa6a1",
+      "sizeBytes": 40404
     },
     {
       "id": "qishui",

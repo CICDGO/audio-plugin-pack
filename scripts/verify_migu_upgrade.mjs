@@ -88,4 +88,46 @@ function makeRuntime(fetchImpl) {
   assert.equal(res.quality, 'standard');
 }
 
-console.log('[OK] 咪咕加密响应解码与 listenSong 兜底离线验证通过');
+{
+  const caps = makeRuntime(async (rawUrl) => {
+    if (rawUrl.includes('resourceinfo.do?copyrightId=c-bilingual')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          resource: [{
+            lrcUrl: 'https://d.musicapp.migu.cn/orig.lrc',
+            trcUrl: 'https://d.musicapp.migu.cn/trans.trc',
+          }],
+        }),
+      };
+    }
+    if (rawUrl === 'https://d.musicapp.migu.cn/orig.lrc') {
+      return { ok: true, status: 200, text: async () => '[00:10.14]The club is not the best place' };
+    }
+    if (rawUrl === 'https://d.musicapp.migu.cn/trans.trc') {
+      return { ok: true, status: 200, text: async () => '[00:10.14]俱乐部不是找另一半的绝佳场所' };
+    }
+    if (rawUrl.includes('resourceinfo.do?copyrightId=c-mono')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          resource: [{ lrcUrl: 'https://d.musicapp.migu.cn/mono.lrc', trcUrl: '' }],
+        }),
+      };
+    }
+    if (rawUrl === 'https://d.musicapp.migu.cn/mono.lrc') {
+      return { ok: true, status: 200, text: async () => '[00:01.00]Only original lyric' };
+    }
+    throw new Error('unexpected ' + rawUrl);
+  });
+  const bi = await caps['lyrics@1'].getLyrics({ id: 'c-bilingual', data: { copyrightId: 'c-bilingual' } });
+  assert.equal(bi.lrc, '[00:10.14]The club is not the best place');
+  assert.equal(bi.translation, '[00:10.14]俱乐部不是找另一半的绝佳场所');
+  const mono = await caps['lyrics@1'].getLyrics({ id: 'c-mono', data: { copyrightId: 'c-mono' } });
+  assert.equal(mono.lrc, '[00:01.00]Only original lyric');
+  assert.equal(mono.translation, null);
+}
+
+console.log('[OK] 咪咕加密响应解码、listenSong 兜底与 trcUrl 双语歌词离线验证通过');

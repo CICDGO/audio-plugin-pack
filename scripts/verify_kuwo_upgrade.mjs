@@ -70,6 +70,33 @@ const coda = {
         });
       }
       if (url.startsWith('https://nplserver.kuwo.cn/pl.svc?')) return response(200, null);
+      if (url.startsWith('https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=151317954')) {
+        return response(200, {
+          data: {
+            lrclist: [
+              { lineLyric: 'See You Again - Wiz Khalifa', time: '0.0' },
+              { lineLyric: '以下歌词翻译由微信翻译提供', time: '13.33' },
+              { lineLyric: "It's been a long day without you my friend", time: '13.33' },
+              { lineLyric: '没有你的日子真的好漫长朋友', time: '19.79' },
+              { lineLyric: "And I'll tell you all about it when I see you again", time: '19.79' },
+              { lineLyric: '当我再次见到你时我会把一切都告诉你', time: '25.73' },
+              { lineLyric: 'When I see you again', time: '25.73' },
+              { lineLyric: '当我再次见到你', time: '30.00' },
+            ],
+          },
+        });
+      }
+      if (url.startsWith('https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=228908')) {
+        return response(200, {
+          data: {
+            lrclist: [
+              { lineLyric: '晴天 - 周杰伦', time: '0.0' },
+              { lineLyric: '故事的小黄花', time: '15.0' },
+              { lineLyric: '从出生那年就飘着', time: '19.5' },
+            ],
+          },
+        });
+      }
       return response(500, { error: 'unexpected ' + url });
     },
   },
@@ -114,4 +141,16 @@ assert.equal(liked[0].title, '晴天');
 const library = await caps['library@1'].getUserLibrary();
 assert.equal(library.likedSongs.length, 1);
 assert.equal(library.playlistGroups[0].count, 1);
-console.log('[OK] 酷我查询加密向量、无损 FLAC/320K 取流与账号歌单同步离线验证通过');
+
+const bilingual = await caps['lyrics@1'].getLyrics({ id: '151317954' });
+assert.match(bilingual.lrc, /\[00:13\.33\]It's been a long day without you my friend/);
+assert.doesNotMatch(bilingual.lrc, /没有你的日子/);
+assert.equal(
+  bilingual.translation,
+  '[00:13.33]没有你的日子真的好漫长朋友\n[00:19.79]当我再次见到你时我会把一切都告诉你\n[00:25.73]当我再次见到你'
+);
+const mono = await caps['lyrics@1'].getLyrics({ id: '228908' });
+assert.match(mono.lrc, /\[00:15\.00\]故事的小黄花/);
+assert.equal(mono.translation, null);
+
+console.log('[OK] 酷我查询加密向量、无损 FLAC/320K 取流、双语歌词拆分与账号歌单同步离线验证通过');

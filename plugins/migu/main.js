@@ -96,11 +96,13 @@ function parseMiguSong(raw) {
   const coverUrl = pickImgUrl(item.imgItems) || pickImgUrl(item.albumImgs)
     || normalizeImgUrl(item.img2 || item.img1 || item.img3 || item.cover || '');
   const lrcUrl = normalizeUrl(item.lyricUrl || item.lrcUrl || '');
+  const trcUrl = normalizeUrl(item.trcUrl || '');
 
   const extraData = {};
   if (contentId) extraData.contentId = contentId;
   if (copyrightId) extraData.copyrightId = copyrightId;
   if (lrcUrl) extraData.lrcUrl = lrcUrl;
+  if (trcUrl) extraData.trcUrl = trcUrl;
 
   return {
     id, sourceId: 'migu', sourceName: '咪咕音乐', title,
@@ -599,21 +601,44 @@ function activate(coda) {
         async getLyrics(song) {
           const copyrightId = String((song && ((song.data && song.data.copyrightId) || song.id)) || '').trim();
           let lrcUrl = normalizeUrl((song && song.data && song.data.lrcUrl) || '');
-          if (!lrcUrl && copyrightId) {
+          let trcUrl = normalizeUrl((song && song.data && song.data.trcUrl) || '');
+          if ((!lrcUrl || !trcUrl) && copyrightId) {
             try {
               const info = await fetchSongResource(copyrightId);
-              lrcUrl = normalizeUrl((info && (info.lrcUrl || info.trcUrl)) || '');
+              if (!lrcUrl) lrcUrl = normalizeUrl((info && info.lrcUrl) || '');
+              if (!trcUrl) trcUrl = normalizeUrl((info && info.trcUrl) || '');
             } catch (_e) {}
           }
-          if (!lrcUrl || !lrcUrl.startsWith('http')) return null;
-          const res = await coda.net.fetch(lrcUrl, {
-            cookies: false,
-            headers: { 'User-Agent': UA, Referer: 'https://music.migu.cn/' },
-            timeout: 7000,
-          });
-          if (!res.ok) return null;
-          const lrc = String(await res.text() || '').trim();
-          return lrc ? { lrc, provider: '咪咕音乐' } : null;
+          const fetchLyricText = async (url) => {
+            if (!url || !url.startsWith('http')) return '';
+            try {
+              const res = await coda.net.fetch(url, {
+                cookies: false,
+                headers: baseHeaders(),
+                timeout: 7000,
+              });
+              if (!res || !res.ok) return '';
+              return String(await res.text() || '').replace(/^\uFEFF/, '').trim();
+            } catch (_e) {
+              return '';
+            }
+          };
+          const sameUrl = Boolean(lrcUrl && trcUrl && lrcUrl === trcUrl);
+          const [lrcText, trcText] = await Promise.all([
+            fetchLyricText(lrcUrl),
+            sameUrl ? Promise.resolve('') : fetchLyricText(trcUrl),
+          ]);
+          if (lrcText) {
+            return {
+              lrc: lrcText,
+              translation: trcText && trcText !== lrcText ? trcText : null,
+              provider: '咪咕音乐',
+            };
+          }
+          if (trcText) {
+            return { lrc: trcText, translation: null, provider: '咪咕音乐' };
+          }
+          return null;
         },
       },
       'auth@1': {
