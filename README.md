@@ -52,7 +52,7 @@ npm start
 - **Windows CLI worker**：`native/apple-core/target/release/coda-apple-core.exe`（JSON-lines stdin/stdout，支持 `info` / `web-aac` / `decrypt-cbc2` / `decrypt` / `decrypt-fmp4` / `proof`）。
 - **Android 独立 JNI 库**：`native/apple-core/android/jni/coda_apple_android.c` + `kotlin/CodaAppleNative.kt`（16 KiB 页对齐，支持 `arm64-v8a` / `armeabi-v7a` / `x86_64` 三个 ABI）。
 
-详细架构、验证证据、ALAC 阻断排查记录与许可见 [`docs/native-apple-core.md`](docs/native-apple-core.md) 与 [`native/apple-core/android/README.md`](native/apple-core/android/README.md)。
+详细架构、验证证据、ALAC 阻断排查记录与许可见 [`docs/native-apple-core.md`](docs/native-apple-core.md) 与 [`native/apple-core/android/README.md`](native/apple-core/android/README.md)；遵循 `Coda-Omni` 纯插件零内置红线的**通用宿主原语（`coda.native` + `coda.media`）与 `.codaplugin` 内随平台打包 `.dll`/`.so` 方案**见 [`docs/plugin-native-host-spec.md`](docs/plugin-native-host-spec.md)。
 
 ### Coda-Omni 接入方式
 

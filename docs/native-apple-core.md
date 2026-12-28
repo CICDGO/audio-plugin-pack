@@ -57,9 +57,11 @@ scripts/build_native_android.ps1                          # Android 多 ABI（ar
 - `int32_t coda_apple_store_playback_proof(...)`
 - `void coda_apple_buffer_free(CodaBuffer *buffer)`
 
-### `itunes` 插件与宿主 `coda.apple` 桥接契约（Windows `bridge-rs` / Android 统一零 Node.js 方案）
+### `itunes` 插件与宿主原生桥接契约（演进说明）
 
-当客户端（`Coda-Omni` Windows `bridge-rs` 或 Android）在插件运行时注入 `coda.apple`：
+> **架构红线更新（2026-12-28）**：按 `Coda-Omni/AGENTS.md` 纯插件零内置红线，主端**不再挂载 Apple 专有的 `coda.apple` 命名空间**，也**不内置任何 `coda_apple_core` 动态库**；Apple Music 专有逻辑与 `.dll` / `.so` 将全部留在 `.codaplugin` 插件包内，改由主端提供平台无关的通用原语 `coda.native` + `coda.media`。完整规范、通用 C ABI v1 签名与随平台打包方案见 [`docs/plugin-native-host-spec.md`](plugin-native-host-spec.md)。
+
+以下保留 v1.4.0 过渡期 `coda.apple` 契约记录（待双端切至通用 `coda.native` + `coda.media` 后退役）：
 
 ```js
 coda.apple = {
