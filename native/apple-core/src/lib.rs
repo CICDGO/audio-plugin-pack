@@ -20,6 +20,10 @@ mod media;
 mod remux;
 #[cfg(feature = "apple-auth")]
 pub mod store_alac;
+#[cfg(feature = "apple-auth")]
+pub mod store_session;
+#[cfg(feature = "apple-auth")]
+pub mod store_seal;
 mod store_playback;
 pub mod web_aac;
 
@@ -39,6 +43,8 @@ pub use store_playback::store_playback_proof;
 pub use web_aac::{WebAacError, WebAacResult, resolve_web_aac_to_file};
 #[cfg(feature = "apple-auth")]
 pub use apple_auth::{AppleAuthClient, decode_store_body};
+#[cfg(feature = "apple-auth")]
+pub use store_session::{login as store_session_login, resolve_alac as store_resolve_alac, session_status as store_session_status};
 
 /// Opaque owned byte buffer exchanged across the C ABI.
 #[repr(C)]
@@ -389,6 +395,37 @@ fn web_aac_exit_code(code: &str) -> i32 {
     }
 }
 
+fn store_static_code(code: &str) -> &'static str {
+    match code {
+        "login_required" => "login_required",
+        "login_failed" => "login_failed",
+        "two_factor_required" => "two_factor_required",
+        "login_cancelled" => "login_cancelled",
+        "vip_required" => "vip_required",
+        "track_unavailable" => "track_unavailable",
+        "drm_protected" => "drm_protected",
+        "network_error" => "network_error",
+        "quality_unsupported" => "quality_unsupported",
+        "rate_limited" => "rate_limited",
+        "invalid_argument" => "invalid_argument",
+        _ => "decrypt_failed",
+    }
+}
+
+fn store_call_error(value: &serde_json::Value, include_pending: bool) -> PluginCallError {
+    let raw_code = value.get("code").and_then(serde_json::Value::as_str).unwrap_or("decrypt_failed");
+    let code = store_static_code(raw_code);
+    let message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Apple Music 原生核心错误");
+    let exit = if code == "login_cancelled" || code == "invalid_argument" { 1 } else { web_aac_exit_code(code) };
+    // The prefix lets the generic addon ABI preserve stable error taxonomy even
+    // though the host maps unknown addon codes to a generic native-error.
+    let _ = include_pending;
+    PluginCallError::new(exit, code, format!("{code}: {message}"))
+}
+
 fn random_hex_8() -> String {
     let mut bytes = [0u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
@@ -434,15 +471,52 @@ fn validate_work_dir(raw: &Path) -> Result<PathBuf, PluginCallError> {
 }
 
 fn plugin_info_payload() -> serde_json::Value {
+    #[cfg(feature = "apple-auth")]
+    let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login) = (
+        serde_json::json!(["aac-256", "alac"]),
+        false,
+        serde_json::json!([
+            "info",
+            "capabilities",
+            "resolve_web_aac",
+            "decrypt_cbc2_to_m4a",
+            "store_session_status",
+            "store_login_begin",
+            "store_login_verify",
+            "store_login",
+            "store_logout",
+            "store_session_import",
+            "store_login_interactive",
+            "store_resolve_alac"
+        ]),
+        crate::store_seal::active_scheme(),
+        serde_json::json!([crate::store_seal::active_scheme()]),
+        cfg!(windows),
+        true,
+    );
+    #[cfg(not(feature = "apple-auth"))]
+    let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login) = (
+        serde_json::json!(["aac-256"]),
+        true,
+        serde_json::json!(["info", "capabilities", "resolve_web_aac", "decrypt_cbc2_to_m4a"]),
+        "unavailable",
+        serde_json::json!([]),
+        false,
+        false,
+    );
     serde_json::json!({
         "ok": true,
         "name": "itunes-core",
         "abiVersion": 1,
         "engine": media_engine_info(),
-        "qualities": ["aac-256"],
-        "alacPaused": true,
-        "ops": ["info", "capabilities", "resolve_web_aac", "decrypt_cbc2_to_m4a"],
-        "methods": ["info", "capabilities", "resolve_web_aac", "decrypt_cbc2_to_m4a"],
+        "qualities": qualities,
+        "alacPaused": alac_paused,
+        "storePersistence": store_persistence,
+        "storeSealSchemes": store_schemes,
+        "storeInteractiveLogin": interactive_login,
+        "storeTwoStepLogin": two_step_login,
+        "ops": ops,
+        "methods": ops,
     })
 }
 
@@ -591,6 +665,210 @@ fn dispatch_plugin_op(
                     "ext": "m4a",
                     "bytes": m4a.len(),
                 }))
+            }
+        }
+        #[cfg(feature = "apple-auth")]
+        "store_session_status" => {
+            let sealed = req
+                .get("sealedSession")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            if sealed.trim().is_empty() {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "loggedIn": false,
+                    "code": "login_required",
+                    "message": "还没有保存的 Apple Store 登录态",
+                    "clearSaved": true,
+                }));
+            }
+            let probe = req
+                .get("probe")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            Ok(store_session_status(sealed, session_key, probe))
+        }
+        #[cfg(feature = "apple-auth")]
+        "store_login_begin" => {
+            let email = req.get("email").and_then(serde_json::Value::as_str).unwrap_or("");
+            let password = req.get("password").and_then(serde_json::Value::as_str).unwrap_or("");
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            let result = crate::store_session::login_begin(email, password, session_key);
+            if result.get("ok") == Some(&serde_json::Value::Bool(false)) {
+                return Err(store_call_error(&result, false));
+            }
+            Ok(result)
+        }
+        #[cfg(feature = "apple-auth")]
+        "store_login_verify" => {
+            let two_factor = req.get("twoFactor").and_then(serde_json::Value::as_str).unwrap_or("");
+            let pending = req.get("pendingSession").and_then(serde_json::Value::as_str).unwrap_or("");
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            // Always return a structured payload: a wrong 6-digit code keeps the
+            // sealed challenge usable for a retry without the host treating it
+            // as a transport error.
+            Ok(crate::store_session::login_verify(pending, two_factor, session_key))
+        }
+        #[cfg(feature = "apple-auth")]
+        "store_login" => {
+            let email = req.get("email").and_then(serde_json::Value::as_str).unwrap_or("");
+            let password = req.get("password").and_then(serde_json::Value::as_str).unwrap_or("");
+            let two_factor = req.get("twoFactor").and_then(serde_json::Value::as_str);
+            let pending = req.get("pendingSession").and_then(serde_json::Value::as_str);
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            let result = store_session_login(email, password, two_factor, pending, session_key);
+            if result.get("ok") == Some(&serde_json::Value::Bool(false)) {
+                return Err(store_call_error(&result, false));
+            }
+            Ok(result)
+        }
+        #[cfg(feature = "apple-auth")]
+        "store_logout" => Ok(serde_json::json!({
+            "ok": true,
+            "loggedIn": false,
+            "cleared": true,
+        })),
+        #[cfg(feature = "apple-auth")]
+        "store_session_import" => {
+            let raw_b64 = req.get("legacySnapshotBase64").and_then(serde_json::Value::as_str).unwrap_or("");
+            let raw = match B64_STD.decode(raw_b64.trim()) {
+                Ok(v) if !v.is_empty() && v.len() <= 16 * 1024 * 1024 => v,
+                _ => {
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "code": "invalid_argument",
+                        "message": "旧会话快照不是有效的 Base64 数据",
+                    }));
+                }
+            };
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            match crate::store_session::seal_existing_snapshot(&raw, session_key) {
+                Ok((sealedSession, updated_key)) => Ok(serde_json::json!({
+                    "ok": true,
+                    "sealedSession": sealedSession,
+                    "sessionKey": updated_key,
+                    "storePersistence": crate::store_seal::active_scheme(),
+                })),
+                Err(_) => Ok(serde_json::json!({
+                    "ok": false,
+                    "code": "login_required",
+                    "message": "旧会话快照无法恢复 Apple Store 登录态或无法由当前用户加密",
+                    "clearSaved": true,
+                })),
+            }
+        }
+        #[cfg(all(feature = "apple-auth", windows))]
+        "store_login_interactive" => Ok(crate::store_session::interactive_login(req)),
+        #[cfg(all(feature = "apple-auth", not(windows)))]
+        "store_login_interactive" => Ok(serde_json::json!({
+            "ok": false,
+            "loggedIn": false,
+            "code": "unsupported_op",
+            "message": "原生 Store 登录窗口当前仅在 Windows 核心提供",
+        })),
+        #[cfg(feature = "apple-auth")]
+        "store_resolve_alac" => {
+            let sealed = req
+                .get("sealedSession")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            if sealed.trim().is_empty() {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "loggedIn": false,
+                    "code": "login_required",
+                    "message": "请先登录 Apple Account/Store 账号后再播放 ALAC 整曲",
+                    "clearSaved": true,
+                }));
+            }
+            let track_raw = req.get("trackId").and_then(serde_json::Value::as_str).unwrap_or("");
+            let track_id = match web_aac::validate_track_id(track_raw) {
+                Ok(id) => id,
+                Err(e) => {
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "code": e.code,
+                        "message": e.message,
+                    }));
+                }
+            };
+            let host_output_path = req.get("outputPath").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let (output_path, relative_path) = if let Some(path) = host_output_path {
+                let filename = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+                if filename.is_empty() {
+                    return Ok(serde_json::json!({
+                        "ok": false,
+                        "code": "invalid_argument",
+                        "message": "宿主提供的音频输出路径无效",
+                    }));
+                }
+                (path.to_string(), filename)
+            } else if let Some(dir) = work_dir {
+                let canonical = match validate_work_dir(dir) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(serde_json::json!({
+                            "ok": false,
+                            "code": e.code,
+                            "message": e.message,
+                        }));
+                    }
+                };
+                let filename = format!("alac-{}-{}.m4a", track_id, random_hex_8());
+                let path = canonical.join(&filename);
+                let text = match path.to_str() {
+                    Some(v) => v.to_string(),
+                    None => {
+                        return Ok(serde_json::json!({
+                            "ok": false,
+                            "code": "io_error",
+                            "message": "输出路径不是有效的 UTF-8",
+                        }));
+                    }
+                };
+                (text, filename)
+            } else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "code": "native_transport_required",
+                    "message": "宿主未提供 invokeToBlob 输出路径；ALAC 无损需要宿主的原生扩展音频直写通道",
+                }));
+            };
+            match store_resolve_alac(sealed, session_key, &track_id, &output_path) {
+                Ok(mut value) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("relativePath".to_string(), serde_json::Value::String(relative_path));
+                    }
+                    Ok(value)
+                }
+                Err((code, message)) => {
+                    let code = store_static_code(code);
+                    Err(PluginCallError::new(
+                        web_aac_exit_code(code),
+                        code,
+                        format!("{code}: {message}"),
+                    ))
+                }
             }
         }
         _ => Err(PluginCallError::new(1, "unsupported_op", "不支持的原生操作")),
@@ -790,6 +1068,15 @@ mod plugin_abi_tests {
         let info = read_and_free_buf(&mut out);
         assert_eq!(info["ok"], true);
         assert_eq!(info["abiVersion"], 1);
+        #[cfg(feature = "apple-auth")]
+        {
+            assert_eq!(info["alacPaused"], false);
+            assert!(info["ops"].as_array().unwrap().iter().any(|v| v == "store_login_begin"));
+            assert!(info["ops"].as_array().unwrap().iter().any(|v| v == "store_login_verify"));
+            assert!(info["storePersistence"].as_str().unwrap().starts_with("windows-dpapi-v1")
+                || info["storePersistence"].as_str().unwrap().starts_with("ring-aes256gcm-v1"));
+        }
+        #[cfg(not(feature = "apple-auth"))]
         assert_eq!(info["alacPaused"], true);
 
         let resolve_op = CString::new("resolve_web_aac").unwrap();

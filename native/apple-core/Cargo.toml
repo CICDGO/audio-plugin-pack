@@ -23,6 +23,7 @@ rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sh
 sha2 = "0.10"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17.14"
 
 [profile.release]
 opt-level = "s"
@@ -31,9 +32,11 @@ codegen-units = 1
 strip = true
 
 [features]
-# Default build is 100% pure Rust (FairPlay Kotone SPC/CKC + AAC cbc2 + CBCS/ALAC remux + HTTPS),
-# requiring no C++ SDK on Windows or Android. Opt into `apple-auth` for the paused experimental
-# Store ALAC bridge.
+# Optional `apple-auth` enables the Windows Store session SDK bridge and
+# DPAPI/AES-GCM-sealed persistence for the native plugin packages. The default
+# build remains the pure-Rust media/AAC core; `scripts/build_native_*.ps1`
+# opt into it explicitly for the Windows and arm64-v8a Android variants.
 default = []
-# The Apple Account/Store SDK bridge is linked from vendor/ via build.rs (currently paused).
+# The Apple Account/Store SDK bridge is linked from the prebuilt static
+# libraries by build.rs (MSVC on Windows, NDK arm64-v8a on Android).
 apple-auth = []

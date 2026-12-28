@@ -37,6 +37,34 @@ function activate(coda) {
   let savedCookie = '';
   let accountRegion = '';
   let pendingRegion = null;
+  const STORE_SECRET_SLOT = 'apple_store_session_v1';
+  const STORE_KEY_SLOT = 'apple_store_session_key_v1';
+  const STORE_SESSION_MARKER = 'apple-store-session:v1';
+  const STORE_RESOLVE_TIMEOUT_MS = 60000;
+  const STORE_INTERACTIVE_TIMEOUT_MS = 300000;
+  const STORE_LOGIN_FLOW_TTL_MS = 10 * 60 * 1000;
+  const STORE_PROBE_TTL_MS = 30 * 1000;
+  const STORE_KEY_PREFIX = 'coda-aes256gcm-v1-key:';
+  const STORE_SEAL_SCHEMES = {
+    'windows-dpapi-v1': { id: 'windows-dpapi-v1', prefix: 'coda-dpapi-v1:', needsKey: false },
+    'ring-aes256gcm-v1': { id: 'ring-aes256gcm-v1', prefix: 'coda-aes256gcm-v1:', needsKey: true },
+  };
+  const storeSession = {
+    sealed: '',
+    key: '',
+    scheme: '',
+    loggedIn: false,
+    storefront: '',
+    onlineVerified: false,
+    checkedAt: 0,
+    pending: '',
+  };
+  const storeLoginFlows = new Map();
+  let storeFlowSequence = 0;
+  let storeEpoch = 0;
+  let storeRestorePromise = null;
+  let nativeInfoCache = null;
+  let nativeInfoCachedAt = 0;
 
   async function storefront() {
     if (!savedCookie) return 'cn';
@@ -218,11 +246,644 @@ function activate(coda) {
     if (typeof coda.native.invoke === 'function') {
       if (typeof coda.native.info !== 'function') return 'invoke';
       try {
-        const info = await Promise.resolve(coda.native.info());
-        if (info && typeof info === 'object') return 'invoke';
+        const info = unwrapNativeReply(await Promise.resolve(coda.native.info()));
+        if (info && typeof info === 'object') {
+          nativeInfoCache = info;
+          nativeInfoCachedAt = Date.now();
+          return 'invoke';
+        }
       } catch (_e) {}
     }
     return '';
+  }
+
+  function unwrapNativeReply(raw) {
+    if (
+      raw && typeof raw === 'object' && raw.ok &&
+      typeof raw.ok === 'object' && !Array.isArray(raw.ok)
+    ) return raw.ok;
+    return raw;
+  }
+
+  async function nativeInvokeCore(mode, op, payload, options) {
+    if (mode === 'call' && coda.native && typeof coda.native.call === 'function') {
+      return await coda.native.call(NATIVE_MODULE_ID, op, payload || {}, options || {});
+    }
+    if (mode === 'invoke' && coda.native && typeof coda.native.invoke === 'function') {
+      return await coda.native.invoke(op, payload || {}, options || {});
+    }
+    throw new Error('native-unavailable');
+  }
+
+  async function getNativeCoreInfo(force) {
+    if (!coda.native) return null;
+    const now = Date.now();
+    if (!force && nativeInfoCache && now - nativeInfoCachedAt < 5000) return nativeInfoCache;
+    try {
+      if (typeof coda.native.info === 'function') {
+        const info = unwrapNativeReply(await Promise.resolve(coda.native.info()));
+        if (info && typeof info === 'object') {
+          nativeInfoCache = info;
+          nativeInfoCachedAt = now;
+          return info;
+        }
+        return null;
+      }
+      const mode = await detectNativeCoreMode();
+      if (mode === 'call' && typeof coda.native.call === 'function') {
+        const info = unwrapNativeReply(await coda.native.call(NATIVE_MODULE_ID, 'info', {}, {}));
+        if (info && typeof info === 'object') {
+          nativeInfoCache = info;
+          nativeInfoCachedAt = now;
+          return info;
+        }
+      }
+    } catch (_e) {}
+    return null;
+  }
+
+  function isStoreKey(value) {
+    return typeof value === 'string' &&
+      value.startsWith(STORE_KEY_PREFIX) &&
+      value.length >= STORE_KEY_PREFIX.length + 32 &&
+      value.length <= 256;
+  }
+
+  function nativeErrorCode(raw) {
+    let code = '';
+    let message = '';
+    if (raw && typeof raw === 'object') {
+      const nested = raw.error && typeof raw.error === 'object' ? raw.error : raw;
+      if (nested && typeof nested.code === 'string' && nested.code !== 'native-error') code = nested.code;
+      if (!code && nested && typeof nested.reason === 'string') code = nested.reason;
+      message = String((raw && raw.message) || (nested && nested.message) || '');
+    } else {
+      message = String(raw || '');
+    }
+    const known = ['login_required', 'login_failed', 'two_factor_required', 'login_cancelled',
+      'vip_required', 'track_unavailable', 'drm_protected', 'network_error',
+      'quality_unsupported', 'rate_limited', 'decrypt_failed', 'native_transport_required',
+      'store_unavailable', 'secret_store_failed', 'unsupported_op', 'invalid_argument'];
+    if (code && known.includes(code)) return code;
+    for (const item of known) {
+      if (message.startsWith(item + ':') || message.includes(' ' + item + ':') || message === item) return item;
+    }
+    return code || 'unavailable';
+  }
+
+  function nativeStoreScheme(info) {
+    if (!info || typeof info !== 'object') return null;
+    if (info.alacPaused !== false) return null;
+    if (!Array.isArray(info.qualities) || !info.qualities.includes('alac')) return null;
+    if (!(coda.native && typeof coda.native.invokeToBlob === 'function')) return null;
+    const ops = Array.isArray(info.ops) ? info.ops : (Array.isArray(info.methods) ? info.methods : []);
+    for (const required of ['store_session_status', 'store_resolve_alac', 'store_login_begin', 'store_login_verify']) {
+      if (!ops.includes(required)) return null;
+    }
+    const advertised = Array.isArray(info.storeSealSchemes) && info.storeSealSchemes.length
+      ? info.storeSealSchemes
+      : [info.storePersistence];
+    const ids = advertised.filter((id) => typeof id === 'string' && Object.prototype.hasOwnProperty.call(STORE_SEAL_SCHEMES, id));
+    if (!ids.length) return null;
+    const selected = ids.includes(info.storePersistence) ? info.storePersistence : ids[0];
+    const base = STORE_SEAL_SCHEMES[selected];
+    return {
+      id: base.id,
+      prefix: base.prefix,
+      needsKey: base.needsKey,
+      interactive: Boolean(info.storeInteractiveLogin),
+      twoStep: info.storeTwoStepLogin !== false,
+    };
+  }
+
+  function nativeStoreCapable(info) {
+    return Boolean(nativeStoreScheme(info));
+  }
+
+  function isSealedForScheme(value, scheme) {
+    return typeof value === 'string' && Boolean(scheme) &&
+      value.startsWith(scheme.prefix) &&
+      value.length > scheme.prefix.length + 16 &&
+      value.length <= 24 * 1024 * 1024;
+  }
+
+  function storeSecretGet(slot) {
+    try {
+      if (coda.secrets && typeof coda.secrets.get === 'function') {
+        const value = coda.secrets.get(slot);
+        return typeof value === 'string' ? value.trim() : '';
+      }
+    } catch (_e) {}
+    return '';
+  }
+
+  function storeSecretSet(slot, value) {
+    try {
+      if (!coda.secrets || typeof coda.secrets.set !== 'function') return false;
+      const result = coda.secrets.set(slot, value);
+      return result !== false;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function storeSecretRemove(slot) {
+    try {
+      if (coda.secrets && typeof coda.secrets.remove === 'function') {
+        coda.secrets.remove(slot);
+        return true;
+      }
+      if (coda.secrets && typeof coda.secrets.set === 'function') {
+        coda.secrets.set(slot, '');
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  }
+
+  // Persist only sealed envelopes and (on AES platforms) the separate session
+  // key into host-declared coda.secrets slots. Never persists plaintext state,
+  // passwords, pending-login credentials, or the browser media-user-token.
+  function persistStoreSession(res, scheme, fallback) {
+    if (!res || typeof res !== 'object' || !scheme) return false;
+    const sealed = typeof res.sealedSession === 'string' ? res.sealedSession.trim() : '';
+    if (!isSealedForScheme(sealed, scheme)) return false;
+    let key = '';
+    if (scheme.needsKey) {
+      if (isStoreKey(res.sessionKey)) key = res.sessionKey.trim();
+      else if (fallback && isStoreKey(fallback.key)) key = fallback.key;
+      else return false;
+    }
+    const prevKey = storeSession.key;
+    const prevSealed = storeSession.sealed;
+    const prevStoredKey = storeSecretGet(STORE_KEY_SLOT);
+    if (scheme.needsKey) {
+      if (!storeSecretSet(STORE_KEY_SLOT, key)) return false;
+    }
+    if (!storeSecretSet(STORE_SECRET_SLOT, sealed)) {
+      if (scheme.needsKey) {
+        if (isStoreKey(prevStoredKey)) storeSecretSet(STORE_KEY_SLOT, prevStoredKey);
+        else storeSecretRemove(STORE_KEY_SLOT);
+      }
+      return false;
+    }
+    if (!scheme.needsKey) {
+      // Switching platforms/leaving an old AES key behind would be stale secret material.
+      if (prevStoredKey) storeSecretRemove(STORE_KEY_SLOT);
+      if (storeSession.key) storeSecretRemove(STORE_KEY_SLOT);
+    }
+    storeSession.sealed = sealed;
+    storeSession.key = key;
+    storeSession.scheme = scheme.id;
+    void prevSealed;
+    return true;
+  }
+
+  function cleanupStoreLoginFlows() {
+    const now = Date.now();
+    for (const [id, flow] of storeLoginFlows) {
+      if (!flow || flow.expiresAt <= now || flow.epoch !== storeEpoch) storeLoginFlows.delete(id);
+    }
+  }
+
+  function clearStoreLoginFlows() {
+    // Pending challenge ciphertext and its ephemeral AES key exist in memory only.
+    storeLoginFlows.clear();
+  }
+
+  function clearStoredSession() {
+    storeEpoch += 1;
+    storeSession.sealed = '';
+    storeSession.key = '';
+    storeSession.scheme = '';
+    storeSession.loggedIn = false;
+    storeSession.storefront = '';
+    storeSession.onlineVerified = false;
+    storeSession.warning = '';
+    storeSession.checkedAt = Date.now();
+    storeSession.pending = '';
+    clearStoreLoginFlows();
+    storeSecretRemove(STORE_SECRET_SLOT);
+    storeSecretRemove(STORE_KEY_SLOT);
+  }
+
+  function loadStoredSession(scheme) {
+    let sealed = isSealedForScheme(storeSession.sealed, scheme) ? storeSession.sealed : '';
+    let reason = '';
+    if (!sealed && storeSession.sealed) reason = 'scheme_mismatch';
+    if (!sealed) {
+      const storedSealed = storeSecretGet(STORE_SECRET_SLOT);
+      if (storedSealed) {
+        if (isSealedForScheme(storedSealed, scheme)) sealed = storedSealed;
+        else reason = 'scheme_mismatch';
+      }
+    }
+    if (!sealed) return reason ? { invalid: true, reason } : null;
+    let key = '';
+    if (scheme.needsKey) {
+      if (isStoreKey(storeSession.key)) key = storeSession.key;
+      else {
+        const storedKey = storeSecretGet(STORE_KEY_SLOT);
+        if (isStoreKey(storedKey)) key = storedKey;
+        else return { invalid: true, reason: 'key_missing' };
+      }
+    }
+    storeSession.sealed = sealed;
+    storeSession.key = key;
+    storeSession.scheme = scheme.id;
+    return { sealed, key, scheme: scheme.id };
+  }
+
+  // Restore the sealed Store session after plugin/host restart. The native core
+  // is the only component that can unseal it (Windows DPAPI or AES-256-GCM with
+  // the separately stored key). probe=true performs a harmless authenticated
+  // Store dispatch to prove the saved session is still usable online.
+  async function restoreStoreSession(probe) {
+    cleanupStoreLoginFlows();
+    const wantProbe = probe !== false;
+    const now = Date.now();
+    if (storeSession.checkedAt) {
+      const age = now - storeSession.checkedAt;
+      if (!wantProbe && age < STORE_PROBE_TTL_MS) return storeSession;
+      if (wantProbe && storeSession.onlineVerified && age < STORE_PROBE_TTL_MS) return storeSession;
+    }
+    if (storeRestorePromise) {
+      const first = await storeRestorePromise;
+      if (first && first.loggedIn && first.checkedAt) {
+        const after = Date.now() - first.checkedAt;
+        if (first.onlineVerified && after < STORE_PROBE_TTL_MS) return first;
+        if (!wantProbe && first.onlineVerified) return first;
+      }
+    }
+    const task = (async () => {
+      const epoch = storeEpoch;
+      const hasCandidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
+      if (!hasCandidate) {
+        storeSession.loggedIn = false;
+        storeSession.onlineVerified = false;
+        storeSession.warning = '';
+        storeSession.checkedAt = Date.now();
+        return storeSession;
+      }
+      const mode = await detectNativeCoreMode();
+      if (!mode) {
+        storeSession.loggedIn = false;
+        storeSession.onlineVerified = false;
+        storeSession.warning = 'native_unavailable';
+        storeSession.checkedAt = Date.now();
+        return storeSession;
+      }
+      const info = await getNativeCoreInfo(false);
+      const scheme = nativeStoreScheme(info);
+      if (!scheme) {
+        storeSession.loggedIn = false;
+        storeSession.onlineVerified = false;
+        storeSession.warning = 'store_unavailable';
+        storeSession.checkedAt = Date.now();
+        return storeSession;
+      }
+      const loaded = loadStoredSession(scheme);
+      if (!loaded || loaded.invalid) {
+        // Missing AES key or an envelope from another platform scheme cannot be
+        // used here; clear both declared secret slots to request a fresh login.
+        clearStoredSession();
+        storeSession.warning = loaded && loaded.reason ? loaded.reason : 'login_required';
+        return storeSession;
+      }
+      try {
+        const payload = { sealedSession: loaded.sealed, probe: wantProbe };
+        if (scheme.needsKey) payload.sessionKey = loaded.key;
+        const raw = await nativeInvokeCore(mode, 'store_session_status', payload, { timeoutMs: 20000 });
+        if (epoch !== storeEpoch) return storeSession;
+        const res = unwrapNativeReply(raw);
+        if (res && res.ok === true && res.loggedIn === true) {
+          let refreshed = true;
+          if (typeof res.sealedSession === 'string' && res.sealedSession) {
+            if (epoch !== storeEpoch) return storeSession;
+            refreshed = persistStoreSession(res, scheme, loaded);
+            if (!refreshed) {
+              // Keep the usable in-memory session for this activation even if a
+              // host refresh write failed; report the storage warning truthfully.
+              storeSession.sealed = loaded.sealed;
+              storeSession.key = loaded.key;
+              storeSession.scheme = scheme.id;
+            }
+          }
+          storeSession.loggedIn = true;
+          storeSession.storefront = String(res.storefront || storeSession.storefront || '').slice(0, 48);
+          storeSession.onlineVerified = Boolean(res.onlineVerified);
+          storeSession.checkedAt = Date.now();
+          storeSession.warning = String(res.warning || (refreshed ? '' : 'secret_store_failed'));
+          return storeSession;
+        }
+        const code = nativeErrorCode(res || {});
+        if (code === 'login_required' || code === 'login_failed') {
+          clearStoredSession();
+          storeSession.warning = 'login_required';
+          return storeSession;
+        }
+        storeSession.loggedIn = Boolean(loaded.sealed);
+        storeSession.onlineVerified = false;
+        storeSession.checkedAt = Date.now();
+        storeSession.warning = code || 'restore_unverified';
+        return storeSession;
+      } catch (err) {
+        if (epoch !== storeEpoch) return storeSession;
+        const code = nativeErrorCode(err);
+        if (code === 'login_required' || code === 'login_failed') {
+          clearStoredSession();
+          storeSession.warning = 'login_required';
+          return storeSession;
+        }
+        // Network glitches are inconclusive: keep the sealed session and key
+        // for a later retry instead of forcing a disruptive re-login offline.
+        storeSession.loggedIn = Boolean(loaded.sealed);
+        storeSession.onlineVerified = false;
+        storeSession.checkedAt = Date.now();
+        storeSession.warning = code || 'network_error';
+        return storeSession;
+      }
+    })();
+    storeRestorePromise = task;
+    try {
+      return await task;
+    } finally {
+      if (storeRestorePromise === task) storeRestorePromise = null;
+    }
+  }
+
+  function storeLoginSuccessResult() {
+    const credential = STORE_SESSION_MARKER;
+    return {
+      ok: true,
+      loggedIn: true,
+      needsTwoFactor: false,
+      credential,
+      cookie: credential,
+      credentials: { cookie: credential },
+      nickname: 'Apple Music · Store',
+      profile: { nickname: 'Apple Music · Store', storefront: storeSession.storefront },
+      membership: { isVip: true, label: 'Apple Music · Store · ' + (storeSession.storefront || 'Store') },
+      storefront: storeSession.storefront,
+      storePersistence: storeSession.scheme,
+    };
+  }
+
+  // A completed fresh login supersedes any in-flight background restore or
+  // pending 2FA challenge. Bumping the epoch makes those stale tasks drop
+  // their results instead of overwriting this newly persisted session.
+  function commitStoreLoginSuccess(res, scheme, flowKey) {
+    storeEpoch += 1;
+    clearStoreLoginFlows();
+    storeSession.pending = '';
+    storeSession.loggedIn = true;
+    storeSession.onlineVerified = true;
+    storeSession.storefront = String(res.storefront || '').slice(0, 48);
+    storeSession.checkedAt = Date.now();
+    storeSession.warning = '';
+    storeSession.scheme = scheme.id;
+    if (scheme.needsKey && isStoreKey(flowKey)) storeSession.key = flowKey;
+    return storeLoginSuccessResult();
+  }
+
+  function storeChallengeResult(flow, message) {
+    return {
+      ok: false,
+      loggedIn: false,
+      needsTwoFactor: true,
+      requiresTwoFactor: true,
+      twoFactorRequired: true,
+      code: 'two_factor_required',
+      status: 'two_factor_required',
+      pendingToken: flow.id,
+      challengeId: flow.id,
+      flowId: flow.id,
+      verifyMethod: 'storeLoginVerify',
+      expiresAt: flow.expiresAt,
+      message: message || 'Apple 要求双重认证：请调用插件 auth@1.storeLoginVerify 提交 6 位验证码，或再次调用 passwordLogin 并附带 twoFactor 与 pendingToken',
+    };
+  }
+
+  function registerStoreLoginFlow(res, scheme, email) {
+    if (!res || !isSealedForScheme(res.pendingSession, scheme)) return null;
+    let key = '';
+    if (scheme.needsKey) {
+      if (!isStoreKey(res.sessionKey)) return null;
+      key = res.sessionKey.trim();
+    }
+    cleanupStoreLoginFlows();
+    storeFlowSequence += 1;
+    const id = 'store-2fa-' + Date.now().toString(36) + '-' + storeFlowSequence.toString(36) + '-' +
+      Math.random().toString(36).slice(2, 10);
+    const flow = {
+      id,
+      epoch: storeEpoch,
+      scheme,
+      emailHint: String(email || '').trim().toLowerCase(),
+      expiresAt: Date.now() + STORE_LOGIN_FLOW_TTL_MS,
+      pendingSession: res.pendingSession.trim(),
+      key,
+    };
+    storeLoginFlows.set(id, flow);
+    return flow;
+  }
+
+  async function beginStoreLoginInternal(email, password, mode, scheme) {
+    const epoch = storeEpoch;
+    let raw;
+    try {
+      raw = await nativeInvokeCore(mode, 'store_login_begin', { email, password }, { timeoutMs: 30000 });
+    } catch (err) {
+      const code = nativeErrorCode(err);
+      return {
+        ok: false,
+        loggedIn: false,
+        code,
+        message: code === 'login_failed' ? 'Apple Account 邮箱或密码未通过' : 'Apple Store 登录失败，请稍后重试',
+      };
+    }
+    if (epoch !== storeEpoch) {
+      return { ok: false, loggedIn: false, code: 'login_cancelled', message: '登录状态已变更，请重新登录' };
+    }
+    const res = unwrapNativeReply(raw);
+    if (res && res.ok === true && res.loggedIn === true) {
+      const persisted = persistStoreSession(res, scheme, null);
+      if (!persisted) {
+        return {
+          ok: false,
+          loggedIn: false,
+          code: 'secret_store_failed',
+          message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + scheme.id + '）',
+        };
+      }
+      return commitStoreLoginSuccess(res, scheme, '');
+    }
+    if (res && res.ok === true && res.needsTwoFactor === true && res.pendingSession) {
+      const flow = registerStoreLoginFlow(res, scheme, email);
+      if (!flow) {
+        return { ok: false, loggedIn: false, code: 'decrypt_failed', message: '无法创建加密的 Apple 双重认证挑战' };
+      }
+      storeSession.pending = flow.id;
+      return storeChallengeResult(flow);
+    }
+    const code = nativeErrorCode(res || {});
+    return {
+      ok: false,
+      loggedIn: false,
+      code,
+      message: String((res && res.message) || (code === 'login_failed' ? 'Apple Account 邮箱或密码未通过' : 'Apple Store 登录失败，请稍后重试')),
+    };
+  }
+
+  // Pick the newest live challenge, optionally restricted to an account hint.
+  // Only opaque ids and encrypted challenge material are held in this map.
+  function findStoreLoginFlow(token, email) {
+    cleanupStoreLoginFlows();
+    if (token && storeLoginFlows.has(token)) return token;
+    const hint = String(email || '').trim().toLowerCase();
+    let newest = '';
+    let newestAt = 0;
+    for (const [id, flow] of storeLoginFlows) {
+      if (hint && flow.emailHint && flow.emailHint !== hint) continue;
+      if (flow.expiresAt > newestAt) {
+        newestAt = flow.expiresAt;
+        newest = id;
+      }
+    }
+    return newest;
+  }
+
+  async function verifyStoreLoginFlow(flowId, code, mode) {
+    cleanupStoreLoginFlows();
+    const flow = storeLoginFlows.get(String(flowId || '').trim());
+    if (!flow || flow.epoch !== storeEpoch) {
+      return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '双重认证挑战已失效，请重新输入账号密码', expiresAt: 0 };
+    }
+    const cleanCode = String(code || '').trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      return storeChallengeResult(flow, '请输入 6 位 Apple 双重认证验证码');
+    }
+    const epoch = storeEpoch;
+    let raw;
+    try {
+      const payload = { pendingSession: flow.pendingSession, twoFactor: cleanCode };
+      if (flow.scheme.needsKey) payload.sessionKey = flow.key;
+      raw = await nativeInvokeCore(mode, 'store_login_verify', payload, { timeoutMs: 30000 });
+    } catch (err) {
+      const errCode = nativeErrorCode(err);
+      if (errCode === 'login_required' || errCode === 'login_failed') {
+        storeLoginFlows.delete(flow.id);
+        return { ok: false, loggedIn: false, needsTwoFactor: false, code: errCode, message: '双重认证挑战已失效，请重新输入账号密码', clearSaved: errCode === 'login_required', expiresAt: 0 };
+      }
+      return storeChallengeResult(flow, '验证码校验暂时失败，请稍后重试');
+    }
+    if (epoch !== storeEpoch) {
+      storeLoginFlows.delete(flow.id);
+      return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_cancelled', message: '登录状态已变更，请重新登录', expiresAt: 0 };
+    }
+    const res = unwrapNativeReply(raw);
+    if (res && res.ok === true && res.loggedIn === true) {
+      if (!persistStoreSession(res, flow.scheme, { key: flow.key })) {
+        return {
+          ok: false,
+          loggedIn: false,
+          needsTwoFactor: false,
+          code: 'secret_store_failed',
+          message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + flow.scheme.id + '）',
+        };
+      }
+      return commitStoreLoginSuccess(res, flow.scheme, flow.key);
+    }
+    const errCode = nativeErrorCode(res || {});
+    if (errCode === 'login_required') {
+      storeLoginFlows.delete(flow.id);
+      return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '双重认证挑战已失效，请重新输入账号密码', clearSaved: true, expiresAt: 0 };
+    }
+    if (res && res.needsTwoFactor === true) {
+      // Wrong code / transient network: keep the challenge usable without the
+      // user retyping a password. Native returns a refreshed sealed challenge.
+      if (isSealedForScheme(res.pendingSession, flow.scheme)) {
+        flow.pendingSession = res.pendingSession.trim();
+        if (flow.scheme.needsKey && isStoreKey(res.sessionKey)) flow.key = res.sessionKey.trim();
+        flow.expiresAt = Date.now() + STORE_LOGIN_FLOW_TTL_MS;
+        storeLoginFlows.set(flow.id, flow);
+      }
+      return storeChallengeResult(flow, String(res.message || '验证码未通过或已过期，请检查后重试'));
+    }
+    return { ok: false, loggedIn: false, needsTwoFactor: false, code: errCode, message: String((res && res.message) || 'Apple 双重认证校验失败') };
+  }
+
+  async function resolveStoreAlac(trackId, mode, scheme) {
+    const loaded = loadStoredSession(scheme);
+    if (!loaded || loaded.invalid) {
+      if (loaded && loaded.invalid) clearStoredSession();
+      return { unavailable: true, reason: 'login_required', message: '请先登录 Apple Account/Apple Music Store 账号后再播放 ALAC 整曲' };
+    }
+    if (!coda.native || typeof coda.native.invokeToBlob !== 'function') {
+      return { unavailable: true, reason: 'quality_unsupported', message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布 ALAC M4A' };
+    }
+    let raw;
+    try {
+      const payload = { sealedSession: loaded.sealed, trackId };
+      if (scheme.needsKey) payload.sessionKey = loaded.key;
+      raw = await coda.native.invokeToBlob('store_resolve_alac', payload, {
+        mimeType: 'audio/mp4', ext: 'm4a', timeoutMs: STORE_RESOLVE_TIMEOUT_MS,
+      });
+    } catch (err) {
+      const code = nativeErrorCode(err);
+      if (code === 'login_required' || code === 'login_failed') clearStoredSession();
+      const reason = ['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported', 'rate_limited'].includes(code)
+        ? code : 'drm_protected';
+      return { unavailable: true, reason, message: code === 'login_required' ? 'Apple Store 登录态已失效，请重新登录' : 'Apple Music ALAC 原生解码失败' };
+    }
+    const outer = raw && typeof raw === 'object' ? raw : {};
+    const result = outer.result && typeof outer.result === 'object' ? outer.result : unwrapNativeReply(outer);
+    if (result && result.ok === false) {
+      const code = nativeErrorCode(result);
+      if (code === 'login_required' || code === 'login_failed') clearStoredSession();
+      return {
+        unavailable: true,
+        reason: ['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported', 'rate_limited'].includes(code) ? code : 'drm_protected',
+        message: code === 'login_required' ? 'Apple Store 登录态已失效，请重新登录' : 'Apple Music ALAC 原生解码失败',
+      };
+    }
+    if (!result || result.ok !== true || result.quality !== 'alac' || result.codec !== 'alac') {
+      return { unavailable: true, reason: 'drm_protected', message: 'Apple Music ALAC 原生核心未返回有效的 ALAC 输出' };
+    }
+    const url = typeof outer.url === 'string' ? outer.url : (typeof result.url === 'string' ? result.url : '');
+    if (!url.trim()) {
+      return { unavailable: true, reason: 'drm_protected', message: 'Apple Music ALAC 原生核心没有返回可播放地址' };
+    }
+    if (typeof result.sealedSession === 'string' && result.sealedSession) {
+      if (!persistStoreSession(result, scheme, loaded)) {
+        // A non-persisted refresh must not throw away already-produced audio;
+        // keep the refreshed encrypted session available for this activation.
+        if (isSealedForScheme(result.sealedSession, scheme)) {
+          storeSession.sealed = result.sealedSession.trim();
+          if (scheme.needsKey) storeSession.key = isStoreKey(result.sessionKey) ? result.sessionKey.trim() : loaded.key;
+          storeSession.scheme = scheme.id;
+          storeSession.warning = 'secret_store_failed';
+        } else {
+          return { unavailable: true, reason: 'drm_protected', message: '原生核心返回了无效的刷新会话密文' };
+        }
+      } else {
+        storeSession.warning = '';
+      }
+    }
+    storeSession.loggedIn = true;
+    storeSession.onlineVerified = true;
+    storeSession.checkedAt = Date.now();
+    if (typeof result.storefront === 'string' && result.storefront.trim()) {
+      storeSession.storefront = result.storefront.trim().slice(0, 48);
+    }
+    return {
+      url: url.trim(),
+      mimeType: outer.mimeType || result.mimeType || 'audio/mp4',
+      quality: 'alac',
+      isTrial: false,
+      resolvedBy: 'Apple Music · 插件内置原生核心（Store ALAC）',
+      expiresAt: 0,
+    };
   }
 
   function publishNativeAudio(nativeRes) {
@@ -558,11 +1219,28 @@ function activate(coda) {
           const qualities = [];
           let vipReady = false;
           if ((hasNativeCore || DRM_SERVICE_ORIGIN) && trackId) {
-            // ALAC 无损因 Apple 端阻断新设备 Store 注册暂不可用，默认不展示；
-            // 未提供宿主通用原生加载器时，先确认显式配置的外部 Hub 可达再暴露会员档，避免无 Node.js 环境误报可用。
+            // ALAC 只在原生包具备 Store SDK、宿主提供 invokeToBlob 且已保存
+            // 加密 Store 会话时展示。未提供通用原生加载器时，先确认显式配置的
+            // 外部 Hub 可达再暴露会员档，避免误报可用。
             let alacVerified = false;
             if (hasNativeCore) {
               vipReady = true;
+              // Only consult Store capability/state when sealed material was
+              // actually left by a previous activation; pure AAC hosts with no
+              // Store secret never pay an extra native info round-trip here.
+              const hasStoredCandidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
+              const info = hasStoredCandidate ? await getNativeCoreInfo(false) : null;
+              const scheme = nativeStoreScheme(info);
+              if (scheme) {
+                // Persistent Store state comes only from the host's whitelisted
+                // coda.secrets slots. Querying qualities requests online proof:
+                // restoreStoreSession(true) reuses the 30s cache only when that
+                // proof already exists, otherwise it runs the authenticated probe.
+                // A local-only unseal or a network outage keeps the sealed
+                // session for later retry but never advertises ALAC as usable.
+                const state = await restoreStoreSession(true);
+                alacVerified = Boolean(state && state.loggedIn && state.onlineVerified);
+              }
             } else if (DRM_SERVICE_ORIGIN) {
               let nativeAccount = null;
               let hubOk = false;
@@ -585,7 +1263,7 @@ function activate(coda) {
               qualities.push({
                 id: 'alac',
                 label: '无损 ALAC 整曲',
-                detail: '本机已验证原生 Store 许可与 ALAC 解密：由 Rust FairPlay 核心获取许可并解密 ALAC M4A',
+                detail: '由插件内置原生核心通过加密持久化的 Store 会话直连 Apple Store，获取 FairPlay 许可并解密 ALAC M4A',
                 badge: 'VIP',
                 requiresVip: true,
                 available: true,
@@ -597,8 +1275,8 @@ function activate(coda) {
                 id: 'aac-256',
                 label: '会员整曲 AAC 256K',
                 detail: hasNativeCore
-                  ? '使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A（ALAC 暂不可用）'
-                  : '使用当前 Apple Music 订阅账号，通过本地纯本地 FairPlay 核心解码为完整 AAC 256K M4A（ALAC 暂不可用）',
+                  ? '使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A；ALAC 使用独立 Store 会话'
+                  : '使用当前 Apple Music 订阅账号，通过本地 FairPlay 核心解码为完整 AAC 256K M4A',
                 badge: 'VIP',
                 requiresVip: true,
                 available: true,
@@ -629,8 +1307,40 @@ function activate(coda) {
             };
           }
           if (isAlac) {
-            if (hasNativeCore || !DRM_SERVICE_ORIGIN || !id) {
-              return { unavailable: true, reason: 'quality_unsupported', message: 'ALAC 无损暂不可用（Apple 端当前阻断全新本地设备 Store 注册），请改用会员整曲 AAC 256K' };
+            if (!id) {
+              return { unavailable: true, reason: 'quality_unsupported', message: 'Apple Music 缺少公开曲目 ID，无法解码 ALAC 整曲' };
+            }
+            if (hasNativeCore) {
+              // Check the direct-write channel before any native info call so
+              // old call-only hosts get a clear answer without extra dispatch.
+              if (!coda.native || typeof coda.native.invokeToBlob !== 'function') {
+                return {
+                  unavailable: true,
+                  reason: 'quality_unsupported',
+                  message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布 ALAC M4A。请升级宿主或改用 AAC 256K',
+                };
+              }
+              const info = await getNativeCoreInfo(false);
+              const scheme = nativeStoreScheme(info);
+              if (!scheme) {
+                return {
+                  unavailable: true,
+                  reason: 'quality_unsupported',
+                  message: '当前原生插件包不包含 Store ALAC / 会话封存模块（需要支持 apple-auth 的原生变体，宿主提供 coda.native.invokeToBlob）。请安装对应的 Windows x64 / Android arm64 原生变体包，或改用 AAC 256K',
+                };
+              }
+              const restored = await restoreStoreSession(true);
+              if (!restored.loggedIn) {
+                return { unavailable: true, reason: 'login_required', message: '请先登录 Apple Account/Store 账号后再播放 ALAC 整曲' };
+              }
+              if (restored.warning === 'network_error' || restored.warning === 'restore_unverified') {
+                // Offline/unverified session: still let the native call attempt
+                // the actual resolve (it may succeed if only the probe failed).
+              }
+              return await resolveStoreAlac(id, nativeMode, scheme);
+            }
+            if (!DRM_SERVICE_ORIGIN) {
+              return { unavailable: true, reason: 'quality_unsupported', message: '当前宿主未启用原生 Apple Music 核心，ALAC 暂不可用' };
             }
             try {
               let hubStatus = null;
@@ -831,6 +1541,27 @@ function activate(coda) {
       'auth@1': {
         webLoginUrl: APPLE_OFFICIAL_LOGIN_URL,
         webLoginAuthorizeUrl: null,
+        // Informational hints for generic shells. Hosts do not need any Apple-
+        // specific UI: they simply invoke the standard auth@1 passwordLogin /
+        // validate / restoreSession methods and (when offered) generic text/OTP
+        // prompts built from these plain fields.
+        loginUi: 'plugin-store-native-or-two-step',
+        loginUiLabel: 'Apple Store 登录（插件自包含）',
+        loginUiHint: 'Windows 原生包由插件自带 DLL 绘制登录窗口（邮箱、密码、6 位 2FA）；Android 等无 Win32 平台使用两步 store_login_begin / store_login_verify，由宿主通用登录容器调用插件 auth@1 完成。会话快照只以加密密文保存。',
+        storeLogin: {
+          supportsBegin: true,
+          supportsVerify: true,
+          platformInteractiveWindow: 'detected-from-native-info-storeInteractiveLogin',
+          fields: [
+            { name: 'email', label: 'Apple Account 邮箱', type: 'email', required: true },
+            { name: 'password', label: '密码', type: 'password', required: true, persists: false },
+            { name: 'twoFactor', label: '双重认证验证码（6 位）', type: 'otp', length: 6, requiredOn: 'two_factor_required' },
+          ],
+          beginMethod: 'storeLoginBegin',
+          verifyMethod: 'storeLoginVerify',
+          challengeFields: ['pendingToken', 'challengeId', 'flowId'],
+          codeFields: ['twoFactor', 'code', 'verificationCode'],
+        },
         webLoginCookie: {
           loginUrl: APPLE_OFFICIAL_LOGIN_URL,
           cookieUrl: 'https://music.apple.com/',
@@ -846,24 +1577,271 @@ function activate(coda) {
         },
         loginButtonLabel: '登录 Apple Music',
         webLoginTitle: 'Apple Music',
-        webLoginHint: '在隔离窗口中登录 Apple Music 官方账号，登录成功后自动读取 media-user-token 并绑定。会员整曲需要有效订阅。',
+        webLoginHint: '网页登录用于 Apple Music 官方试听与会员 AAC 256K 兼容授权。无损 ALAC 使用插件自带的 Store 登录（Windows 原生窗口或跨平台两步验证），会话密文存入声明的 coda.secrets 槽位，重启后自动恢复。',
         webLoginTokenLabel: 'Apple Music 网页凭据（media-user-token）',
         async validate(creds) {
-          await verifyProfile((creds && creds.cookie) || savedCookie);
+          const raw = String((creds && creds.cookie) || savedCookie || '').trim();
+          if (raw === STORE_SESSION_MARKER) {
+            const state = await restoreStoreSession(true);
+            return Boolean(state.loggedIn && state.onlineVerified) || Boolean(state.loggedIn && state.warning === 'network_error');
+          }
+          await verifyProfile(raw || savedCookie);
           return true;
         },
         restoreSession(creds) {
-          const mt = extractMediaUserToken((creds && creds.cookie) || '');
+          const raw = String((creds && creds.cookie) || '').trim();
+          if (raw === STORE_SESSION_MARKER || (!raw && savedCookie === STORE_SESSION_MARKER)) {
+            setSession(STORE_SESSION_MARKER);
+            return (async () => {
+              const state = await restoreStoreSession(true);
+              if (!state.loggedIn) return { ok: false, loggedIn: false, reason: 'login_required' };
+              return {
+                ok: true,
+                loggedIn: true,
+                storefront: state.storefront || '',
+                onlineVerified: Boolean(state.onlineVerified),
+                ...(state.onlineVerified ? {} : { warning: state.warning || 'network_error' }),
+              };
+            })();
+          }
+          // Legacy Apple Music web media-user-token path stays synchronous and
+          // side-effect free on network: savedCookie is set immediately; the
+          // existing AAC/search/library routes keep their lazy profile checks.
+          const mt = extractMediaUserToken(raw);
           if (!mt) throw new Error('缺少有效授权');
           setSession('media-user-token=' + mt);
         },
+        async credentialLogin(credential) {
+          if (String(credential || '').trim() === STORE_SESSION_MARKER) {
+            return { ok: true, credentials: { cookie: STORE_SESSION_MARKER } };
+          }
+          return null;
+        },
+        // Standard auth@1 email/password entry. Works on any host platform:
+        // Windows launches the plugin's own Win32 dialog to finish 2FA when
+        // available and useful; headless platforms receive a pendingToken and
+        // continue through auth@1.storeLoginVerify or a repeated passwordLogin.
+        async passwordLogin(params) {
+          const p = params && typeof params === 'object' ? params : {};
+          const mode = await detectNativeCoreMode();
+          const info = await getNativeCoreInfo(true);
+          const scheme = nativeStoreScheme(info);
+          if (!mode || !scheme) {
+            return {
+              ok: false,
+              loggedIn: false,
+              code: 'store_unavailable',
+              message: '当前原生插件包不包含 Store ALAC / 会话封存能力，或宿主缺少 coda.native.invokeToBlob。请安装对应平台的原生插件包，或使用 Apple Music 网页会员 AAC 256K 登录。',
+            };
+          }
+          const email = String(p.email || p.account || p.phone || '').trim();
+          const password = String(p.password || '');
+          const code = String(p.twoFactor || p.code || p.verificationCode || '').trim();
+          let pendingToken = String(p.pendingToken || p.challengeId || p.flowId || p.token || '').trim();
+          if (!pendingToken && (code || p.twoFactorRequired)) {
+            // Generic-host fallback: some hosts re-call passwordLogin(email,
+            // password, code) without echoing our pendingToken. Match the
+            // newest live challenge for the same account instead.
+            pendingToken = findStoreLoginFlow('', email);
+          }
+          if (pendingToken) {
+            if (!code) {
+              const existing = storeLoginFlows.get(pendingToken);
+              if (!existing) {
+                return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '双重认证挑战已失效，请重新输入账号密码' };
+              }
+              return storeChallengeResult(existing);
+            }
+            return await verifyStoreLoginFlow(pendingToken, code, mode);
+          }
+          if (!email || !email.includes('@') || !password) {
+            return { ok: false, loggedIn: false, code: 'login_failed', message: '请输入 Apple Account 邮箱和密码' };
+          }
+          const epoch = storeEpoch;
+          let res = await beginStoreLoginInternal(email, password, mode, scheme);
+          if (res && res.needsTwoFactor === true && res.pendingToken) {
+            // A generic host may submit email + password + 6-digit code in one
+            // call even if it never surfaced pendingToken. Complete the freshly
+            // created challenge with that code directly instead of discarding it.
+            if (code) {
+              return await verifyStoreLoginFlow(res.pendingToken, code, mode);
+            }
+            const preferTwoStep = p.interactive === false || p.preferTwoStep === true || p.twoStepOnly === true;
+            if (scheme.interactive && !preferTwoStep) {
+              const flow = storeLoginFlows.get(res.pendingToken);
+              if (flow && flow.epoch === epoch) {
+                // Plugin-owned Win32 dialog handles 2FA; no platform form needed.
+                let uiRaw;
+                try {
+                  // Continue from the sealed challenge only; the password is
+                  // not handed back to the dialog or to JavaScript after begin.
+                  uiRaw = await nativeInvokeCore(mode, 'store_login_interactive', {
+                    pendingSession: flow.pendingSession,
+                  }, { timeoutMs: STORE_INTERACTIVE_TIMEOUT_MS });
+                } catch (_uiErr) {
+                  return res;
+                }
+                const ui = unwrapNativeReply(uiRaw);
+                if (ui && ui.ok === true && ui.loggedIn === true) {
+                  if (epoch !== storeEpoch) {
+                    return { ok: false, loggedIn: false, code: 'login_cancelled', message: '登录状态已变更，请重新登录' };
+                  }
+                  if (!persistStoreSession(ui, scheme, { key: flow.key })) {
+                    return { ok: false, loggedIn: false, code: 'secret_store_failed', message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + scheme.id + '）' };
+                  }
+                  return commitStoreLoginSuccess(ui, scheme, flow.key);
+                }
+                if (ui && ui.needsTwoFactor === true) {
+                  // The DLL closed/cancelled or returned to a pending state. The
+                  // flow remains usable for an explicit 6-digit code retry.
+                  if (typeof ui.pendingSession === 'string' && isSealedForScheme(ui.pendingSession, scheme)) {
+                    flow.pendingSession = ui.pendingSession.trim();
+                    flow.expiresAt = Date.now() + STORE_LOGIN_FLOW_TTL_MS;
+                    storeLoginFlows.set(flow.id, flow);
+                  }
+                  return storeChallengeResult(flow, String(ui.message || '请继续提交 6 位验证码，或重新打开登录窗口'));
+                }
+                if (ui && ui.code === 'login_cancelled') {
+                  // Keep the challenge valid for an explicit retry via code.
+                  return { ...storeChallengeResult(flow), code: 'login_cancelled', message: '登录窗口已取消，可继续调用 storeLoginVerify 输入 6 位验证码，或再次登录打开窗口' };
+                }
+                if (ui && ui.ok === true && ui.loggedIn !== true && ui.needsTwoFactor === true) return storeChallengeResult(flow);
+                return res;
+              }
+            }
+            return res;
+          }
+          if (res && res.ok === false) {
+            return res;
+          }
+          if (res && res.code) {
+            // Native transport errors are surfaced as a structured login failure.
+            res.message = res.message || 'Apple Store 登录失败，请稍后重试';
+          }
+          return res;
+        },
+        // Cross-platform two-step Step 1: email + password -> either logged in
+        // or a pending 2FA challenge token. Never launches a GUI window.
+        async storeLoginBegin(params) {
+          const p = params && typeof params === 'object' ? params : {};
+          const mode = await detectNativeCoreMode();
+          const info = await getNativeCoreInfo(true);
+          const scheme = nativeStoreScheme(info);
+          if (!mode || !scheme) {
+            return { ok: false, loggedIn: false, code: 'store_unavailable', message: '当前原生插件包不包含 Store ALAC / 会话封存能力' };
+          }
+          if (!scheme.twoStep) {
+            return { ok: false, loggedIn: false, code: 'unsupported_op', message: '当前原生插件包不提供两步 Store 登录，请使用 Windows 自带登录窗口' };
+          }
+          const email = String(p.email || p.account || p.username || '').trim();
+          const password = String(p.password || '');
+          if (!email || !email.includes('@') || !password) {
+            return { ok: false, loggedIn: false, code: 'login_failed', message: '请输入 Apple Account 邮箱和密码' };
+          }
+          return await beginStoreLoginInternal(email, password, mode, scheme);
+        },
+        // Cross-platform two-step Step 2: pendingToken + 6-digit code -> logged
+        // in. The encrypted challenge (and AES key on non-Windows) stays in
+        // per-flow JS memory only; the password never returns to JS or storage.
+        async storeLoginVerify(params) {
+          const p = params && typeof params === 'object' ? params : {};
+          const mode = await detectNativeCoreMode();
+          const info = await getNativeCoreInfo(true);
+          const scheme = nativeStoreScheme(info);
+          if (!mode || !scheme) {
+            return { ok: false, loggedIn: false, code: 'store_unavailable', message: '当前原生插件包不包含 Store ALAC / 会话封存能力' };
+          }
+          let token = String(p.pendingToken || p.challengeId || p.flowId || p.token || '').trim();
+          const code = String(p.code || p.twoFactor || p.verificationCode || '').trim();
+          if (!token) {
+            token = findStoreLoginFlow('', String(p.email || p.account || ''));
+          }
+          if (!token) {
+            return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '缺少双重认证挑战标识，请重新发起登录' };
+          }
+          return await verifyStoreLoginFlow(token, code, mode);
+        },
+        // Legacy/custom helper: explicitly request the plugin's own native GUI
+        // login (Windows only). On headless platforms use storeLoginBegin/Verify.
+        async interactiveStoreLogin(params) {
+          const mode = await detectNativeCoreMode();
+          const info = await getNativeCoreInfo(true);
+          const scheme = nativeStoreScheme(info);
+          if (!mode || !scheme) {
+            return { ok: false, loggedIn: false, code: 'store_unavailable', message: '当前原生插件包不包含 Store 登录能力' };
+          }
+          if (!scheme.interactive) {
+            return {
+              ok: false,
+              loggedIn: false,
+              code: 'unsupported_op',
+              message: '当前平台没有原生插件登录窗口（Win32 仅 Windows 原生包提供），请改用两步 storeLoginBegin + storeLoginVerify，或通用登录容器调用 passwordLogin',
+            };
+          }
+          const p = params && typeof params === 'object' ? params : {};
+          const epoch = storeEpoch;
+          const pendingInput = String(p.pendingSession || '').trim();
+          const payload = {};
+          if (p.email) payload.email = String(p.email);
+          if (p.password) payload.password = String(p.password);
+          if (pendingInput) payload.pendingSession = pendingInput;
+          let raw;
+          try {
+            raw = await nativeInvokeCore(mode, 'store_login_interactive', payload, { timeoutMs: STORE_INTERACTIVE_TIMEOUT_MS });
+          } catch (_err) {
+            return { ok: false, loggedIn: false, code: 'login_cancelled', message: '插件内置 Store 登录窗口未完成或超时' };
+          }
+          const res = unwrapNativeReply(raw);
+          if (!res || typeof res !== 'object') {
+            return { ok: false, loggedIn: false, code: 'login_failed', message: '插件内置 Store 登录窗口返回无效结果' };
+          }
+          if (res.ok === true && res.loggedIn === true) {
+            if (epoch !== storeEpoch) {
+              return { ok: false, loggedIn: false, code: 'login_cancelled', message: '登录状态已变更，请重新登录' };
+            }
+            if (!persistStoreSession(res, scheme, null)) {
+              return { ok: false, loggedIn: false, code: 'secret_store_failed', message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + scheme.id + '）' };
+            }
+            return commitStoreLoginSuccess(res, scheme, '');
+          }
+          if (res.needsTwoFactor === true && typeof res.pendingSession === 'string') {
+            const flow = registerStoreLoginFlow(res, scheme, p.email || '');
+            if (!flow) {
+              return { ok: false, loggedIn: false, code: 'decrypt_failed', message: '无法创建加密的 Apple 双重认证挑战' };
+            }
+            storeSession.pending = flow.id;
+            return storeChallengeResult(flow, String(res.message || 'Apple 要求双重认证，请输入 6 位验证码'));
+          }
+          if (res.code === 'login_required') clearStoreLoginFlows();
+          return res;
+        },
         async getProfile(creds) {
+          const raw = String((creds && creds.cookie) || '').trim();
+          if (raw === STORE_SESSION_MARKER || savedCookie === STORE_SESSION_MARKER) {
+            const state = await restoreStoreSession(false);
+            if (!state.loggedIn) return null;
+            return { nickname: 'Apple Music · Store', storefront: state.storefront || '' };
+          }
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).profile; } catch (_e) { return null; }
         },
         async getMembership(creds) {
+          const raw = String((creds && creds.cookie) || '').trim();
+          if (raw === STORE_SESSION_MARKER || savedCookie === STORE_SESSION_MARKER) {
+            const state = await restoreStoreSession(false);
+            if (!state.loggedIn) return null;
+            return { isVip: true, label: 'Apple Music · Store' };
+          }
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).membership; } catch (_e) { return null; }
         },
-        logout() { setSession(''); },
+        async logout() {
+          setSession('');
+          clearStoredSession();
+          const mode = await detectNativeCoreMode();
+          if (mode) {
+            try { await nativeInvokeCore(mode, 'store_logout', {}, { timeoutMs: 5000 }); } catch (_e) {}
+          }
+          return { ok: true, loggedIn: false };
+        },
       },
       'library@1': {
         async getUserPlaylists() {
@@ -912,6 +1890,12 @@ function activate(coda) {
   // 一些宿主会脱离原对象调用能力方法，使用闭包保留资料库引用。
   const library = source.capabilities['library@1'];
   coda.sources.register(source);
+  // Automatic restore after plugin/client restart: the host only needs to
+  // supply coda.secrets plus the generic native addon API. Restore is lazy and
+  // background (no blocking UI); errors never eject the signed-in web account.
+  if (coda.native && coda.secrets && typeof coda.secrets.get === 'function') {
+    Promise.resolve().then(() => restoreStoreSession(false)).catch(() => {});
+  }
 }
 
 module.exports = { activate };

@@ -359,6 +359,37 @@ function verifyDistSync(pluginDirs) {
     ) {
       errors.push(`${manifest.id} 的 catalog.description 与发布包内清单不同步（请重新运行 npm run build）`);
     }
+    if (entry.variants && typeof entry.variants === 'object') {
+      for (const [targetKey, variant] of Object.entries(entry.variants)) {
+        const vUrl = String(variant?.url || '').trim();
+        const vSha = String(variant?.sha256 || '').trim();
+        const vSize = Number(variant?.sizeBytes || 0);
+        const vTriple = String(variant?.targetTriple || '').trim();
+        if (!/^https:\/\/\S+\.codaplugin$/i.test(vUrl)) {
+          errors.push(`${manifest.id} 变体 ${targetKey} 的 url 必须是可公网访问的 HTTPS Release 绝对地址，禁止写入 gitignore 相对路径: ${vUrl}`);
+        }
+        if (!/^[a-f0-9]{64}$/i.test(vSha)) {
+          errors.push(`${manifest.id} 变体 ${targetKey} 缺少有效 64 位 SHA-256: ${vSha}`);
+        }
+        if (!Number.isInteger(vSize) || vSize <= 0) {
+          errors.push(`${manifest.id} 变体 ${targetKey} 缺少有效 sizeBytes`);
+        }
+        if (!vTriple) {
+          errors.push(`${manifest.id} 变体 ${targetKey} 缺少 targetTriple`);
+        }
+        const assetName = vUrl.split('/').pop();
+        if (assetName) {
+          const localVariantPath = path.join(DIST_DIR, 'variants', assetName);
+          if (fs.existsSync(localVariantPath)) {
+            const localBuf = fs.readFileSync(localVariantPath);
+            const localSha = crypto.createHash('sha256').update(localBuf).digest('hex');
+            if (localSha !== vSha.toLowerCase() || localBuf.length !== vSize) {
+              errors.push(`${manifest.id} 变体 ${targetKey} 与本地 dist/variants/${assetName} 摘要或体积不一致`);
+            }
+          }
+        }
+      }
+    }
   }
   return errors;
 }

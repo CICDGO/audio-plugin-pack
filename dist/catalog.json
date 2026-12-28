@@ -1,16 +1,16 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798443584757,
+  "updatedAt": 1798459422357,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.4.1",
+      "version": "1.4.2",
       "author": "Community Contributors",
-      "description": "使用有效订阅账号通过插件内置纯本地 FairPlay 原生核心（coda.native + coda.media）解码会员 AAC 256K 整曲（ALAC 无损暂不可用，零 Node.js），并保留官方试听预览与资料库同步。",
+      "description": "使用有效订阅账号通过插件内置纯本地 FairPlay 原生核心解码会员 AAC 256K 与 Store 无损 ALAC 整曲；Store 登录态以 Windows DPAPI 或跨平台 ring AES-256-GCM 封存，经 coda.secrets 槽位在重启后自动恢复，并保留官方试听预览与资料库同步。",
       "brandColor": "#FA2D48",
       "palette": [
         "#FA2D48",
@@ -41,10 +41,9 @@
         "qualities": [
           {
             "id": "alac",
-            "label": "无损 ALAC 整曲（暂不可用）",
-            "detail": "ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K",
-            "badge": "暂停",
-            "reason": "ALAC 无损暂不可用，请改用会员整曲 AAC 256K",
+            "label": "无损 ALAC 整曲（需要 Store 登录）",
+            "detail": "安装对应平台原生插件变体后，在插件 Store 登录流程中使用 Apple Account 登录（支持两步 2FA）；会话以 DPAPI（Windows）或 ring AES-256-GCM 封存到 coda.secrets 槽位，重启后自动恢复；运行时由 getTrackQualities 实测后决定是否展示",
+            "badge": "Store",
             "requiresVip": true,
             "available": false,
             "selectable": false
@@ -111,8 +110,22 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "3f5b4f34ff20dd5b611b52663560c51ad2456ff47f1c44df3b371ed9d9f9d76c",
-      "sizeBytes": 24417
+      "sha256": "2e6903a2f4f0185545080dbc278aadc62fe63d4c0d843cb80a7cb082df36a8fe",
+      "sizeBytes": 35410,
+      "variants": {
+        "windows-x86_64": {
+          "targetTriple": "x86_64-pc-windows-msvc",
+          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.2/itunes-windows-x86_64.codaplugin",
+          "sha256": "097f630f40029e9b587e53aabbafe2e64075c45806d04e2b4b8782819bafe535",
+          "sizeBytes": 2013987
+        },
+        "android-arm64-v8a": {
+          "targetTriple": "aarch64-linux-android",
+          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.2/itunes-android-arm64-v8a.codaplugin",
+          "sha256": "19a2116569b5552c2cd578214ce44656c2bd005d429d81dcb9750b258e3405b6",
+          "sizeBytes": 2344005
+        }
+      }
     },
     {
       "id": "netease",

@@ -89,6 +89,7 @@ dependencies = [
  "hex",
  "hmac",
  "plist",
+ "ring",
  "rsa",
  "rustls",
  "serde",
