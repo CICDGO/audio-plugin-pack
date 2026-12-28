@@ -202,9 +202,22 @@ function activate(coda) {
         isVip = true;
       }
     } catch (_e) {}
+    const hasUnifiedSession = Boolean(storeSession.loggedIn || storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
+    const needsRelogin = !hasUnifiedSession;
+    const reloginMessage = needsRelogin ? '请重新登录以解锁无损音质' : '';
     return {
-      profile: { nickname: 'Apple Music (' + sfName + ')', storefront: sfId.toLowerCase() },
-      membership: { isVip, label: 'Apple Music · ' + sfId },
+      profile: {
+        nickname: 'Apple Music (' + sfName + ')',
+        storefront: sfId.toLowerCase(),
+        ...(needsRelogin ? { needsRelogin: true, reloginMessage } : {}),
+      },
+      membership: {
+        isVip,
+        label: isVip
+          ? ('Apple Music · ' + sfId + (needsRelogin ? '（重新登录解锁无损）' : ''))
+          : ('Apple Music · ' + sfId),
+        ...(needsRelogin ? { needsRelogin: true, reloginMessage } : {}),
+      },
     };
   }
 
@@ -621,9 +634,9 @@ function activate(coda) {
       credential,
       cookie: credential,
       credentials: { cookie: credential },
-      nickname: 'Apple Music · Store',
-      profile: { nickname: 'Apple Music · Store', storefront: storeSession.storefront },
-      membership: { isVip: true, label: 'Apple Music · Store · ' + (storeSession.storefront || 'Store') },
+      nickname: 'Apple Music 会员',
+      profile: { nickname: 'Apple Music 会员', storefront: storeSession.storefront },
+      membership: { isVip: true, label: 'Apple Music · 无损' + (storeSession.storefront ? ' · ' + storeSession.storefront : '') },
       storefront: storeSession.storefront,
       storePersistence: storeSession.scheme,
     };
@@ -880,8 +893,10 @@ function activate(coda) {
       url: url.trim(),
       mimeType: outer.mimeType || result.mimeType || 'audio/mp4',
       quality: 'alac',
+      actualQuality: 'alac',
+      codec: 'alac',
       isTrial: false,
-      resolvedBy: 'Apple Music · 插件内置原生核心（Store ALAC）',
+      resolvedBy: 'Apple Music · 插件内置原生核心（无损 ALAC）',
       expiresAt: 0,
     };
   }
@@ -1259,35 +1274,29 @@ function activate(coda) {
               const loggedIn = Boolean(nativeAccount && nativeAccount.account && nativeAccount.account.loggedIn);
               alacVerified = Boolean(vipReady && notPaused && nativeReady && loggedIn && nativeAccount.native.liveVerified);
             }
-            if (alacVerified) {
-              qualities.push({
-                id: 'alac',
-                label: '无损 ALAC 整曲',
-                detail: '由插件内置原生核心通过加密持久化的 Store 会话直连 Apple Store，获取 FairPlay 许可并解密 ALAC M4A',
-                badge: 'VIP',
-                requiresVip: true,
-                available: true,
-                selectable: true,
-              });
-            }
             if (vipReady) {
+              const hasLegacyWebOnly = !alacVerified && Boolean(extractMediaUserToken(savedCookie));
+              const needsRelogin = hasLegacyWebOnly;
               qualities.push({
-                id: 'aac-256',
-                label: '会员整曲 AAC 256K',
-                detail: hasNativeCore
-                  ? '使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A；ALAC 使用独立 Store 会话'
-                  : '使用当前 Apple Music 订阅账号，通过本地 FairPlay 核心解码为完整 AAC 256K M4A',
-                badge: 'VIP',
+                id: 'lossless',
+                label: alacVerified ? '无损' : '高质量',
+                detail: alacVerified
+                  ? 'ALAC 无损 · AAC 256 kbps'
+                  : (needsRelogin
+                    ? 'AAC 256 kbps · 请重新登录以解锁无损音质'
+                    : 'ALAC 无损 · AAC 256 kbps'),
+                badge: alacVerified ? 'ALAC' : '高质量',
                 requiresVip: true,
                 available: true,
                 selectable: true,
+                ...(needsRelogin ? { needsRelogin: true, reloginReason: '请重新登录以解锁无损音质' } : {}),
               });
             }
           }
-          qualities.push({ id: 'higher', label: '官方试听预览', detail: 'AAC 试听 · 会员整曲请选择会员整曲或使用官方播放器', badge: '预览', requiresVip: false, available: true, selectable: true });
+          qualities.push({ id: 'higher', label: '试听', detail: 'AAC 试听片段', badge: '试听', requiresVip: false, available: true, selectable: true });
           return {
             qualities,
-            defaultQuality: vipReady ? 'aac-256' : 'higher',
+            defaultQuality: vipReady ? 'lossless' : 'higher',
             supportsQualitySwitch: qualities.length > 1,
           };
         },
@@ -1295,52 +1304,82 @@ function activate(coda) {
           const id = catalogTrackId(song);
           const nativeMode = await detectNativeCoreMode();
           const hasNativeCore = Boolean(nativeMode);
-          const defaultQuality = (hasNativeCore || DRM_SERVICE_ORIGIN) && id ? 'aac-256' : 'higher';
-          const requested = String(quality || defaultQuality).trim().toLowerCase();
-          const isAlac = requested === 'alac';
-          const isAacVip = requested === 'aac-256' || requested === 'vip';
-          if (['aac-he', 'atmos'].includes(requested)) {
+          const defaultQuality = (hasNativeCore || DRM_SERVICE_ORIGIN) && id ? 'lossless' : 'higher';
+          const LEGACY_QUALITY_MAP = {
+            lossless: 'lossless',
+            vip: 'lossless',
+            hq: 'lossless',
+            exhigh: 'lossless',
+            high: 'lossless',
+            '320k': 'lossless',
+            standard: 'lossless',
+            '128k': 'lossless',
+            sq: 'lossless',
+            hires: 'lossless',
+            flac: 'lossless',
+            alac: 'alac',
+            'aac-256': 'aac-256',
+            higher: 'higher',
+            preview: 'higher',
+            trial: 'higher',
+          };
+          const rawRequested = String(quality || defaultQuality).trim().toLowerCase();
+          const requested = Object.prototype.hasOwnProperty.call(LEGACY_QUALITY_MAP, rawRequested)
+            ? LEGACY_QUALITY_MAP[rawRequested]
+            : rawRequested;
+          const isUnified = requested === 'lossless';
+          const isAlacExplicit = requested === 'alac';
+          const isAacExplicit = requested === 'aac-256';
+          const isPreviewExplicit = requested === 'higher';
+          if (!isUnified && !isAlacExplicit && !isAacExplicit && !isPreviewExplicit) {
             return {
               unavailable: true,
               reason: 'quality_unsupported',
-              message: '当前纯本地整曲解码支持会员 AAC 256K；该扩展音质暂不可用',
+              message: '当前本地整曲解码支持会员整曲（无损 ALAC / AAC 256K）与官方试听；该扩展音质暂不可用',
             };
           }
-          if (isAlac) {
+
+          async function tryResolveAlac(strict) {
             if (!id) {
-              return { unavailable: true, reason: 'quality_unsupported', message: 'Apple Music 缺少公开曲目 ID，无法解码 ALAC 整曲' };
+              return { unavailable: true, reason: 'quality_unsupported', message: 'Apple Music 缺少公开曲目 ID，无法解码无损整曲' };
             }
             if (hasNativeCore) {
-              // Check the direct-write channel before any native info call so
-              // old call-only hosts get a clear answer without extra dispatch.
               if (!coda.native || typeof coda.native.invokeToBlob !== 'function') {
-                return {
-                  unavailable: true,
-                  reason: 'quality_unsupported',
-                  message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布 ALAC M4A。请升级宿主或改用 AAC 256K',
-                };
+                return strict
+                  ? {
+                      unavailable: true,
+                      reason: 'quality_unsupported',
+                      message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布 ALAC M4A。请升级宿主或改用 AAC 256K',
+                    }
+                  : null;
+              }
+              if (!strict) {
+                const hasCandidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
+                if (!hasCandidate) return null;
               }
               const info = await getNativeCoreInfo(false);
               const scheme = nativeStoreScheme(info);
               if (!scheme) {
-                return {
-                  unavailable: true,
-                  reason: 'quality_unsupported',
-                  message: '当前原生插件包不包含 Store ALAC / 会话封存模块（需要支持 apple-auth 的原生变体，宿主提供 coda.native.invokeToBlob）。请安装对应的 Windows x64 / Android arm64 原生变体包，或改用 AAC 256K',
-                };
+                return strict
+                  ? {
+                      unavailable: true,
+                      reason: 'quality_unsupported',
+                      message: '当前原生插件包不包含无损 ALAC / 会话封存模块（需要支持 apple-auth 的原生变体，且宿主提供 coda.native.invokeToBlob）。请安装对应的 Windows x64 / Android arm64 原生变体包，或改用 AAC 256K',
+                    }
+                  : null;
               }
               const restored = await restoreStoreSession(true);
               if (!restored.loggedIn) {
-                return { unavailable: true, reason: 'login_required', message: '请先登录 Apple Account/Store 账号后再播放 ALAC 整曲' };
-              }
-              if (restored.warning === 'network_error' || restored.warning === 'restore_unverified') {
-                // Offline/unverified session: still let the native call attempt
-                // the actual resolve (it may succeed if only the probe failed).
+                return strict
+                  ? { unavailable: true, reason: 'login_required', message: '请先使用 Apple Account 登录后再播放无损 ALAC 整曲' }
+                  : null;
               }
               return await resolveStoreAlac(id, nativeMode, scheme);
             }
             if (!DRM_SERVICE_ORIGIN) {
-              return { unavailable: true, reason: 'quality_unsupported', message: '当前宿主未启用原生 Apple Music 核心，ALAC 暂不可用' };
+              return strict
+                ? { unavailable: true, reason: 'quality_unsupported', message: '当前宿主未启用原生 Apple Music 核心，无损 ALAC 暂不可用' }
+                : null;
             }
             try {
               let hubStatus = null;
@@ -1351,17 +1390,23 @@ function activate(coda) {
                 if (statusRes && statusRes.ok) hubStatus = await statusRes.json();
               } catch (_e) {}
               if (!hubStatus || hubStatus.alacPaused !== false) {
-                return {
-                  unavailable: true,
-                  reason: 'quality_unsupported',
-                  message: (hubStatus && hubStatus.alacPausedReason) || 'ALAC 无损暂不可用（Apple 端当前阻断全新本地设备 Store 注册），请改用会员整曲 AAC 256K',
-                };
+                return strict
+                  ? {
+                      unavailable: true,
+                      reason: 'quality_unsupported',
+                      message: (hubStatus && hubStatus.alacPausedReason) || '当前解码服务暂未启用无损 ALAC，将优先使用会员整曲 AAC 256K',
+                    }
+                  : null;
               }
               if (!hubStatus.native || !hubStatus.native.available) {
-                return { unavailable: true, reason: 'quality_unsupported', message: '本机 Hub 未启用原生 Apple Music 核心，ALAC 暂不可用' };
+                return strict
+                  ? { unavailable: true, reason: 'quality_unsupported', message: '本机 Hub 未启用原生 Apple Music 核心，无损 ALAC 暂不可用' }
+                  : null;
               }
               if (!hubStatus.account || !hubStatus.account.loggedIn) {
-                return { unavailable: true, reason: 'login_required', message: '请先在本机 Hub 登录 Apple Account/Apple Music 订阅账号后再播放 ALAC 整曲' };
+                return strict
+                  ? { unavailable: true, reason: 'login_required', message: '请先在本机 Hub 登录 Apple Account 订阅账号后再播放无损 ALAC 整曲' }
+                  : null;
               }
               const res = await coda.net.fetch(DRM_SERVICE_ORIGIN + '/api/itunes/drm/resolve', {
                 method: 'POST',
@@ -1383,16 +1428,18 @@ function activate(coda) {
               return {
                 url: data.url,
                 quality: 'alac',
+                actualQuality: 'alac',
+                codec: 'alac',
                 isTrial: false,
-                resolvedBy: 'Apple Music · 本地 Rust FairPlay 核心',
+                resolvedBy: 'Apple Music · 本地 Rust FairPlay 核心（无损 ALAC）',
                 expiresAt: Number(data.expiresAt) || 0,
               };
             } catch (_e) {
               return { unavailable: true, reason: 'network_error', message: '连接 Apple Music 整曲解码服务失败，请检查网络或 Hub 配置' };
             }
           }
-          const requestedVipQuality = 'aac-256';
-          if (isAacVip) {
+
+          async function tryResolveAac(targetQuality) {
             if ((!hasNativeCore && !DRM_SERVICE_ORIGIN) || !id) {
               return {
                 unavailable: true,
@@ -1410,8 +1457,6 @@ function activate(coda) {
                 message: '请先登录有有效订阅的 Apple Music 账号，再播放会员整曲',
               };
             }
-            // 优先通过宿主通用原语（coda.native + coda.media）调用插件包自带的纯 Rust 动态库，
-            // 完全零 Node.js、零宿主平台专有内置代码。
             if (hasNativeCore) {
               try {
                 const payload = {
@@ -1436,7 +1481,9 @@ function activate(coda) {
                   return {
                     url: published.url,
                     mimeType: published.mimeType,
-                    quality: (nativeRes && nativeRes.quality) || requestedVipQuality,
+                    quality: targetQuality || (nativeRes && nativeRes.quality) || 'aac-256',
+                    actualQuality: 'aac-256',
+                    codec: 'aac',
                     isTrial: false,
                     resolvedBy: 'Apple Music · 插件内置原生核心',
                     expiresAt: published.expiresAt || Number(nativeRes && nativeRes.expiresAt) || 0,
@@ -1454,7 +1501,7 @@ function activate(coda) {
               const res = await coda.net.fetch(DRM_SERVICE_ORIGIN + '/api/itunes/drm/resolve', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                json: { trackId: id, mediaUserToken: mt, language: 'zh-Hans-CN', quality: requestedVipQuality },
+                json: { trackId: id, mediaUserToken: mt, language: 'zh-Hans-CN', quality: 'aac-256' },
                 cookies: false,
                 timeout: 12000,
               });
@@ -1479,7 +1526,9 @@ function activate(coda) {
               }
               return {
                 url: data.url,
-                quality: data.quality || requestedVipQuality,
+                quality: targetQuality || data.quality || 'aac-256',
+                actualQuality: 'aac-256',
+                codec: 'aac',
                 isTrial: false,
                 resolvedBy: data.decodedBy || 'Apple Music · 本地 FairPlay 解码',
                 expiresAt: Number(data.expiresAt) || 0,
@@ -1491,6 +1540,44 @@ function activate(coda) {
                 message: '连接 Apple Music 整曲解码服务失败，请检查网络或 Hub 配置',
               };
             }
+          }
+
+          if (isAlacExplicit) {
+            return await tryResolveAlac(true);
+          }
+          if (isAacExplicit) {
+            return await tryResolveAac('aac-256');
+          }
+          if (isUnified) {
+            if ((!hasNativeCore && !DRM_SERVICE_ORIGIN) || !id) {
+              return {
+                unavailable: true,
+                reason: 'quality_unsupported',
+                message: !id
+                  ? 'Apple Music 缺少公开曲目 ID，无法解码会员整曲'
+                  : '当前客户端尚未启用插件原生模块加载（coda.native）或未安装当前平台原生插件包，请改用官方试听预览',
+              };
+            }
+            const alacAttempt = await tryResolveAlac(false);
+            if (alacAttempt && !alacAttempt.unavailable && alacAttempt.url) {
+              return Object.assign({}, alacAttempt, { quality: 'lossless', actualQuality: 'alac', codec: 'alac' });
+            }
+            const mt = extractMediaUserToken(savedCookie);
+            if (mt) {
+              const aacRes = await tryResolveAac('lossless');
+              if (aacRes && !aacRes.unavailable && aacRes.url && (!alacAttempt || alacAttempt.unavailable)) {
+                return Object.assign({}, aacRes, { needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' });
+              }
+              return aacRes;
+            }
+            if (alacAttempt && alacAttempt.unavailable) {
+              return alacAttempt;
+            }
+            return {
+              unavailable: true,
+              reason: 'login_required',
+              message: '请先登录有有效订阅的 Apple Music 账号，再播放会员整曲',
+            };
           }
           const direct = song && song.data && song.data.previewUrl;
           if (direct && String(direct).startsWith('http')) {
@@ -1516,13 +1603,68 @@ function activate(coda) {
         async getLyrics(song) {
           const id = song && song.id ? String(song.id).trim() : '';
           if (!id) return null;
+          const MAX_TTML_CREDIT_SCAN_CHARS = 65536;
+          const MAX_TTML_SONGWRITERS = 16;
+          const MAX_WRITER_RAW_CHARS = 512;
+          const decodeXml = (raw) => String(raw || '')
+            .replace(/&#x([0-9a-fA-F]{1,6});/gi, (_full, hex) => {
+              const cp = Number.parseInt(hex, 16);
+              if (!Number.isFinite(cp) || cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return '';
+              try { return String.fromCodePoint(cp); } catch (_e) { return ''; }
+            })
+            .replace(/&#(\d{1,7});/g, (_full, dec) => {
+              const cp = Number.parseInt(dec, 10);
+              if (!Number.isFinite(cp) || cp < 0x20 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return '';
+              try { return String.fromCodePoint(cp); } catch (_e) { return ''; }
+            })
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&apos;/gi, "'")
+            .replace(/&quot;/gi, '"')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&amp;/gi, '&')
+            .replace(/\s+/g, ' ')
+            .trim();
+          const extractTtmlCreditsLrc = (ttmlText) => {
+            const raw = String(ttmlText || '');
+            const boundedPrefix = raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS + 7);
+            const headEnd = boundedPrefix.toLowerCase().indexOf('</head>');
+            const scanText = headEnd >= 0 && headEnd < MAX_TTML_CREDIT_SCAN_CHARS
+              ? boundedPrefix.slice(0, headEnd + 7)
+              : raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS);
+            const lowerScan = scanText.toLowerCase();
+            const writers = [];
+            const openRe = /<songwriter\b[^>]{0,256}>/gi;
+            let m;
+            while (writers.length < MAX_TTML_SONGWRITERS && (m = openRe.exec(scanText)) !== null) {
+              const contentStart = openRe.lastIndex;
+              const closeIdx = lowerScan.indexOf('</songwriter>', contentStart);
+              if (closeIdx < 0) break;
+              if (closeIdx - contentStart <= MAX_WRITER_RAW_CHARS) {
+                const inner = scanText.slice(contentStart, closeIdx).replace(/<[^>]{0,256}>/g, '');
+                const name = decodeXml(inner);
+                if (name && !writers.includes(name)) writers.push(name);
+              }
+              openRe.lastIndex = closeIdx + 13;
+            }
+            if (writers.length === 0) {
+              const composer = String((song && song.data && song.data.composerName) || '').slice(0, MAX_WRITER_RAW_CHARS).trim();
+              if (composer) {
+                composer.split(/[\/、,&]+/).map((s) => s.trim()).filter(Boolean).forEach((n) => {
+                  if (writers.length < MAX_TTML_SONGWRITERS && !writers.includes(n)) writers.push(n);
+                });
+              }
+            }
+            return writers.length > 0 ? '[00:00.00]词曲：' + writers.join(' / ') : '';
+          };
           try {
             if (/^[a-zA-Z0-9_-]+$/.test(id)) {
               const amll = await coda.net.fetch('https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/am-lyrics/' + id + '.ttml', { cookies: false, timeout: 2600 });
               if (amll.ok) {
                 const txt = await amll.text();
                 if (txt.indexOf('<tt') >= 0 && txt.indexOf('<p') >= 0) {
-                  return { main: { format: 'ttml', text: txt }, lrc: txt, provider: 'AMLL TTML DB' };
+                  const creditLrc = extractTtmlCreditsLrc(txt);
+                  return { main: { format: 'ttml', text: txt }, ttml: txt, lrc: creditLrc || txt, provider: 'AMLL TTML DB' };
                 }
               }
             }
@@ -1533,7 +1675,10 @@ function activate(coda) {
             const region = await storefront();
             const data = await ampGet('/v1/catalog/' + region + '/songs/' + encodeURIComponent(id) + '/lyrics?l=zh-Hans-CN', mt);
             const ttml = data && data.data && data.data[0] && data.data[0].attributes && data.data[0].attributes.ttml;
-            if (ttml && String(ttml).trim()) return { main: { format: 'ttml', text: ttml }, ttml, lrc: ttml, provider: 'Apple Music' };
+            if (ttml && String(ttml).trim()) {
+              const creditLrc = extractTtmlCreditsLrc(String(ttml));
+              return { main: { format: 'ttml', text: ttml }, ttml, lrc: creditLrc || ttml, provider: 'Apple Music' };
+            }
           } catch (_e) {}
           return null;
         },
@@ -1545,9 +1690,12 @@ function activate(coda) {
         // specific UI: they simply invoke the standard auth@1 passwordLogin /
         // validate / restoreSession methods and (when offered) generic text/OTP
         // prompts built from these plain fields.
+        passwordAccountKind: 'email',
+        requiresCountryCode: false,
+        passwordRequiresNativeAddon: true,
         loginUi: 'plugin-store-native-or-two-step',
-        loginUiLabel: 'Apple Store 登录（插件自包含）',
-        loginUiHint: 'Windows 原生包由插件自带 DLL 绘制登录窗口（邮箱、密码、6 位 2FA）；Android 等无 Win32 平台使用两步 store_login_begin / store_login_verify，由宿主通用登录容器调用插件 auth@1 完成。会话快照只以加密密文保存。',
+        loginUiLabel: 'Apple Account 登录',
+        loginUiHint: '使用 Apple Account 邮箱与密码登录（支持 6 位双重认证），一次登录自动支持无损与高质量播放；会话以密文封存在 coda.secrets 槽位，重启后自动恢复。',
         storeLogin: {
           supportsBegin: true,
           supportsVerify: true,
@@ -1577,7 +1725,7 @@ function activate(coda) {
         },
         loginButtonLabel: '登录 Apple Music',
         webLoginTitle: 'Apple Music',
-        webLoginHint: '网页登录用于 Apple Music 官方试听与会员 AAC 256K 兼容授权。无损 ALAC 使用插件自带的 Store 登录（Windows 原生窗口或跨平台两步验证），会话密文存入声明的 coda.secrets 槽位，重启后自动恢复。',
+        webLoginHint: '使用 Apple Account 邮箱登录后即可解锁无损与高质量播放；若当前为旧网页凭据会话，请重新登录以解锁无损音质。',
         webLoginTokenLabel: 'Apple Music 网页凭据（media-user-token）',
         async validate(creds) {
           const raw = String((creds && creds.cookie) || savedCookie || '').trim();
@@ -1820,7 +1968,7 @@ function activate(coda) {
           if (raw === STORE_SESSION_MARKER || savedCookie === STORE_SESSION_MARKER) {
             const state = await restoreStoreSession(false);
             if (!state.loggedIn) return null;
-            return { nickname: 'Apple Music · Store', storefront: state.storefront || '' };
+            return { nickname: 'Apple Music 会员', storefront: state.storefront || '' };
           }
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).profile; } catch (_e) { return null; }
         },
@@ -1829,7 +1977,7 @@ function activate(coda) {
           if (raw === STORE_SESSION_MARKER || savedCookie === STORE_SESSION_MARKER) {
             const state = await restoreStoreSession(false);
             if (!state.loggedIn) return null;
-            return { isVip: true, label: 'Apple Music · Store' };
+            return { isVip: true, label: 'Apple Music · 无损' };
           }
           try { return (await verifyProfile((creds && creds.cookie) || savedCookie)).membership; } catch (_e) { return null; }
         },

@@ -5,9 +5,9 @@
     "zh-Hans": "Apple Music",
     "en": "Apple Music"
   },
-  "version": "1.4.2",
+  "version": "1.4.4",
   "author": "Community Contributors",
-  "description": "使用有效订阅账号通过插件内置纯本地 FairPlay 原生核心解码会员 AAC 256K 与 Store 无损 ALAC 整曲；Store 登录态以 Windows DPAPI 或跨平台 ring AES-256-GCM 封存，经 coda.secrets 槽位在重启后自动恢复，并保留官方试听预览与资料库同步。",
+  "description": "使用有效 Apple Music 订阅账号，通过插件内置纯本地 FairPlay 原生核心自动择优播放无损 ALAC 与高质量 AAC 256K 整曲；登录会话以密文封存至 coda.secrets 槽位并在重启后自动恢复，支持资料库同步与试听。",
   "brandColor": "#FA2D48",
   "order": 5,
   "overseas": true,
@@ -73,32 +73,23 @@
         "library@1"
       ],
       "profile": {
-        "defaultQuality": "higher",
-        "supportsQualitySwitch": false,
+        "defaultQuality": "lossless",
+        "supportsQualitySwitch": true,
         "qualities": [
           {
-            "id": "alac",
-            "label": "无损 ALAC 整曲（需要 Store 登录）",
-            "detail": "安装对应平台的原生插件变体后，在插件 Store 登录流程中使用 Apple Account 登录（支持两步 2FA）；会话加密保存在 coda.secrets 声明槽位，重启后自动恢复。运行时由 getTrackQualities 实测后决定是否展示",
-            "badge": "Store",
+            "id": "lossless",
+            "label": "无损",
+            "detail": "ALAC 无损 · AAC 256 kbps",
+            "badge": "无损",
             "requiresVip": true,
-            "available": false,
-            "selectable": false
-          },
-          {
-            "id": "aac-256",
-            "label": "会员整曲 AAC 256K",
-            "detail": "使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A（零 Node.js）",
-            "badge": "VIP",
-            "requiresVip": true,
-            "available": false,
-            "selectable": false
+            "available": true,
+            "selectable": true
           },
           {
             "id": "higher",
-            "label": "官方试听预览",
-            "detail": "AAC 试听 · 无订阅或低码率回退",
-            "badge": "预览",
+            "label": "试听",
+            "detail": "AAC 试听片段",
+            "badge": "试听",
             "requiresVip": false,
             "selectable": true
           }

@@ -191,25 +191,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function testManifest() {
   const m = JSON.parse(jsonSource);
-  assert.equal(m.version, '1.4.2');
+  assert.equal(m.version, '1.4.4');
   assert.equal(Array.isArray(m.secrets), true);
   assert.deepEqual(Array.from(m.secrets), [SESSION_SLOT, KEY_SLOT]);
   assert.ok(m.permissions.includes('native') && m.permissions.includes('native-addon') && m.permissions.includes('secrets'));
-  const alac = m.sources[0].profile.qualities.find((q) => q.id === 'alac');
-  assert.equal(alac.available, false, 'static manifest never advertises ALAC before runtime native proof');
-  assert.equal(alac.selectable, false);
-  assert.doesNotMatch(JSON.stringify(m), /Apple 端当前阻断|暂不可用/);
-  const auth = vm.runInNewContext('(' + JSON.stringify({ ok: 1 }) + ')', {});
+  assert.equal(m.sources[0].profile.defaultQuality, 'lossless');
+  assert.equal(m.sources[0].profile.supportsQualitySwitch, true);
+  assert.deepEqual(Array.from(m.sources[0].profile.qualities, (q) => q.id), ['lossless', 'higher']);
+  assert.equal(m.sources[0].profile.qualities[0].label, '无损');
+  assert.equal(m.sources[0].profile.qualities[0].available, true);
+  assert.equal(m.sources[0].profile.qualities[0].selectable, true);
+  assert.equal(m.sources[0].profile.qualities[1].label, '试听');
+  assert.doesNotMatch(JSON.stringify(m), /Apple 端当前阻断|暂不可用|Store/);
 }
 
 async function testWindowsAndAes(platform) {
   const p = createPlatform(platform);
   const secrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
-  // 1. Fresh activation: no saved Store session → ALAC not advertised, explicit request is login_required, AAC legacy path untouched.
+  // 1. Fresh activation: no saved unified session → unified tier labeled 高质量 (not 无损), explicit alac is login_required.
   let rt = boot(secrets, p.nativeHost);
   let q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['aac-256', 'higher']);
-  assert.equal(q.qualities.some((x) => x.id === 'alac'), false);
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['lossless', 'higher']);
+  assert.equal(q.qualities[0].label, '高质量');
+  assert.equal(q.qualities[1].label, '试听');
   let alac = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
   assert.equal(alac.unavailable, true);
   assert.equal(alac.reason, 'login_required');
@@ -218,6 +222,9 @@ async function testWindowsAndAes(platform) {
   // 2. Direct (non-2FA) begin → success saves sealed ciphertext + separate key slot (AES only).
   p.state.mode = 'normal';
   const auth = rt.caps['auth@1'];
+  assert.equal(auth.passwordAccountKind, 'email');
+  assert.equal(auth.requiresCountryCode, false);
+  assert.equal(auth.passwordRequiresNativeAddon, true);
   assert.equal(typeof auth.passwordLogin, 'function');
   assert.equal(typeof auth.storeLoginBegin, 'function');
   assert.equal(typeof auth.storeLoginVerify, 'function');
@@ -241,20 +248,44 @@ async function testWindowsAndAes(platform) {
   }
   assert.equal(rt.storage.size, 0, 'no Store secret/password leaked into ordinary storage');
 
-  // 3. Same activation: ALAC advertised only after online status proof; getAudioSource goes through invokeToBlob, no Hub HTTP.
+  // 3. Same activation: unified tier upgrades to 无损 (ALAC); both unified 'lossless' and legacy 'alac' resolve via invokeToBlob.
   const beforeStatus = p.log.status;
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.ok(q.qualities.some((x) => x.id === 'alac'), 'ALAC available when logged in and natively probed');
-  assert.equal(q.defaultQuality, 'aac-256');
-  // Login begin already performed a live Apple request and reported success, so
-  // qualities may reuse that fresh proof without an immediate duplicate probe.
+  assert.equal(q.defaultQuality, 'lossless');
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['lossless', 'higher']);
+  assert.equal(q.qualities[0].label, '无损');
+  assert.equal(q.qualities[0].badge, 'ALAC');
   assert.ok(p.log.status >= beforeStatus);
+  const unifiedAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(unifiedAudio.unavailable, undefined, JSON.stringify(unifiedAudio));
+  assert.equal(unifiedAudio.quality, 'lossless');
+  assert.equal(unifiedAudio.actualQuality, 'alac');
+  assert.equal(unifiedAudio.codec, 'alac');
+  assert.equal(unifiedAudio.isTrial, false);
+  assert.equal(unifiedAudio.url, 'coda-blob://alac-fixture-handle');
   const audio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
   assert.equal(audio.unavailable, undefined, JSON.stringify(audio));
   assert.equal(audio.quality, 'alac');
   assert.equal(audio.isTrial, false);
   assert.equal(audio.mimeType, 'audio/mp4');
   assert.equal(audio.url, 'coda-blob://alac-fixture-handle');
+  // Legacy client quality IDs (hq / standard) explicitly map to unified full-track instead of falling into preview.
+  for (const legacyQ of ['hq', 'standard']) {
+    const legacyRes = await rt.caps['playback.audio@1'].getAudioSource(SONG, legacyQ);
+    assert.equal(legacyRes.unavailable, undefined, JSON.stringify(legacyRes));
+    assert.equal(legacyRes.quality, 'lossless');
+    assert.equal(legacyRes.actualQuality, 'alac');
+    assert.equal(legacyRes.isTrial, false);
+  }
+  const previewSong = { id: '6771326787', data: { appleCatalogId: '6771326787', previewUrl: 'https://audio-ssl.itunes.apple.com/preview-test.m4a' } };
+  const previewRes = await rt.caps['playback.audio@1'].getAudioSource(previewSong, 'preview');
+  assert.equal(previewRes.unavailable, undefined, JSON.stringify(previewRes));
+  assert.equal(previewRes.quality, 'higher');
+  assert.equal(previewRes.isTrial, true);
+  assert.equal(previewRes.url, 'https://audio-ssl.itunes.apple.com/preview-test.m4a');
+  const unknownRes = await rt.caps['playback.audio@1'].getAudioSource(previewSong, 'dolby-unknown');
+  assert.equal(unknownRes.unavailable, true);
+  assert.equal(unknownRes.reason, 'quality_unsupported');
   assert.equal(p.log.info < 100, true);
   assert.equal(p.state.lastResolve.password, undefined, 'resolve never sends password');
   assert.ok(p.state.lastResolve.sealedSession.startsWith(p.prefix));
@@ -263,11 +294,12 @@ async function testWindowsAndAes(platform) {
   const statusBeforeRestart = p.log.status;
   rt = boot(secrets, p.nativeHost);
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.ok(q.qualities.some((x) => x.id === 'alac'), 'auto-restored after restart without login');
-  assert.ok(p.log.status > statusBeforeRestart, 'restart restore runs an authenticated probe before advertising ALAC');
+  assert.equal(q.qualities[0].label, '无损', 'auto-restored after restart without login');
+  assert.ok(p.log.status > statusBeforeRestart, 'restart restore runs an authenticated probe before advertising 无损');
   assert.equal(p.log.begin, 1, 'restart never calls login_begin again');
-  const restoredAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
-  assert.equal(restoredAudio.quality, 'alac');
+  const restoredAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(restoredAudio.quality, 'lossless');
+  assert.equal(restoredAudio.actualQuality, 'alac');
   assert.equal(restoredAudio.isTrial, false);
   assert.equal(p.log.begin, 1, 'no second login required after restart');
 
@@ -277,19 +309,18 @@ async function testWindowsAndAes(platform) {
   assert.equal(restored.ok, true);
   assert.equal(restored.loggedIn, true);
 
-  // 6. Token expiry: native returns login_required → plugin clears BOTH secret slots and revokes ALAC, AAC remains.
+  // 6. Token expiry: native returns login_required → plugin clears BOTH secret slots and downgrades label to 高质量.
   p.state.mode = 'login_required';
   rt = boot(secrets, p.nativeHost); // restart state check cache
   const profBefore = await rt.caps['auth@1'].getProfile({ cookie: 'apple-store-session:v1' });
   // getProfile only unseals locally; expiry is proven via probe path below.
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.qualities.some((x) => x.id === 'alac'), false, 'expired session not listed');
+  assert.equal(q.qualities[0].label, '高质量', 'expired session not advertised as 无损');
   assert.equal(secrets.map.has(SESSION_SLOT), false, 'expired sealed session cleared');
   assert.equal(secrets.map.has(KEY_SLOT), false, 'expired AES key cleared together');
   assert.equal(await rt.caps['auth@1'].validate({ cookie: 'apple-store-session:v1' }), false);
-  assert.ok(q.qualities.some((x) => x.id === 'aac-256'), 'AAC remains available');
 
-  // 7. Network outage during probe: keep ciphertext+key for later retry, do NOT claim onlineVerified/ALAC.
+  // 7. Network outage during probe: keep ciphertext+key for later retry, do NOT claim 无损.
   p.state.mode = 'normal';
   await rt.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
   const savedS = secrets.map.get(SESSION_SLOT);
@@ -297,7 +328,7 @@ async function testWindowsAndAes(platform) {
   p.state.mode = 'network_error';
   rt = boot(secrets, p.nativeHost);
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.qualities.some((x) => x.id === 'alac'), false, 'offline probe must not advertise ALAC');
+  assert.equal(q.qualities[0].label, '高质量', 'offline probe must not advertise 无损');
   // The native status call may return a refreshed sealed snapshot; plugin must
   // persist a valid ciphertext for this platform while keeping AES key unchanged.
   const afterSealed = secrets.map.get(SESSION_SLOT);
@@ -444,7 +475,7 @@ async function testWindowsInteractive() {
   p.state.mode = 'normal';
   const rtAfter = boot(secrets, p.nativeHost);
   const qAfter = await rtAfter.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.ok(qAfter.qualities.some((x) => x.id === 'alac'));
+  assert.equal(qAfter.qualities[0].label, '无损');
 
   // Headless mode on same Windows package: interactive:false never opens dialog and returns a challenge token.
   p.state.mode = 'twofa';
@@ -504,12 +535,12 @@ async function testCrossSchemeSafety() {
   const rt4 = boot(secrets4, () => oldNative);
   const oldAlac = await rt4.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
   assert.equal(oldAlac.reason, 'quality_unsupported');
-  assert.match(oldAlac.message, /Store ALAC|invokeToBlob|原生变体/);
+  assert.match(oldAlac.message, /无损 ALAC|invokeToBlob|原生变体/);
   assert.equal(secrets4.map.size, 1, 'old native host does not destroy saved secrets it cannot decrypt');
 }
 
-async function testAacLegacyUntouched() {
-  // Without saved Store material, the existing media-user-token AAC route remains unchanged through coda.native.call + media.publishLocalFile.
+async function testAacLegacyAndTtmlCredits() {
+  // Without saved unified session, legacy media-user-token plays AAC smoothly with needsRelogin hint, and legacy aac-256 works.
   const calls = [];
   const native = {
     isAvailable: () => true,
@@ -519,18 +550,90 @@ async function testAacLegacyUntouched() {
       throw new Error('unexpected call ' + op);
     },
   };
-  const rt = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), () => native);
-  // Legacy restoreSession is synchronous again: no async promise, no extra network call.
+  const rt = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), () => native, {
+    net: {
+      fetch: async (url) => {
+        if (url.includes('/am-lyrics/1721454756.ttml')) {
+          const ttml = '<tt><head><metadata><iTunesMetadata><songwriters><songwriter>&#21608;&#26480;&#20262;</songwriter><songwriter>&#x65B9;&#x6587;&#x5C71;</songwriter><songwriter>O&#39;Brien &#x2019; &amp;#39;&#0;&#xD800;&#x999999;</songwriter></songwriters></iTunesMetadata></metadata></head><body><div><p begin="00:05.00" end="00:09.00">你住的巷子里</p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        if (url.includes('/am-lyrics/1721454799.ttml')) {
+          const bigPad = 'x'.repeat(80000);
+          const unclosedSpam = '<songwriter>unclosed'.repeat(200);
+          const ttml = '<tt><head><metadata><songwriter>FrontWriter</songwriter>' + unclosedSpam + '</head><body>' + bigPad + '<songwriter>BeyondCapWriter</songwriter><p begin="00:01.00" end="00:02.00">ok</p></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+      },
+    },
+  });
   const restoredLegacy = rt.caps['auth@1'].restoreSession({ cookie: 'media-user-token=' + 't'.repeat(40) });
   assert.equal(restoredLegacy, undefined, 'legacy restore saves synchronously and returns undefined, no extra request');
   const q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.defaultQuality, 'aac-256');
-  assert.equal(q.qualities.some((x) => x.id === 'alac'), false);
+  assert.equal(q.defaultQuality, 'lossless');
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['lossless', 'higher']);
+  assert.equal(q.qualities[0].label, '高质量');
+  assert.equal(q.qualities[0].needsRelogin, true);
+  assert.match(q.qualities[0].detail, /请重新登录以解锁无损音质/);
+  const unifiedAac = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(unifiedAac.quality, 'lossless');
+  assert.equal(unifiedAac.actualQuality, 'aac-256');
+  assert.equal(unifiedAac.needsRelogin, true);
+  assert.equal(unifiedAac.reloginMessage, '请重新登录以解锁无损音质');
+  assert.equal(unifiedAac.isTrial, false);
+  for (const legacyQ of ['hq', 'standard']) {
+    const legacyAac = await rt.caps['playback.audio@1'].getAudioSource(SONG, legacyQ);
+    assert.equal(legacyAac.quality, 'lossless');
+    assert.equal(legacyAac.actualQuality, 'aac-256');
+    assert.equal(legacyAac.needsRelogin, true);
+    assert.equal(legacyAac.isTrial, false);
+  }
   const audio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'aac-256');
   assert.equal(audio.quality, 'aac-256');
   assert.equal(audio.isTrial, false);
   assert.ok(audio.url.startsWith('file://fake/aac-6771326787-test.m4a'));
   assert.ok(calls.length > 0 && calls[0][1] === 'resolve_web_aac');
+
+  // TTML <songwriter> credit extraction supports numeric XML entities (decimal + hex) and bounds scan size.
+  const lyr = await rt.caps['lyrics@1'].getLyrics({ id: '1721454756' });
+  assert.equal(lyr.main.format, 'ttml');
+  assert.match(lyr.main.text, /你住的巷子里/);
+  assert.equal(lyr.lrc, "[00:00.00]词曲：周杰伦 / 方文山 / O'Brien ’ &#39;");
+
+  const t0 = Date.now();
+  const bigLyr = await rt.caps['lyrics@1'].getLyrics({ id: '1721454799' });
+  assert.ok(Date.now() - t0 < 500, 'bounded TTML credit scan completes quickly');
+  assert.equal(bigLyr.lrc, '[00:00.00]词曲：FrontWriter');
+
+  // Unified 'lossless' falls back smoothly to AAC 256K if ALAC returns unavailable while media-user-token is present,
+  // and still surfaces needsRelogin + reloginMessage so the client can prompt relogin for lossless.
+  const pFallback = createPlatform('windows');
+  const fbSecrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
+  const baseNative = pFallback.nativeHost();
+  const failingAlacNative = {
+    ...baseNative,
+    async call(moduleId, op, req, opts) {
+      if (op === 'resolve_web_aac') {
+        return { ok: true, relativePath: 'aac-6771326787-fb.m4a', mimeType: 'audio/mp4', ext: 'm4a', quality: 'aac-256' };
+      }
+      return baseNative.call(moduleId, op, req, opts);
+    },
+    async invokeToBlob() {
+      return { result: { ok: false, code: 'track_unavailable', message: 'alac unavailable for test track' } };
+    },
+  };
+  const rtFb = boot(fbSecrets, () => failingAlacNative);
+  await rtFb.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: 'pw-fb-test' });
+  rtFb.caps['auth@1'].restoreSession({ cookie: 'media-user-token=' + 't'.repeat(40) });
+  const fbAudio = await rtFb.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(fbAudio.unavailable, undefined, JSON.stringify(fbAudio));
+  assert.equal(fbAudio.quality, 'lossless');
+  assert.equal(fbAudio.actualQuality, 'aac-256');
+  assert.equal(fbAudio.codec, 'aac');
+  assert.equal(fbAudio.isTrial, false);
+  assert.equal(fbAudio.needsRelogin, true);
+  assert.equal(fbAudio.reloginMessage, '请重新登录以解锁无损音质');
+  assert.ok(fbAudio.url.startsWith('file://fake/aac-6771326787-fb.m4a'));
 }
 
 for (const platform of ['windows', 'android']) {
@@ -543,8 +646,8 @@ await testWindowsInteractive();
 console.log('[OK] Windows self-contained interactive dialog continuation');
 await testCrossSchemeSafety();
 console.log('[OK] cross-scheme / missing-key / old-native fail-closed behavior');
-await testAacLegacyUntouched();
-console.log('[OK] legacy AAC route untouched');
+await testAacLegacyAndTtmlCredits();
+console.log('[OK] legacy AAC fallback, needsRelogin hint, and TTML songwriter credits');
 await testManifest();
-console.log('[OK] v1.4.2 manifest / secrets / permissions');
-console.log('[OK] v1.4.2 plugin Store cross-platform verification passed');
+console.log('[OK] v1.4.4 manifest / secrets / permissions');
+console.log('[OK] v1.4.4 plugin unified quality & cross-platform verification passed');
