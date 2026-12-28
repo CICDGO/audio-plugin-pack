@@ -1,16 +1,16 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798364184756,
+  "updatedAt": 1798438538269,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.3.1",
+      "version": "1.4.0",
       "author": "Community Contributors",
-      "description": "Apple Music 官方试听预览、资料库、歌词与评论；部署 Hub 后可启用会员整曲解码。",
+      "description": "使用有效订阅账号通过纯本地 FairPlay 核心解码会员 AAC 256K 整曲（ALAC 无损暂不可用），并保留官方试听预览与资料库同步。",
       "brandColor": "#FA2D48",
       "palette": [
         "#FA2D48",
@@ -36,13 +36,31 @@
         "library@1"
       ],
       "profile": {
-        "defaultQuality": "higher",
-        "supportsQualitySwitch": false,
+        "defaultQuality": "aac-256",
+        "supportsQualitySwitch": true,
         "qualities": [
+          {
+            "id": "alac",
+            "label": "无损 ALAC 整曲（暂不可用）",
+            "detail": "ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K",
+            "badge": "暂停",
+            "requiresVip": true,
+            "available": false,
+            "selectable": false
+          },
+          {
+            "id": "aac-256",
+            "label": "会员整曲 AAC 256K",
+            "detail": "使用当前 Apple Music 订阅账号，通过本机纯本地 FairPlay 核心解码为完整 AAC 256K M4A（支持 Windows Hub 与 Android 独立原生核心）",
+            "badge": "VIP",
+            "requiresVip": true,
+            "available": true,
+            "selectable": true
+          },
           {
             "id": "higher",
             "label": "官方试听预览",
-            "detail": "AAC 试听 · 会员整曲请使用官方播放器",
+            "detail": "AAC 试听 · 无订阅或低码率回退",
             "badge": "预览",
             "requiresVip": false,
             "selectable": true
@@ -91,8 +109,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "81b7278548b9f800110fc7041e6a71b4670c5d5cdb6b8daaba7d2c1ec831cd70",
-      "sizeBytes": 21382
+      "sha256": "5ca3427e053c9cd18c485549052ce2bdda4ccc44865334ecd0943c8b20870131",
+      "sizeBytes": 23101
     },
     {
       "id": "netease",

@@ -5,16 +5,24 @@
     "zh-Hans": "Apple Music",
     "en": "Apple Music"
   },
-  "version": "1.3.1",
+  "version": "1.4.0",
   "author": "Community Contributors",
-  "description": "使用有效订阅账号通过 Apple Music 官方许可解码播放会员整曲，并保留官方试听预览与资料库同步。",
+  "description": "使用有效订阅账号通过纯本地 FairPlay 核心解码会员 AAC 256K 整曲（ALAC 无损暂不可用），并保留官方试听预览与资料库同步。",
   "brandColor": "#FA2D48",
   "order": 5,
   "overseas": true,
-  "authBadges": ["应用内官方登录", "iCloud 资料库"],
+  "authBadges": [
+    "应用内官方登录",
+    "iCloud 资料库"
+  ],
   "main": "main.js",
   "assets": "assets",
-  "permissions": ["net", "storage", "secrets", "ui.web"],
+  "permissions": [
+    "net",
+    "storage",
+    "secrets",
+    "ui.web"
+  ],
   "hosts": [
     "music.apple.com",
     "beta.music.apple.com",
@@ -41,7 +49,12 @@
       "mark": {
         "glyph": "A",
         "image": "assets/icon.png",
-        "palette": ["#FA2D48", "#FF5C77", "#360E18", "#1A080D"]
+        "palette": [
+          "#FA2D48",
+          "#FF5C77",
+          "#360E18",
+          "#1A080D"
+        ]
       },
       "requires": [
         "recommendations@1",
@@ -57,21 +70,73 @@
         "defaultQuality": "higher",
         "supportsQualitySwitch": false,
         "qualities": [
-          { "id": "aac-256", "label": "会员整曲 AAC 256K", "detail": "使用当前 Apple Music 订阅账号向 Apple 获取 Widevine 许可并解码整曲", "badge": "VIP", "requiresVip": true, "available": false, "selectable": false },
-          { "id": "alac", "label": "无损 ALAC（Enhanced HLS）", "detail": "需要账号可用的 Widevine 扩展 HLS 许可；仅 FairPlay 的曲目会提示改用 AAC 256K", "badge": "ALAC", "requiresVip": true, "available": false, "selectable": false },
-          { "id": "higher", "label": "官方试听预览", "detail": "AAC 试听 · 会员整曲请使用官方播放器", "badge": "预览", "requiresVip": false, "selectable": true }
+          {
+            "id": "alac",
+            "label": "无损 ALAC 整曲（暂不可用）",
+            "detail": "ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K",
+            "badge": "暂停",
+            "requiresVip": true,
+            "available": false,
+            "selectable": false
+          },
+          {
+            "id": "aac-256",
+            "label": "会员整曲 AAC 256K",
+            "detail": "使用当前 Apple Music 订阅账号，通过本机纯本地 FairPlay 核心解码为完整 AAC 256K M4A（支持 Windows Hub 与 Android 独立原生核心）",
+            "badge": "VIP",
+            "requiresVip": true,
+            "available": false,
+            "selectable": false
+          },
+          {
+            "id": "higher",
+            "label": "官方试听预览",
+            "detail": "AAC 试听 · 无订阅或低码率回退",
+            "badge": "预览",
+            "requiresVip": false,
+            "selectable": true
+          }
         ],
         "playback": {
           "strictSourceOnly": true,
           "mayReturnTrial": true,
-          "formats": ["m4a", "aac"],
+          "formats": [
+            "m4a",
+            "aac"
+          ],
           "webPlayer": {
             "embedOrigin": "https://embed.music.apple.com",
             "openOrigin": "https://music.apple.com"
           }
         },
-        "lyrics": { "formats": ["ttml"], "supportsTranslation": true, "supportsRomanization": false, "supportsWordByWord": true, "allowCommunityFallback": false },
-        "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["Apple Music 榜单", "精选歌单", "iCloud 资料库"] }
+        "lyrics": {
+          "formats": [
+            "ttml"
+          ],
+          "supportsTranslation": true,
+          "supportsRomanization": false,
+          "supportsWordByWord": true,
+          "allowCommunityFallback": false
+        },
+        "browse": {
+          "searchTypes": [
+            "songs",
+            "artists",
+            "albums",
+            "playlists"
+          ],
+          "sections": [
+            "recommendations",
+            "charts",
+            "playlists",
+            "hot"
+          ],
+          "categories": [
+            "Apple Music 榜单",
+            "精选歌单",
+            "iCloud 资料库"
+          ]
+        }
       }
     }
   ]

@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Apple Music 订阅账号整曲解码工作进程。
+"""Apple Music 订阅账号整曲解码工作进程（纯本地解码，不连接 wrapper/在线解码服务）。
 
-协议参考 CharlesPikachu/musicdl 的 AppleMusicClient：
-1. 使用 media-user-token 获取 webPlayback 的会员音频 HLS 地址；
-2. 通过 Widevine L3 CDM 向 Apple 申请内容许可；
-3. 下载 CENC 加密分片，使用 ffmpeg 解密切换为可跨端播放的 M4A。
+1. 使用当前账号的 media-user-token 获取 webPlayback 的会员 AAC HLS 地址；
+2. 默认走 legacy FairPlay ``30:cbcp256``（备选 ``34:cbcp64``）：本地用打包的
+   Kotone 生成 SPC v2，向 Apple 官方许可端点申请 CKC，解出 AES 内容密钥，
+   在本地逐样本实现 ``cbc2`` 解密并重封装为普通 M4A；
+3. 若该曲目只提供 legacy Widevine ``28:ctrp256``/``32:ctrp64``，保留原有
+   Widevine L3 CDM + ffmpeg 本地解密回退；
+4. 使用 ffprobe 验证最终输出为可识别的音频。
+
+Enhanced HLS 的 ALAC（c23）当前未获 Web FairPlay 许可，本进程不会把 AAC 伪装成
+ALAC，而是明确返回 ``quality_unsupported``。
 
 该进程只从 stdin 读取一次任务、把最终结果写入 outputPath，并把结构化结果
 输出到 stdout。令牌不会写入日志或命令行参数。
@@ -182,16 +188,25 @@ def parse_media_playlist(text: str, base_url: str) -> dict:
 
 
 def choose_widevine_key(keys: list[dict[str, str]]) -> str:
+    def is_widevine_key(item: dict[str, str]) -> bool:
+        keyformat = item.get("keyformat", "").lower()
+        uri = item.get("uri", "").lower()
+        if keyformat == WIDEVINE_KEYFORMAT or keyformat.startswith("urn:uuid:edef8ba9"):
+            return True
+        if uri.startswith("data:text/plain;base64,"):
+            return True
+        # Apple legacy webPlayback HLS 可能省略 KEYFORMAT，并使用
+        # METHOD=ISO-23001-7 + data:;base64,<key id> 的内联许可 URI。
+        return item.get("method", "").upper() == "ISO-23001-7" and uri.startswith("data:;base64,")
+
     widevine = [
         item
         for item in keys
-        if item.get("keyformat", "").lower() == WIDEVINE_KEYFORMAT
-        or item.get("keyformat", "").lower().startswith("urn:uuid:edef8ba9")
-        or item.get("uri", "").startswith("data:text/plain;base64,")
+        if is_widevine_key(item)
     ]
     if not widevine:
         if any(item.get("keyformat", "").startswith("com.apple.streamingkeydelivery") for item in keys):
-            raise DrmFailure("drm_protected", "该曲目仅提供 FairPlay 许可，当前解码链路不支持")
+            raise DrmFailure("drm_protected", "该曲目仅提供当前未验证的 FairPlay 音源")
         raise DrmFailure("track_unavailable", "Apple Music 未提供 Widevine 许可地址")
     non_default = [
         item["uri"]
@@ -276,7 +291,7 @@ def get_enhanced_stream(
     language: str,
     codec: str,
     max_bytes: int,
-) -> tuple[str, str]:
+) -> dict:
     try:
         resp = session.get(
             f"{AMP_API_URL}/v1/catalog/{storefront.lower()}/songs/{track_id}",
@@ -331,6 +346,8 @@ def get_enhanced_stream(
         key_ids = []
     candidates = [str(item) for item in key_ids] + ["2", "1"]
     widevine_uri = ""
+    widevine_default = ""
+    fairplay_uri = ""
     has_fairplay = False
     for key_id in candidates:
         entry = key_info.get(key_id)
@@ -340,22 +357,37 @@ def get_enhanced_stream(
             if not isinstance(info, dict):
                 continue
             uri = str(info.get("URI") or "")
-            if "edef8ba9" in str(key_format).lower() or uri.startswith("data:text/plain;base64,"):
-                if uri:
-                    widevine_uri = uri
-                    break
-            if "streamingkeydelivery" in str(key_format).lower():
+            key_format_lower = str(key_format).lower()
+            if "streamingkeydelivery" in key_format_lower:
                 has_fairplay = True
-        if widevine_uri:
+                if uri and "P000000000" not in uri and not fairplay_uri:
+                    fairplay_uri = uri
+            if "edef8ba9" in key_format_lower or uri.lower().startswith(
+                ("data:text/plain;base64,", "data:;base64,")
+            ):
+                if not uri:
+                    continue
+                if uri == WIDEVINE_DEFAULT_URI or "P000000000" in uri:
+                    widevine_default = widevine_default or uri
+                elif not widevine_uri:
+                    widevine_uri = uri
+        if widevine_uri and fairplay_uri:
             break
     if not widevine_uri:
+        widevine_uri = widevine_default
+    if not widevine_uri and not fairplay_uri:
         if has_fairplay:
             raise DrmFailure(
                 "drm_protected",
-                "该扩展音质仅提供 FairPlay 许可，需要 wrapper 或等价许可服务；当前账号可改用 AAC 256K",
+                "该扩展音质仅提供当前未验证的 FairPlay 许可（ALAC c23 额度未获授权）；当前账号可改用会员 AAC 256K",
             )
-        raise DrmFailure("track_unavailable", "Apple Music 扩展音质未提供 Widevine 许可地址")
-    return variant["uri"], widevine_uri
+        raise DrmFailure("track_unavailable", "Apple Music 扩展音质未提供可用许可地址")
+    return {
+        "variant_url": variant["uri"],
+        "widevine_uri": widevine_uri,
+        "fairplay_uri": fairplay_uri,
+        "has_fairplay": has_fairplay,
+    }
 
 
 def validate_track_id(value: object) -> str:
@@ -480,12 +512,31 @@ def get_webplayback(session, track_id: str, language: str) -> dict:
 
 
 def pick_legacy_asset(song: dict) -> tuple[str, str]:
+    """按纯本地已验证明细挑选 legacy AAC 资产。
+
+    优先选择可由 Kotone CKC 直接解密 cbc2 的 FairPlay ``30:cbcp256``（AAC 256K），
+    其次 ``34:cbcp64``；没有 FairPlay 资产时再回退到 legacy Widevine。
+    """
     assets = song.get("assets") if isinstance(song.get("assets"), list) else []
-    for flavor in ("28:ctrp256", "32:ctrp64"):
+    for flavor in ("30:cbcp256", "34:cbcp64", "28:ctrp256", "32:ctrp64"):
         for asset in assets:
             if isinstance(asset, dict) and asset.get("flavor") == flavor and asset.get("URL"):
                 return validate_remote_url(str(asset["URL"])), flavor
     raise DrmFailure("track_unavailable", "该曲目没有可用的会员 AAC 音频流")
+
+
+def pick_fairplay_key(keys: list[dict[str, str]]) -> str:
+    """从 HLS 密钥标签中取出 iTunes FairPlay ``skd://`` URI。"""
+    for item in keys:
+        if not isinstance(item, dict):
+            continue
+        uri = str(item.get("uri") or "")
+        keyformat = str(item.get("keyformat") or "").lower()
+        if uri.startswith("skd://") or "streamingkeydelivery" in keyformat:
+            if not uri.startswith("skd://"):
+                raise DrmFailure("drm_protected", "该曲目的 FairPlay 许可地址格式不受支持")
+            return uri
+    raise DrmFailure("drm_protected", "该曲目没有可用的 FairPlay 许可地址")
 
 
 def download_bytes(session, url: str, max_bytes: int) -> bytes:
@@ -816,6 +867,15 @@ def probe_audio(output_path: Path) -> dict:
     return {"durationMs": duration_ms, "codec": str(audio.get("codec_name") or "")}
 
 
+def _load_fairplay_local():
+    """加载本地 FairPlay 模块（支持 `python server/apple_music_drm.py` 与包内导入）。"""
+    try:
+        from . import fairplay_local
+    except ImportError:
+        import fairplay_local  # type: ignore
+    return fairplay_local
+
+
 def decrypt_track(request: dict) -> dict:
     track_id = validate_track_id(request.get("trackId"))
     token = str(request.get("mediaUserToken") or "").strip()
@@ -839,6 +899,13 @@ def decrypt_track(request: dict) -> dict:
     codec = str(request.get("codec") or "aac-legacy").strip().lower()
     if codec in ("aac-256", "legacy", "vip"):
         codec = "aac-legacy"
+    if codec in ("alac", "aac", "aac-he", "atmos"):
+        raise DrmFailure(
+            "quality_unsupported",
+            "当前纯本地整曲解码仅支持会员 AAC 256K；该账号的 ALAC/FairPlay cbcs 音质暂不可用",
+        )
+    if codec not in ("aac-legacy", "aac-he-legacy"):
+        raise DrmFailure("quality_unsupported", "Apple Music 整曲解码不支持所选音质")
 
     try:
         import requests  # noqa: F401
@@ -858,30 +925,32 @@ def decrypt_track(request: dict) -> dict:
         session = build_session(token, developer_token)
         account = check_subscription(session, language)
         song = {}
+        used_fairplay = False
         if codec in ("aac-legacy", "aac-he-legacy"):
             song = get_webplayback(session, track_id, language)
             stream_url, flavor = pick_legacy_asset(song)
             playlist_url, playlist = load_playlist(session, stream_url, max_bytes)
-            key_uri = choose_widevine_key(playlist.get("keys") or [])
-            key_hex = get_content_key(session, track_id, key_uri, wvd_path, legacy=True)
+            keys = playlist.get("keys") or []
+            encrypted_path = download_encrypted_media(session, playlist_url, playlist, work_dir, max_bytes)
+            if flavor in ("30:cbcp256", "34:cbcp64"):
+                fairplay_local = _load_fairplay_local()
+                key_uri = pick_fairplay_key(keys)
+                try:
+                    fairplay_key = fairplay_local.fetch_fairplay_key(session, track_id, key_uri)
+                    source_bytes = encrypted_path.read_bytes()
+                    m4a_bytes = fairplay_local.decrypt_cbc2_fmp4(source_bytes, fairplay_key)
+                except fairplay_local.FairPlayError as exc:
+                    raise DrmFailure(exc.code, exc.message) from exc
+                output_path.write_bytes(m4a_bytes)
+                used_fairplay = True
+            else:
+                key_uri = choose_widevine_key(keys)
+                key_hex = get_content_key(session, track_id, key_uri, wvd_path, legacy=True)
+                decrypt_and_remux(encrypted_path, output_path, work_dir, key_hex, ffmpeg)
         else:
-            playlist_url, key_uri = get_enhanced_stream(
-                session,
-                track_id,
-                account.get("storefront") or "US",
-                language,
-                codec,
-                max_bytes,
-            )
-            _, playlist = load_playlist(session, playlist_url, max_bytes)
-            key_hex = get_content_key(session, track_id, key_uri, wvd_path, legacy=False)
-            flavor = codec
-            try:
-                song = get_webplayback(session, track_id, language)
-            except Exception:
-                song = {}
-        encrypted_path = download_encrypted_media(session, playlist_url, playlist, work_dir, max_bytes)
-        decrypt_and_remux(encrypted_path, output_path, work_dir, key_hex, ffmpeg)
+            raise DrmFailure("quality_unsupported", "该音质当前不可用，请选择会员 AAC 256K")
+        if not output_path.is_file() or output_path.stat().st_size < 1024:
+            raise DrmFailure("decrypt_failed", "Apple Music 解码输出为空")
         probe = probe_audio(output_path)
         metadata = ((song.get("assets") or [{}])[0].get("metadata") or {}) if song else {}
         return {
@@ -896,6 +965,7 @@ def decrypt_track(request: dict) -> dict:
             "flavor": flavor,
             "requestedCodec": codec,
             "storefront": account.get("storefront") or "",
+            "decryption": "fairplay-local" if used_fairplay else "widevine",
         }
     finally:
         if session is not None:
@@ -938,6 +1008,81 @@ def run_selftest() -> None:
     assert parsed["init"] == "https://hls.itunes.apple.com/a/audio/init.mp4"
     assert len(parsed["segments"]) == 2
     assert choose_widevine_key(parsed["keys"]) == key
+    legacy_key = "data:;base64,AAAAAB/uu9cAHYQ+GCsuuw=="
+    legacy_media = (
+        "#EXTM3U\n"
+        "#EXT-X-VERSION:7\n"
+        '#EXT-X-MAP:URI="init.mp4",BYTERANGE="1006@0"\n'
+        f'#EXT-X-KEY:METHOD=ISO-23001-7,URI="{legacy_key}"\n'
+        "#EXTINF:9.98,\n#EXT-X-BYTERANGE:100@1006\nseg.m4s\n"
+        "#EXT-X-ENDLIST\n"
+    )
+    parsed_legacy = parse_media_playlist(
+        legacy_media, "https://hls.itunes.apple.com/a/audio/legacy.m3u8"
+    )
+    assert parsed_legacy["keys"] == [
+        {"method": "ISO-23001-7", "uri": legacy_key, "keyformat": ""}
+    ]
+    assert choose_widevine_key(parsed_legacy["keys"]) == legacy_key
+    fairplay_uri = "skd://itunes.apple.com/afs_1_31_a_/v4/test"
+    assert pick_fairplay_key(
+        [{"method": "SAMPLE-AES", "uri": fairplay_uri, "keyformat": "com.apple.streamingkeydelivery"}]
+    ) == fairplay_uri
+    for bad_keys, expected_code in (
+        ([{"method": "SAMPLE-AES", "uri": "https://example.test/key", "keyformat": "com.apple.streamingkeydelivery"}], "drm_protected"),
+        ([{"method": "ISO-23001-7", "uri": legacy_key, "keyformat": ""}], "drm_protected"),
+    ):
+        try:
+            pick_fairplay_key(bad_keys)
+            raise AssertionError("unexpectedly accepted non-FairPlay key")
+        except DrmFailure as exc:
+            assert exc.code == expected_code
+    song_with_both = {
+        "assets": [
+            {"flavor": "28:ctrp256", "URL": "https://audio-ssl.itunes.apple.com/widevine.m3u8"},
+            {"flavor": "30:cbcp256", "URL": "https://audio-ssl.itunes.apple.com/fairplay.m3u8"},
+            {"flavor": "34:cbcp64", "URL": "https://audio-ssl.itunes.apple.com/low.m3u8"},
+        ]
+    }
+    assert pick_legacy_asset(song_with_both) == (
+        "https://audio-ssl.itunes.apple.com/fairplay.m3u8",
+        "30:cbcp256",
+    )
+    assert pick_legacy_asset({"assets": [{"flavor": "28:ctrp256", "URL": "https://audio-ssl.itunes.apple.com/widevine.m3u8"}]})[1] == "28:ctrp256"
+    # ALAC/未支持的扩展音质必须在发起网络请求前明确拒绝，不得回退成 AAC 冒充。
+    for unsupported in ("alac", "aac", "aac-he", "atmos"):
+        try:
+            decrypt_track(
+                {
+                    "trackId": "1440857781",
+                    "mediaUserToken": "x" * 24,
+                    "codec": unsupported,
+                    "outputPath": str(Path(tempfile.gettempdir()) / "unused-apple-drm-test.m4a"),
+                }
+            )
+            raise AssertionError(f"unexpectedly accepted codec {unsupported}")
+        except DrmFailure as exc:
+            assert exc.code == "quality_unsupported", (unsupported, exc.code)
+    try:
+        choose_widevine_key(
+            [
+                {
+                    "method": "SAMPLE-AES",
+                    "uri": "skd://itunes.apple.com/p1/c6",
+                    "keyformat": "com.apple.streamingkeydelivery",
+                }
+            ]
+        )
+        raise AssertionError("unexpectedly accepted FairPlay-only key")
+    except DrmFailure as exc:
+        assert exc.code == "drm_protected"
+    try:
+        choose_widevine_key(
+            [{"method": "SAMPLE-AES", "uri": legacy_key, "keyformat": ""}]
+        )
+        raise AssertionError("unexpectedly accepted non-ISO-23001-7 inline key")
+    except DrmFailure as exc:
+        assert exc.code == "track_unavailable"
     ranged = (
         "#EXTM3U\n"
         '#EXT-X-MAP:URI="r.mp4",BYTERANGE="1020@0"\n'

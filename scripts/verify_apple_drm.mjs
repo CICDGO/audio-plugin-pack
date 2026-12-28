@@ -2,12 +2,13 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
+  LOCAL_APPLE_DRM_ORIGIN,
   appleDrmOrigin,
   bundleMusicPlugin,
   configureMusicPlugin,
@@ -43,7 +44,7 @@ function endpoint(handler, path, opts = {}) {
   return reply;
 }
 
-function plugin(code, fetchImpl) {
+function plugin(code, fetchImpl, extraHost = {}) {
   let sources = null;
   let fetchCalls = 0;
   const storage = new Map();
@@ -67,6 +68,7 @@ function plugin(code, fetchImpl) {
       get: (key, fallback) => (storage.has(key) ? storage.get(key) : fallback),
       set: (key, value) => storage.set(key, value),
     },
+    ...extraHost,
   });
   return {
     caps: sources,
@@ -89,6 +91,7 @@ function testOrigins() {
   assert.equal(appleDrmOrigin('https://hub.example.test'), 'https://hub.example.test');
   assert.equal(appleDrmOrigin('http://127.0.0.1:47900/'), 'http://127.0.0.1:47900');
   assert.equal(appleDrmOrigin('http://localhost:47900'), 'http://localhost:47900');
+  assert.equal(LOCAL_APPLE_DRM_ORIGIN, 'http://127.0.0.1:47900');
   for (const bad of [
     'http://hub.example.test',
     'https://user:pass@hub.example.test',
@@ -120,11 +123,33 @@ async function testPlugin() {
   const vipTier = profile.qualities.find((item) => item.id === 'aac-256');
   assert.equal(vipTier.available, true);
   assert.equal(vipTier.selectable, true);
+  assert.match(vipTier.detail, /本机.*解码/);
+  assert.doesNotMatch(vipTier.detail, /wrapper/i);
+  const alacTier = profile.qualities.find((item) => item.id === 'alac');
+  assert.ok(alacTier);
+  // 静态清单明确标注 ALAC 暂不可用，不误导宿主。
+  assert.equal(alacTier.available, false);
+  assert.equal(alacTier.selectable, false);
+  assert.match(alacTier.label, /暂不可用/);
+  assert.match(alacTier.detail, /暂不可用/);
+  assert.doesNotMatch(alacTier.detail, /wrapper/i);
 
   let hubMode = 'ok';
+  let nativeGateway = 'paused';
   let hubCalls = 0;
   let lastHubBody = null;
   const runtime = plugin(files[0].data, async (url, opts) => {
+    if (url === drmOrigin + '/api/itunes/drm/status') {
+      return response(200, {
+        alacPaused: nativeGateway === 'paused',
+        alacPausedReason: nativeGateway === 'paused' ? 'ALAC 无损暂不可用，请使用会员 AAC 256K' : '',
+        native: {
+          available: nativeGateway !== 'unavailable',
+          liveVerified: nativeGateway === 'loggedIn',
+        },
+        account: { loggedIn: nativeGateway === 'loggedIn' || nativeGateway === 'loggedInUnverified' },
+      });
+    }
     if (url !== drmOrigin + '/api/itunes/drm/resolve') {
       return response(500, { error: 'unexpected' });
     }
@@ -136,6 +161,14 @@ async function testPlugin() {
     if (hubMode === 'vip') return response(403, { code: 'vip_required', message: '当前账号没有有效订阅' });
     if (hubMode === 'login') return response(401, { code: 'login_required', message: '授权失效' });
     if (hubMode === 'bad') return response(200, { url: 'file:///tmp/no.m4a' });
+    if (lastHubBody && lastHubBody.quality === 'alac') {
+      return response(200, {
+        url: drmOrigin + '/api/itunes/drm/stream/alacdefghijklmnopqrstuvwxyz012345',
+        quality: 'alac',
+        isTrial: false,
+        expiresAt: Date.now() + 60000,
+      });
+    }
     return response(200, {
       url: drmOrigin + '/api/itunes/drm/stream/abcdefghijklmnopqrstuvwxyz012345',
       quality: 'aac-256',
@@ -169,12 +202,13 @@ async function testPlugin() {
   assert.equal(qualities.supportsQualitySwitch, true);
   assert.equal(qualities.qualities[0].id, 'aac-256');
   assert.equal(qualities.qualities[0].requiresVip, true);
-  assert.ok(qualities.qualities.some((item) => item.id === 'alac'));
+  assert.equal(qualities.qualities.some((item) => item.id === 'alac'), false);
   assert.ok(qualities.qualities.some((item) => item.id === 'higher'));
 
   const noLogin = await playback.getAudioSource(song, 'aac-256');
   assert.equal(noLogin.reason, 'login_required');
-  assert.equal(runtime.fetchCalls, 0);
+  // getTrackQualities 先查询本地 Hub 原生能力；没有 native 核心时只保留 AAC/预览。
+  assert.equal(runtime.fetchCalls, 1);
 
   auth.restoreSession({ cookie: vipToken });
   const vip = await playback.getAudioSource(song, 'aac-256');
@@ -189,6 +223,86 @@ async function testPlugin() {
   const trial = await playback.getAudioSource(song, 'higher');
   assert.equal(trial.isTrial, true);
   assert.equal(hubCalls, 2);
+  // ALAC 默认暂停：动态列表不含 ALAC，显式请求返回 quality_unsupported 与清晰说明。
+  const alacAttempt = await playback.getAudioSource(song, 'alac');
+  assert.equal(alacAttempt.unavailable, true);
+  assert.equal(alacAttempt.reason, 'quality_unsupported');
+  assert.match(alacAttempt.message, /暂不可用/);
+  assert.equal(hubCalls, 2);
+
+  // Android / 进程内原生宿主（coda.apple.resolvePlayback）：不走任何 HTTP Hub，直接解析 AAC 256K。
+  let nativeHostCalls = 0;
+  let nativeHostMode = 'ok';
+  const androidRuntime = plugin(
+    files[0].data,
+    async () => assert.fail('进程内 coda.apple 宿主解析 AAC/ALAC 时不得访问 HTTP Hub'),
+    {
+      apple: {
+        isAvailable(q) {
+          return q === 'aac-256';
+        },
+        async resolvePlayback(req) {
+          nativeHostCalls += 1;
+          assert.equal(req.trackId, '1440857781');
+          assert.equal(req.quality, 'aac-256');
+          assert.equal(req.mediaUserToken, rawToken(vipToken));
+          if (nativeHostMode === 'vip_err') {
+            return { ok: false, code: 'vip_required', message: '当前账号无有效订阅' };
+          }
+          return {
+            url: 'file:///data/user/0/dev.codaomni/cache/apple/1440857781.m4a',
+            quality: 'aac-256',
+          };
+        },
+      },
+    },
+  );
+  androidRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
+  const androidQualities = await androidRuntime.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(androidQualities.defaultQuality, 'aac-256');
+  assert.equal(androidQualities.qualities.some((q) => q.id === 'alac'), false);
+  const androidAudio = await androidRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(androidAudio.isTrial, false);
+  assert.equal(androidAudio.quality, 'aac-256');
+  assert.match(androidAudio.url, /^file:\/\//);
+  assert.equal(nativeHostCalls, 1);
+  // Android 宿主下显式请求 ALAC 直接返回暂不可用，不访问 127.0.0.1 Hub。
+  const androidAlac = await androidRuntime.caps['playback.audio@1'].getAudioSource(song, 'alac');
+  assert.equal(androidAlac.unavailable, true);
+  assert.equal(androidAlac.reason, 'quality_unsupported');
+  assert.match(androidAlac.message, /暂不可用/);
+  // Android 宿主直接透传 Rust/JNI `{ ok: false, code, message }` 错误结构。
+  nativeHostMode = 'vip_err';
+  const androidVipErr = await androidRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(androidVipErr.unavailable, true);
+  assert.equal(androidVipErr.reason, 'vip_required');
+  assert.equal(nativeHostCalls, 2);
+
+  // Hub 实验性开启 ALAC 但尚未登录 Store 账号：不把 ALAC 列为可播放档位；
+  // 显式请求 alac 如实返回 login_required。
+  nativeGateway = 'nativeLoggedOut';
+  const nativeLoggedOutQualities = await playback.getTrackQualities(song);
+  assert.equal(nativeLoggedOutQualities.defaultQuality, 'aac-256');
+  const alacLoggedOut = nativeLoggedOutQualities.qualities.find((item) => item.id === 'alac');
+  assert.equal(alacLoggedOut, undefined);
+  const alacNeedLogin = await playback.getAudioSource(song, 'alac');
+  assert.equal(alacNeedLogin.reason, 'login_required');
+  assert.equal(hubCalls, 2);
+
+  // Store 已登录但尚无本次实网许可/解码验证：仍不把 ALAC 列入可播放档位。
+  nativeGateway = 'loggedInUnverified';
+  const loggedInUnverifiedQualities = await playback.getTrackQualities(song);
+  assert.equal(loggedInUnverifiedQualities.qualities.some((item) => item.id === 'alac'), false);
+  nativeGateway = 'loggedIn';
+  // Hub 报告本次实测验证成功后，插件仅发送曲目 ID 与质量，不发送网页 token。
+  const verifiedQualities = await playback.getTrackQualities(song);
+  assert.equal(verifiedQualities.defaultQuality, 'aac-256');
+  assert.equal(verifiedQualities.qualities.some((item) => item.id === 'alac'), true);
+  const alacVip = await playback.getAudioSource(song, 'alac');
+  assert.equal(alacVip.isTrial, false);
+  assert.equal(alacVip.quality, 'alac');
+  assert.match(alacVip.url, /\/api\/itunes\/drm\/stream\/alac/);
+  assert.deepEqual(JSON.parse(JSON.stringify(lastHubBody)), { trackId: '1440857781', language: 'zh-Hans-CN', quality: 'alac' });
 
   hubMode = 'vip';
   const noVip = await playback.getAudioSource(song, 'aac-256');
@@ -212,7 +326,7 @@ async function testPlugin() {
   assert.equal(disabledManifest.sources[0].profile.defaultQuality, 'higher');
   assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256'), undefined);
   assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'alac'), undefined);
-  assert.match(disabledManifest.description, /部署 Hub 后可启用会员整曲/);
+  assert.match(disabledManifest.description, /未启用本机会员整曲解码/);
   assert.doesNotMatch(disabledManifest.description, /^使用有效订阅账号/);
   const disabled = plugin(disabledFiles[0].data, async () => assert.fail('未启用整曲时不得调用 Hub'));
   const disabledPlayback = disabled.caps['playback.audio@1'];
@@ -263,6 +377,7 @@ async function testHub() {
   let workerCalls = 0;
   let accountCalls = 0;
   let lastWorkerInput = null;
+  let nativeCalls = 0;
   const worker = async (input) => {
     workerCalls += 1;
     lastWorkerInput = { ...input };
@@ -295,10 +410,94 @@ async function testHub() {
     }
     return { verified: true };
   };
+  const nativeWorker = async (input) => {
+    nativeCalls += 1;
+    if (input.op === 'web-aac') {
+      assert.ok(input.outputPath.startsWith(cacheDir));
+      if (input.mediaUserToken === rawToken(loginFailToken)) {
+        throw new AppleDrmError('login_required', 'Apple Music 登录已失效');
+      }
+      if (input.mediaUserToken === rawToken(workerFailToken)) {
+        // 模拟仅 Widevine 曲目触发 Python 回退（再由 Python mock 抛出失败）。
+        throw new AppleDrmError('drm_protected', '无 FairPlay 资产', 502, { widevineOnly: true });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      writeFileSync(input.outputPath, sample);
+      return {
+        ok: true,
+        outputPath: input.outputPath,
+        bytes: sample.length,
+        codec: 'aac',
+        flavor: '30:cbcp256',
+        decryption: 'fairplay-local-rust',
+        title: 'Demo Song',
+        artist: 'Demo Artist',
+      };
+    }
+    if (input.op === 'auth-login') {
+      assert.ok(input.outputStatePath);
+      assert.equal(input.password, 'pw');
+      assert.equal(input.email, 'user@example.com');
+      if (!input.twoFactor) {
+        writeFileSync(input.outputStatePath, 'ZmFrZS1wZW5kaW5n');
+        throw new AppleDrmError('two_factor_required', 'Apple 要求双重认证');
+      }
+      if (input.code === '000000' || input.twoFactor !== '123456') {
+        throw new AppleDrmError('login_failed', '验证码错误');
+      }
+      assert.ok(input.statePath && existsSync(input.statePath));
+      writeFileSync(input.outputStatePath, 'ZmFrZS1zdG9yZS1zZWFzb24=');
+      return { ok: true, session: { storefront: 'CN', guid: 'redacted' } };
+    }
+    if (input.op === 'store-alac') {
+      assert.equal(input.trackId, '1440857781');
+      assert.equal(input.quality, undefined);
+      assert.equal(input.mediaUserToken, undefined);
+      assert.ok(input.statePath && existsSync(input.statePath));
+      const alac = Buffer.alloc(4097, 0x6b);
+      writeFileSync(input.outputPath, alac);
+      return {
+        ok: true,
+        outputPath: input.outputPath,
+        bytes: alac.length,
+        quality: 'alac',
+        title: 'Supreme',
+        artist: 'Jay Chou',
+      };
+    }
+    throw new Error('unexpected native op: ' + input.op);
+  };
+  // 默认模式校验：ALAC 默认暂停（返回 400 quality_unsupported），AAC 256K 优先走纯本地 Rust 核心。
+  const pausedService = createAppleDrmService({
+    env: { ...process.env, PUBLIC_BASE_URL: '', APPLE_DRM_ENABLE_EXPERIMENTAL_ALAC: '' },
+    cacheDir,
+    runWorker: worker,
+    runNativeWorker: nativeWorker,
+    verifyAccount,
+    maxActive: 2,
+    jobTimeoutMs: 5000,
+    streamWaitMs: 5000,
+    ttlMs: 60000,
+  });
+  assert.equal(pausedService.status().alacPaused, true);
+  assert.equal(pausedService.status().alacAvailable, false);
+  assert.match(pausedService.status().alacPausedReason, /暂不可用/);
+  assert.deepEqual(Array.from(pausedService.status().native.qualities), ['aac-256']);
+  await assert.rejects(
+    () => pausedService.resolve({ trackId: '1440857781', quality: 'alac' }, 'http://127.0.0.1:47900'),
+    (err) => err && err.code === 'quality_unsupported' && err.status === 400 && /暂不可用/.test(err.message),
+  );
+  await assert.rejects(
+    () => pausedService.accountLogin({ email: 'user@example.com', password: 'pw' }),
+    (err) => err && err.code === 'quality_unsupported' && err.status === 400 && /暂不可用/.test(err.message),
+  );
+
   const service = createAppleDrmService({
     env: { ...process.env, PUBLIC_BASE_URL: '' },
     cacheDir,
     runWorker: worker,
+    runNativeWorker: nativeWorker,
+    enableExperimentalAlac: true,
     verifyAccount,
     maxActive: 2,
     jobTimeoutMs: 5000,
@@ -316,6 +515,14 @@ async function testHub() {
     const health = await (await fetch(base + '/health')).json();
     assert.equal(health.appleDrm.enabled, true);
     assert.equal(health.appleDrm.codec, 'aac-256');
+    assert.deepEqual(Array.from(health.appleDrm.qualities), ['aac-256']);
+    assert.ok(health.appleDrm.decryption.includes('fairplay-local-rust'));
+    assert.equal(health.appleDrm.localOnly, true);
+    assert.equal(health.appleDrm.ready, true);
+    assert.equal(health.appleDrm.nativeReady, true);
+    assert.deepEqual(Array.from(health.appleDrm.native.qualities), ['aac-256']);
+    assert.equal(health.appleDrm.account.loggedIn, false);
+    assert.equal(health.appleDrm.native.liveVerified, false);
 
     const resolve = async (token, trackId = '1440857781') =>
       fetch(base + '/api/itunes/drm/resolve', {
@@ -330,10 +537,10 @@ async function testHub() {
     assert.equal(result.quality, 'aac-256');
     assert.equal(result.isTrial, false);
     assert.match(result.url, /^http:\/\/127\.0\.0\.1:\d+\/api\/itunes\/drm\/stream\/[A-Za-z0-9_-]+$/);
-    assert.equal(workerCalls, 1);
-    assert.equal(lastWorkerInput.mediaUserToken, rawToken(vipToken));
-    assert.equal(lastWorkerInput.trackId, '1440857781');
-    assert.ok(lastWorkerInput.outputPath.startsWith(cacheDir));
+    // AAC 256K 优先使用纯 Rust 原生 worker（无需调用 Python worker）。
+    assert.equal(nativeCalls, 1);
+    assert.equal(workerCalls, 0);
+    assert.equal(result.decodedBy, 'Apple Music · 本地 Rust FairPlay 核心');
     assert.equal(accountCalls, 1);
 
     const partial = await fetch(result.url, { headers: { Range: 'bytes=100-199' } });
@@ -377,6 +584,83 @@ async function testHub() {
     const badTrack = await resolve(rawToken(vipToken), 'i.private');
     assert.equal(badTrack.status, 404);
     assert.equal((await badTrack.json()).code, 'track_unavailable');
+    const alacResolve = await fetch(base + '/api/itunes/drm/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId: '1440857781', mediaUserToken: rawToken(vipToken), quality: 'alac' }),
+    });
+    assert.equal(alacResolve.status, 401);
+    assert.equal((await alacResolve.json()).code, 'login_required');
+    assert.equal(nativeCalls, 1);
+
+    // 原生 Store 登录：密码阶段返回 2FA challenge，不提前写 canonical 会话。
+    const wrongOrigin = await fetch(base + '/api/itunes/drm/account/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ email: 'user@example.com', password: 'pw' }),
+    });
+    assert.equal(wrongOrigin.status, 403);
+    assert.equal(wrongOrigin.headers.get('access-control-allow-origin'), null);
+    const login1 = await fetch(base + '/api/itunes/drm/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'user@example.com', password: 'pw' }),
+    });
+    assert.equal(login1.status, 200);
+    const login1Body = await login1.json();
+    assert.equal(login1Body.needsTwoFactor, true);
+    assert.ok(typeof login1Body.challengeId === 'string');
+    assert.ok(!JSON.stringify(login1Body).includes('pw'));
+    assert.ok(!JSON.stringify(login1Body).includes('user@example.com'));
+    assert.equal(service.status().account.loggedIn, false);
+    const badCode = await fetch(base + '/api/itunes/drm/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: login1Body.challengeId, code: '000000' }),
+    });
+    assert.equal(badCode.status, 401);
+    assert.equal((await badCode.json()).code, 'login_failed');
+    const login2 = await fetch(base + '/api/itunes/drm/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: login1Body.challengeId, code: '123456' }),
+    });
+    assert.equal(login2.status, 200);
+    const login2Body = await login2.json();
+    assert.equal(login2Body.loggedIn, true);
+    assert.equal(login2Body.storefront, 'CN');
+    assert.equal(service.status().account.loggedIn, true);
+    assert.equal(service.status().native.liveVerified, false);
+    assert.equal((await fetch(base + '/health').then((r) => r.json())).appleDrm.native.liveVerified, false);
+
+    const alacOk = await fetch(base + '/api/itunes/drm/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId: '1440857781', quality: 'alac' }),
+    });
+    assert.equal(alacOk.status, 200);
+    const alacJob = await alacOk.json();
+    assert.equal(alacJob.quality, 'alac');
+    assert.match(alacJob.url, /\/api\/itunes\/drm\/stream\//);
+    assert.ok(!JSON.stringify(alacJob).includes('mediaUserToken'));
+    const alacStream = await fetch(alacJob.url, { headers: { Range: 'bytes=100-199' } });
+    assert.equal(alacStream.status, 206);
+    assert.equal(alacStream.headers.get('content-range'), 'bytes 100-199/4097');
+    assert.deepEqual(Buffer.from(await alacStream.arrayBuffer()), Buffer.alloc(100, 0x6b));
+    assert.equal(service.status().native.liveVerified, true);
+    assert.deepEqual(Array.from(service.status().native.qualities), ['aac-256', 'alac']);
+    const logout = await fetch(base + '/api/itunes/drm/account/logout', { method: 'POST' });
+    assert.equal(logout.status, 200);
+    assert.equal((await logout.json()).loggedIn, false);
+    assert.equal(service.status().account.loggedIn, false);
+    assert.deepEqual(Array.from(service.status().native.qualities), ['aac-256']);
+    const afterLogout = await fetch(base + '/api/itunes/drm/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trackId: '1440857781', quality: 'alac' }),
+    });
+    assert.equal(afterLogout.status, 401);
+    assert.equal((await afterLogout.json()).code, 'login_required');
 
     const failedResolve = await resolve(rawToken(workerFailToken));
     assert.equal(failedResolve.status, 200);
@@ -385,6 +669,9 @@ async function testHub() {
     assert.equal(failedStream.status, 502);
     const failedBody = await failedStream.json();
     assert.equal(failedBody.code, 'decrypt_failed');
+    // 确认 native 返回 widevineOnly 后确实触发了 Python worker 回退。
+    assert.equal(workerCalls, 1);
+    assert.equal(lastWorkerInput.mediaUserToken, rawToken(workerFailToken));
 
     const tooLarge = await fetch(base + '/api/itunes/drm/resolve', {
       method: 'POST',

@@ -13,6 +13,7 @@ const PLUGINS_DIR = path.join(ROOT, 'plugins');
 const DIST_DIR = path.join(ROOT, 'dist');
 const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
 const ICONS_DIR = path.join(DIST_DIR, 'icons');
+export const LOCAL_APPLE_DRM_ORIGIN = 'http://127.0.0.1:47900';
 
 export function appleDrmOrigin(raw = process.env.APPLE_DRM_ORIGIN) {
   if (!raw) return '';
@@ -38,10 +39,15 @@ export function bundleMusicPlugin(main, catalog) {
 
 export function configureMusicPlugin(files, drmOrigin) {
   if (drmOrigin === undefined) {
-    try {
-      drmOrigin = appleDrmOrigin(process.env.APPLE_DRM_ORIGIN || process.env.PUBLIC_BASE_URL || '');
-    } catch {
-      drmOrigin = '';
+    const configured = process.env.APPLE_DRM_ORIGIN || process.env.PUBLIC_BASE_URL || '';
+    if (configured) {
+      try {
+        drmOrigin = appleDrmOrigin(configured);
+      } catch {
+        drmOrigin = '';
+      }
+    } else {
+      drmOrigin = LOCAL_APPLE_DRM_ORIGIN;
     }
   }
   const main = files.find((file) => file.name === 'main.js');
@@ -60,23 +66,36 @@ export function configureMusicPlugin(files, drmOrigin) {
   const drmEnabled = Boolean(drmOrigin);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    const vipIds = ['aac-256', 'alac'];
+    // 本机 Hub 统一调度：AAC 256K 走现有会员 AAC worker；ALAC 是原生 Rust
+    // Store/FairPlay 的高端预留档，必须等 Hub 运行态实测通过才开放动态选项。
+    // 插件不含凭据；静态清单不宣称未验证的 ALAC 已可播放。
+    const vipIds = ['alac', 'aac-256'];
     if (drmEnabled) {
       for (const item of profile.qualities) {
         if (item && vipIds.includes(item.id)) {
-          item.available = true;
-          item.selectable = true;
+          const isAlac = item.id === 'alac';
+          item.available = !isAlac;
+          item.selectable = !isAlac;
+          if (isAlac) {
+            item.label = '无损 ALAC 整曲（暂不可用）';
+            item.badge = '暂停';
+            item.detail = 'ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K';
+          } else {
+            item.detail = '使用当前 Apple Music 订阅账号，通过本机纯本地 FairPlay 核心解码为完整 AAC 256K M4A（支持 Windows Hub 与 Android 独立原生核心）';
+          }
         }
       }
     } else {
       profile.qualities = profile.qualities.filter((item) => !item || !vipIds.includes(item.id));
     }
     const available = profile.qualities.filter((item) => item && item.available !== false);
+    // ALAC 是可选的高端原生档位，不把“已编出二进制”当成“已验证可播放”；
+    // 默认质量保持在外部已验证的 AAC 256K，避免未实测能力成为默认播放路径。
     profile.defaultQuality = drmEnabled ? 'aac-256' : 'higher';
     profile.supportsQualitySwitch = Boolean(drmEnabled && available.length > 1);
   }
   if (!drmEnabled) {
-    manifest.description = 'Apple Music 官方试听预览、资料库、歌词与评论；部署 Hub 后可启用会员整曲解码。';
+    manifest.description = 'Apple Music 官方试听预览、资料库、歌词与评论；未启用本机会员整曲解码。';
     if (Array.isArray(manifest.authBadges)) {
       manifest.authBadges = manifest.authBadges.filter((badge) => !/会员|整曲/.test(String(badge)));
     }
@@ -249,8 +268,10 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
   const baseUrl = (baseUrlOverride || parseBaseUrlArg()).replace(/\/+$/, '');
   const env = options.env || process.env;
   let drmOrigin = '';
+  let explicitDrmOrigin = false;
   if (options.appleDrmOrigin !== undefined) {
     drmOrigin = appleDrmOrigin(options.appleDrmOrigin);
+    explicitDrmOrigin = true;
   } else if (env.APPLE_DRM_ORIGIN) {
     drmOrigin = appleDrmOrigin(env.APPLE_DRM_ORIGIN);
   } else if (env.PUBLIC_BASE_URL) {
@@ -285,7 +306,9 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
       const catalogIndex = files.findIndex((file) => file.name === 'catalog.js');
       if (catalogIndex < 0) throw new Error('缺少曲目目录模块');
       main.data = bundleMusicPlugin(main.data, files.splice(catalogIndex, 1)[0].data);
-      configureMusicPlugin(files, drmOrigin);
+      // Apple 会员整曲默认写入本机回环 Hub 地址，不依赖公网在线解码服务；
+      // 显式传入空字符串才禁用，便于构建冒烟测试。
+      configureMusicPlugin(files, explicitDrmOrigin ? drmOrigin : (drmOrigin || LOCAL_APPLE_DRM_ORIGIN));
     }
     if (id === 'qishui') {
       configureQishuiPlugin(files, drmOrigin);

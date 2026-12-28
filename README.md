@@ -33,59 +33,77 @@ npm run verify:live
 npm start
 ```
 
-## Apple Music 会员整曲播放（跨客户端）
+## Apple Music 会员整曲播放（纯本地解码）
 
-插件提供「会员整曲 AAC 256K」档位。客户端播放该档位时，插件把当前账号的 `media-user-token` 提交给 Hub 的 `POST /api/itunes/drm/resolve`；Hub 先确认账号订阅有效，再通过 Apple 的 `webPlayback` 获取加密音频、用 Widevine 许可与 CDM 解出内容密钥，最终转封装为普通 M4A，并通过支持 Range 的短期地址返回。Windows、Web、Android、Apple 等客户端只需要安装插件，不需要在客户端安装 Python、ffmpeg 或任何原生解码组件。
+> **重要状态说明：ALAC 无损暂不可用，当前正式交付纯本地 AAC 256K 统一核心（Windows Hub + Android 独立原生核心）。**
+>
+> - ✅ **会员整曲 AAC 256K（可用）**：由共享纯 Rust 原生核心 `native/apple-core/` 完整承担（`media-user-token` → Apple `webPlayback` → `30:cbcp256` / `34:cbcp64` HLS → 内置 Kotone FairPlay SPC v2 / CKC v1 → 逐样本 `cbc2` 解密 + Faststart M4A 重封装），**零 Python、零 FFmpeg、零 C++ SDK、零 wrapper / 第三方在线解码服务**。
+> - ⏸️ **无损 ALAC（暂不可用）**：Apple 服务端当前阻断全新本地设备的匿名 Store 设备注册（`POST gsa.apple.com/grandslam/MidService/startMachineProvisioning` 在 2–4 秒后返回 0 字节直接关闭连接），导致无法获取 Store 会话与 ALAC 许可。默认配置下 ALAC 已暂停（`alacPaused: true`，插件动态音质列表不展示 ALAC，显式请求返回 `quality_unsupported` 并明确提示），待 Apple 端恢复或引入合规已授权设备会话后再重新开放。
+> - 🔁 **兼容回退**：Node Hub 保留既有 Python worker（`server/apple_music_drm.py` + `server/fairplay_local.py`）用于极少数仅提供 legacy Widevine 流的曲目或未编译 Rust 核心的环境。
 
-整曲能力依赖账号本身的有效订阅：没有订阅会返回 `vip_required`，登录失效或凭据不适用于网页整曲会返回 `login_required`，曲目在账号地区不可用会返回 `track_unavailable`。默认使用订阅账号可用的 AAC 256K 整曲（`aac-legacy`），同时提供 `alac` 扩展 HLS 档位；如果该曲目的扩展 HLS 只提供 FairPlay 许可，会返回 `drm_protected` 并提示改用 AAC 256K，此时需要 wrapper 或等价 FairPlay 许可服务才能输出 ALAC。
+### 共享纯 Rust 核心（`native/apple-core`，C ABI v3）
 
-### 服务端准备
+- **默认构建零 C++ 依赖**：`Cargo.toml` 默认 features 为空（`default = []`），仅包含纯 Rust FairPlay Kotone SPC/CKC（`fairplay_license.rs`）、纯 Rust Web AAC 解析器（`web_aac.rs`）、`cbc2` 解密与 Faststart M4A 重封装（`cbc2.rs`）、CBCS/ALAC 媒体引擎（`decrypt.rs`/`remux.rs`/`alac.rs`）与 `ureq` + `rustls`（内置 Mozilla/Apple 根证书）。
+- **C ABI v3 统一导出**（`src/lib.rs`）：
+  - `coda_apple_core_version() -> 3`
+  - `coda_apple_resolve_web_aac_to_file(track_id, media_user_token, language, output_path, max_bytes, result_json_out)` — 端到端纯本地解析并输出明文 AAC 256K M4A 文件，返回结构化 JSON（不回显或落盘 `media_user_token`）
+  - `coda_apple_decrypt_cbc2_to_m4a(...)` — 纯内存 `cbc2` AAC fMP4 解密重封装
+  - `coda_apple_decrypt_to_m4a(...)` / `coda_apple_decrypt_fmp4(...)` / `coda_apple_store_playback_proof(...)` / `coda_apple_buffer_free(...)`
+- **Windows CLI worker**：`native/apple-core/target/release/coda-apple-core.exe`（JSON-lines stdin/stdout，支持 `info` / `web-aac` / `decrypt-cbc2` / `decrypt` / `decrypt-fmp4` / `proof`）。
+- **Android 独立 JNI 库**：`native/apple-core/android/jni/coda_apple_android.c` + `kotlin/CodaAppleNative.kt`（16 KiB 页对齐，支持 `arm64-v8a` / `armeabi-v7a` / `x86_64` 三个 ABI）。
+
+详细架构、验证证据、ALAC 阻断排查记录与许可见 [`docs/native-apple-core.md`](docs/native-apple-core.md) 与 [`native/apple-core/android/README.md`](native/apple-core/android/README.md)。
+
+### Coda-Omni 接入方式
+
+1. **插件订阅（Windows / Android 共用同一个 `itunes v1.4.0` 插件包）**：
+   - 使用目录 `https://cdn.jsdelivr.net/gh/CICDGO/audio-plugin-pack/dist/catalog.json`（或本机 Hub `/catalog.json`）安装更新后的 `itunes.codaplugin`（v1.4.0）。
+   - 插件清单明确将 `aac-256` 设为默认 VIP 档位，并将 `alac` 标记为 `暂不可用`（`available: false, selectable: false`）。
+   - 用户只需在应用内官方登录窗口完成**一次** `music.apple.com` 登录捕获 `media-user-token` 即可同步资料库并播放 AAC 256K 整曲。
+2. **Windows 端接入（本机 Hub）**：
+   - 构建原生核心：`pwsh -NoProfile -File scripts/build_native_windows.ps1`（生成 `native/apple-core/target/release/coda-apple-core.exe` 与 `coda_apple_core.dll`，或直接从 GitHub Release 下载预编译产物并通过 `APPLE_DRM_NATIVE_WORKER` 指定路径）。
+   - 启动 Hub：`node server/hub_server.mjs`（默认监听 `47900`，与 `dist/packages/itunes.codaplugin` 内置的 `http://127.0.0.1:47900` 对齐）。
+   - Hub 收到 `POST /api/itunes/drm/resolve`（`quality: "aac-256"`）后优先调用纯 Rust `coda-apple-core.exe`（`op: "web-aac"`），输出支持 `Range` 拖动的短期 M4A 流。
+3. **Android 端接入（手机独立运行，无需 PC Hub）**：
+   - 构建或下载 3 个 ABI 的原生库：`pwsh -NoProfile -File scripts/build_native_android.ps1 -Abis arm64-v8a,armeabi-v7a,x86_64 -Profile release`。
+   - 将每个 ABI 目录下的 `libcoda_apple_core.so` 与 `libcoda_apple_android.so` 放入 `shared/src/main/jniLibs/<abi>/`，并拷入 `native/apple-core/android/kotlin/CodaAppleNative.kt`。
+   - 在客户端插件沙盒中挂载 `coda.apple` 宿主对象（`isAvailable(quality)` 与 `resolvePlayback({ trackId, mediaUserToken, language, quality })`），在 `Dispatchers.IO` 调用 `CodaAppleNative.nativeResolveAacToFile(...)` 写入应用私有缓存并返回 `file://...` URI 给 Media3/ExoPlayer。`itunes` 插件检测到 `coda.apple.resolvePlayback` 后自动走进程内原生路径，**完全不请求 `127.0.0.1` Hub**。
+
+### 构建与校验命令
 
 ```bash
-# Python 3.10+ 与 Widevine 客户端依赖
-python -m pip install -r requirements-apple-drm.txt
+# 1. 构建并校验全部 10 个插件与回归测试
+npm run build
+npm run verify
 
-# 解密与转封装工具，ffmpeg/ffprobe 需要在 PATH 中
-ffmpeg -version
-ffprobe -version
+# 2. 构建与测试纯 Rust 核心（零 C++ 依赖）
+cargo test --release --manifest-path native/apple-core/Cargo.toml
+pwsh -NoProfile -File scripts/build_native_windows.ps1
 
-# 可选：再跑一遍本地模拟账号/HLS/转封装的集成测试
-python scripts/verify_apple_drm_worker.py
+# 3. 交叉编译 Android 全 ABI 共享库 + JNI 胶水
+pwsh -NoProfile -File scripts/build_native_android.ps1 -Abis arm64-v8a,armeabi-v7a,x86_64 -Profile release
 ```
 
-`server/apple_music_device.wvd` 来自参考项目内置的 Widevine L3 设备数据，仅用于还原其解码链路；生产部署可通过 `APPLE_DRM_WVD_FILE` 指向自有设备文件。`mp4decrypt` 为可选回退，缺少时仍使用 ffmpeg 解密。
-
-```bash
-# 本地联调（其他设备访问时换成局域网或公网地址）
-export PUBLIC_BASE_URL=http://127.0.0.1:47900
-export APPLE_DRM_ORIGIN=http://127.0.0.1:47900
-npm start
-```
-
-公开部署必须使用 HTTPS，并让 `PUBLIC_BASE_URL` 与 `APPLE_DRM_ORIGIN` 指向客户端可访问的同一地址；反向代理需要保留 `/api/itunes/drm/` 与 `/api/qishui/drm/` 的 POST、Range 与 `Content-Range`，关闭这些路径的缓存并把请求超时调到 120 秒以上。`npm start` 启动时会按当前环境变量重建插件包，把解码服务来源写入 `plugin.json` 的 `hosts` 白名单。
-
-只托管静态目录时，先设置 `APPLE_DRM_ORIGIN`（未设置时若 `PUBLIC_BASE_URL` 是合法 HTTPS 来源会自动采用）再执行 `npm run build`，然后分发 `dist/packages/itunes.codaplugin`。Hub 解码服务仍需单独在线运行。
-
-未配置解码来源时，构建器会自动移除 Apple Music 与汽水音乐的会员档位，并把描述改成“部署 Hub 后可启用”，避免发布包声明了会员能力但包内没有服务地址。GitHub Actions 的构建与校验步骤会读取仓库变量 `APPLE_DRM_ORIGIN` 和 `PUBLIC_BASE_URL`；要发布带会员整曲的静态包，请先在仓库 Variables 配置同一公开来源，用相同环境执行 `npm run build` 并提交更新后的 `dist/` 再推送。
+### Hub 环境变量
 
 | 变量 | 用途 |
 | --- | --- |
-| `APPLE_DRM_ORIGIN` | 写入插件的解码服务公开来源；未设置且 `PUBLIC_BASE_URL` 为 HTTPS 时自动采用 |
+| `APPLE_DRM_ORIGIN` | 写入插件的本机 Hub 来源；默认 `http://127.0.0.1:47900` |
 | `PUBLIC_BASE_URL` | Hub 对外地址，用于生成短期音频流 URL |
-| `APPLE_DRM_PYTHON` | Python 可执行文件，默认 `python`（Windows）或 `python3` |
-| `APPLE_DRM_WVD_FILE` | 覆盖内置 Widevine 设备文件路径 |
-| `APPLE_DRM_FFMPEG`、`APPLE_DRM_MP4DECRYPT` | 覆盖 ffmpeg / mp4decrypt 可执行文件 |
-| `APPLE_DRM_CACHE_DIR` | 解码输出临时目录，默认系统临时目录下的 `coda-apple-drm` |
-| `APPLE_DRM_TTL_MS` | 短期播放地址有效期，默认 30 分钟 |
-| `APPLE_DRM_MAX_BYTES` | 单曲下载与输出上限，默认 80 MB |
-| `APPLE_DRM_JOB_TIMEOUT_MS` | 单曲解码超时，默认 90 秒 |
-| `APPLE_DRM_DISABLED` | 设为 `1` 可关闭 Hub 解码接口 |
-
-### 登录与使用
-
-启用整曲解码后，插件使用 `media-user-token` 网页会话凭据。支持 `webLoginCookie` 声明的宿主（当前 Coda-Omni Windows NativeLab）会在隔离 WebView2 中打开 Apple 官方登录页，用户登录后仅读取声明的 `media-user-token` 并交给插件校验，不需要手动复制 Cookie；尚未实现该协议的客户端仍会显示手动粘贴入口作为回退。插件不会收集 Apple 账号密码，Hub 也不会把该令牌写入日志或磁盘。
-
-选择「会员整曲 AAC 256K」后，Hub 异步开始解码并立即返回短期播放地址；客户端的音频请求会等待解码完成后按 Range 读取。播放地址默认 30 分钟过期，令牌只存在于内存任务中，过期后自动删除临时文件。
+| `APPLE_DRM_NATIVE_WORKER` | 原生 `coda-apple-core` 可执行文件路径，默认 `native/apple-core/target/release/coda-apple-core(.exe)` |
+| `APPLE_DRM_PREFER_PYTHON` | 设为 `1` 时强制优先走 Python worker（默认优先纯 Rust 核心） |
+| `APPLE_DRM_ENABLE_EXPERIMENTAL_ALAC` | 实验开关（默认关闭；因 Apple 端阻断全新设备 Store 注册，ALAC 暂不可用） |
+| `APPLE_DRM_PYTHON` | 可选 Python 回退解释器，默认 `python` / `python3` |
+| `APPLE_DRM_WVD_FILE`、`APPLE_DRM_FFMPEG`、`APPLE_DRM_MP4DECRYPT` | 可选：旧 Widevine AAC 回退路径覆盖 |
+| `APPLE_FAIRPLAY_CERT_FILE` | 可选：覆盖内置 Apple FairPlay 公开证书包 |
+| `APPLE_DRM_CACHE_DIR` | 解码临时输出目录，默认系统临时目录下 `coda-apple-drm` |
+| `APPLE_DRM_ACCOUNT_DIR` | 仅实验性 ALAC 模式使用的私有 Store 状态目录 |
+| `APPLE_DRM_ADMIN_TOKEN` | 非回环访问管理接口的令牌（≥16 字符） |
+| `APPLE_DRM_TTL_MS` | 短期流有效期，默认 30 分钟 |
+| `APPLE_DRM_MAX_BYTES` | 单曲下载上限，默认 80 MB |
+| `APPLE_DRM_JOB_TIMEOUT_MS` / `APPLE_DRM_ALAC_TIMEOUT_MS` | AAC / ALAC 任务超时，默认 90 s / 240 s |
+| `APPLE_DRM_DISABLED` | 设为 `1` 关闭 Apple DRM 接口 |
+| `CODA_APPLE_PROXY` | 可选：Rust 原生核心显式代理 URL 或 `direct`；未设置时自动遵循 `ALL_PROXY/HTTPS_PROXY/HTTP_PROXY/NO_PROXY` |
 
 ## 汽水音乐会员原声
 
