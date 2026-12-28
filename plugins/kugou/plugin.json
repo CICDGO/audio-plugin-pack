@@ -5,7 +5,7 @@
     "zh-Hans": "酷狗音乐",
     "en": "Kugou Music"
   },
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "Community Contributors",
   "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
   "brandColor": "#0088FF",
@@ -63,7 +63,7 @@
           { "id": "standard", "label": "标准音质", "detail": "128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
         ],
         "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3"] },
-        "lyrics": { "formats": ["lrc"], "supportsTranslation": false, "supportsRomanization": false, "supportsWordByWord": false, "allowCommunityFallback": true },
+        "lyrics": { "formats": ["krc", "lrc"], "supportsTranslation": true, "supportsRomanization": true, "supportsWordByWord": true, "allowCommunityFallback": true },
         "browse": { "searchTypes": ["songs", "artists", "albums", "playlists"], "sections": ["recommendations", "charts", "playlists", "hot"], "categories": ["酷狗TOP500", "飙升榜", "精选歌单"] }
       }
     }

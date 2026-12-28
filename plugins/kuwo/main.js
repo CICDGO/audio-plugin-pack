@@ -594,13 +594,98 @@ function activate(coda) {
           const data = await getJson('https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=' + encodeURIComponent(id), 7000);
           const list = data && data.data && data.data.lrclist;
           if (!Array.isArray(list) || list.length === 0) return null;
-          const lines = list.map((it) => {
-            const sec = Number(it.time || 0) || 0;
+          const fmtTime = (rawSec) => {
+            const sec = Math.max(0, Number(rawSec || 0) || 0);
             const m = String(Math.floor(sec / 60)).padStart(2, '0');
             const s = (sec - Math.floor(sec / 60) * 60).toFixed(2).padStart(5, '0');
-            return '[' + m + ':' + s + ']' + String(it.lineLyric || '').trim();
-          });
-          return { lrc: lines.join('\n'), provider: '酷我音乐' };
+            return '[' + m + ':' + s + ']';
+          };
+          const hasCjk = (s) => /[\u3400-\u9fff]/.test(s);
+          const isTransNotice = (s) => /以下歌词翻译由|翻译提供|歌词翻译/i.test(s);
+          const items = list.map((it) => ({
+            time: Math.max(0, Number(it && it.time) || 0),
+            text: cleanEntities((it && it.lineLyric) || ''),
+          }));
+
+          // 酷我双语歌词经典格式（错位交错）：偶数行 2k 为原文（时间 t_k），奇数行 2k+1 为其译文（时间 t_{k+1}，与下一原文行时间一致）。
+          if (items.length >= 6 && items.length % 2 === 0) {
+            const pairCount = items.length / 2;
+            let shiftedMatches = 0;
+            let distinctWithinPair = 0;
+            let oddCjk = 0;
+            let evenNonCjk = 0;
+            for (let k = 0; k < pairCount; k++) {
+              const orig = items[2 * k];
+              const trans = items[2 * k + 1];
+              if (k + 1 < pairCount) {
+                if (Math.abs(trans.time - items[2 * k + 2].time) <= 0.025) shiftedMatches++;
+                if (Math.abs(orig.time - trans.time) > 0.025) distinctWithinPair++;
+              }
+              if (trans.text && hasCjk(trans.text)) oddCjk++;
+              if (orig.text && !hasCjk(orig.text)) evenNonCjk++;
+            }
+            const hasNotice = isTransNotice(items[1].text);
+            if (
+              shiftedMatches >= Math.max(2, Math.floor((pairCount - 1) * 0.7))
+              && distinctWithinPair >= Math.max(2, Math.floor((pairCount - 1) * 0.6))
+              && oddCjk >= 2
+              && (evenNonCjk >= 2 || hasNotice)
+            ) {
+              const origLines = [];
+              const transLines = [];
+              for (let k = 0; k < pairCount; k++) {
+                const orig = items[2 * k];
+                const trans = items[2 * k + 1];
+                const ts = fmtTime(orig.time);
+                origLines.push(ts + orig.text);
+                if (trans.text && !(k === 0 && isTransNotice(trans.text))) {
+                  transLines.push(ts + trans.text);
+                }
+              }
+              return {
+                lrc: origLines.join('\n'),
+                translation: transLines.length > 0 ? transLines.join('\n') : null,
+                provider: '酷我音乐',
+              };
+            }
+          }
+
+          // 兜底识别同时间戳双语对（[t] 原文 + [t] 中文译文），严格要求非中文/中文成对出现，避免误伤纯中文词曲制作行。
+          if (items.length >= 6) {
+            const origLines = [];
+            const transLines = [];
+            let bilingualPairs = 0;
+            let totalGroups = 0;
+            for (let i = 0; i < items.length; ) {
+              const cur = items[i];
+              const next = i + 1 < items.length ? items[i + 1] : null;
+              totalGroups++;
+              if (next && Math.abs(cur.time - next.time) <= 0.025) {
+                const curCjk = hasCjk(cur.text);
+                const nextCjk = hasCjk(next.text);
+                if (cur.text && next.text && !curCjk && nextCjk) {
+                  const ts = fmtTime(cur.time);
+                  origLines.push(ts + cur.text);
+                  transLines.push(ts + next.text);
+                  bilingualPairs++;
+                  i += 2;
+                  continue;
+                }
+              }
+              origLines.push(fmtTime(cur.time) + cur.text);
+              i += 1;
+            }
+            if (bilingualPairs >= 3 && bilingualPairs >= Math.floor(totalGroups * 0.45)) {
+              return {
+                lrc: origLines.join('\n'),
+                translation: transLines.join('\n'),
+                provider: '酷我音乐',
+              };
+            }
+          }
+
+          const lines = items.map((it) => fmtTime(it.time) + it.text);
+          return { lrc: lines.join('\n'), translation: null, provider: '酷我音乐' };
         },
       },
       'coda.comments@1': {

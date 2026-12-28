@@ -14,6 +14,106 @@ const KUGOU_ANDROID_APPID = '1005';
 const KUGOU_ANDROID_VER = '12569';
 const KUGOU_TRACKER_VER = '11430';
 const KUGOU_PRIV_VER = '20489';
+const KUGOU_KRC_KEY = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
+
+function decodeLyricEntities(raw) {
+  const s = String(raw || '');
+  if (s.indexOf('&') < 0) return s;
+  return s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&');
+}
+
+function formatLrcTimestamp(ms) {
+  const safe = Math.max(0, Math.round(Number(ms) || 0));
+  const mins = Math.floor(safe / 60000);
+  const secs = Math.floor((safe % 60000) / 1000);
+  const centis = Math.floor((safe % 1000) / 10);
+  return '[' + String(mins).padStart(2, '0') + ':' + String(secs).padStart(2, '0') + '.' + String(centis).padStart(2, '0') + ']';
+}
+
+function decodeKrcBase64(coda, rawB64) {
+  const clean = String(rawB64 || '').trim();
+  if (!clean) return '';
+  if (!coda.codec || !coda.codec.base64 || !coda.codec.utf8 || !coda.codec.zlib || typeof coda.codec.zlib.inflate !== 'function') {
+    return '';
+  }
+  const raw = coda.codec.base64.decode(clean);
+  if (!raw || raw.length <= 4) return '';
+  if (raw[0] !== 107 || raw[1] !== 114 || raw[2] !== 99 || raw[3] !== 49) return '';
+  const body = new Uint8Array(raw.length - 4);
+  for (let i = 0; i < body.length; i++) {
+    body[i] = raw[i + 4] ^ KUGOU_KRC_KEY[i % KUGOU_KRC_KEY.length];
+  }
+  const inflated = coda.codec.zlib.inflate(body, 'zlib');
+  if (!inflated || inflated.length === 0) return '';
+  return String(coda.codec.utf8.decode(inflated) || '').replace(/^\uFEFF/, '');
+}
+
+function parseKrcPayload(coda, krcText) {
+  const text = String(krcText || '').replace(/^\uFEFF/, '');
+  const lines = text.split(/\r?\n/);
+  const timedLines = [];
+  const plainLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\[(\d+),(\d+)\](.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const startMs = Number(m[1]) || 0;
+    const plain = decodeLyricEntities(String(m[3] || '').replace(/<\d+,\d+,-?\d+>/g, '')).trim();
+    timedLines.push(startMs);
+    plainLines.push(formatLrcTimestamp(startMs) + plain);
+  }
+  if (timedLines.length === 0) return null;
+
+  let translation = null;
+  let romanization = null;
+  const langMatch = /^\s*\[language:([^\]]+)\]\s*$/im.exec(text);
+  if (langMatch && coda.codec && coda.codec.base64 && coda.codec.utf8) {
+    try {
+      const langRaw = coda.codec.utf8.decode(coda.codec.base64.decode(String(langMatch[1] || '').trim()));
+      const parsed = JSON.parse(langRaw);
+      const entries = parsed && Array.isArray(parsed.content) ? parsed.content : [];
+      const transLines = [];
+      const romaLines = [];
+      for (let e = 0; e < entries.length; e++) {
+        const entry = entries[e];
+        if (!entry || !Array.isArray(entry.lyricContent)) continue;
+        if (entry.type === 1 && transLines.length === 0) {
+          for (let idx = 0; idx < entry.lyricContent.length && idx < timedLines.length; idx++) {
+            const row = entry.lyricContent[idx];
+            const joined = Array.isArray(row) ? row.map((s) => String(s == null ? '' : s)).join('').trim() : '';
+            const cleaned = joined === '//' ? '' : decodeLyricEntities(joined).trim();
+            if (cleaned) transLines.push(formatLrcTimestamp(timedLines[idx]) + cleaned);
+          }
+        } else if (entry.type === 0 && romaLines.length === 0) {
+          for (let idx = 0; idx < entry.lyricContent.length && idx < timedLines.length; idx++) {
+            const row = entry.lyricContent[idx];
+            const parts = Array.isArray(row)
+              ? row.map((s) => decodeLyricEntities(String(s == null ? '' : s)).trim()).filter(Boolean)
+              : [];
+            const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+            if (joined && joined !== '//') romaLines.push(formatLrcTimestamp(timedLines[idx]) + joined);
+          }
+        }
+      }
+      if (transLines.length > 0) translation = transLines.join('\n');
+      if (romaLines.length > 0) romanization = romaLines.join('\n');
+    } catch (_e) {}
+  }
+
+  return {
+    main: { format: 'krc', text },
+    lrc: plainLines.join('\n') || text,
+    translation,
+    romanization,
+    provider: '酷狗音乐',
+  };
+}
 
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
@@ -1279,13 +1379,27 @@ function activate(coda) {
           const sData = await sRes.json();
           const cand = sData && Array.isArray(sData.candidates) ? sData.candidates[0] : null;
           if (!cand || !cand.id || !cand.accesskey) return null;
-          const dRes = await coda.net.fetch('http://lyrics.kugou.com/download?ver=1&client=pc&id=' + encodeURIComponent(cand.id) + '&accesskey=' + encodeURIComponent(cand.accesskey) + '&fmt=lrc&charset=utf8', {
+          const baseDl = 'http://lyrics.kugou.com/download?ver=1&client=pc&id=' + encodeURIComponent(cand.id) + '&accesskey=' + encodeURIComponent(cand.accesskey);
+          if (coda.codec && coda.codec.zlib && typeof coda.codec.zlib.inflate === 'function') {
+            try {
+              const kRes = await coda.net.fetch(baseDl + '&fmt=krc&charset=utf8', {
+                cookies: false, headers: { 'User-Agent': UA }, timeout: 7000,
+              });
+              const kData = await kRes.json();
+              if (kData && kData.content) {
+                const krcText = decodeKrcBase64(coda, kData.content);
+                const parsed = krcText ? parseKrcPayload(coda, krcText) : null;
+                if (parsed) return parsed;
+              }
+            } catch (_e) {}
+          }
+          const dRes = await coda.net.fetch(baseDl + '&fmt=lrc&charset=utf8', {
             cookies: false, headers: { 'User-Agent': UA }, timeout: 7000,
           });
           const dData = await dRes.json();
           if (!dData || !dData.content) return null;
-          const lrc = coda.codec.utf8.decode(coda.codec.base64.decode(String(dData.content).trim()));
-          return lrc.trim() ? { lrc, provider: '酷狗音乐' } : null;
+          const lrc = coda.codec.utf8.decode(coda.codec.base64.decode(String(dData.content).trim())).replace(/^\uFEFF/, '');
+          return lrc.trim() ? { lrc, translation: null, provider: '酷狗音乐' } : null;
         },
       },
       'auth@1': {
