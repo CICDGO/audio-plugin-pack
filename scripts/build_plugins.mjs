@@ -15,6 +15,135 @@ const PACKAGES_DIR = path.join(DIST_DIR, 'packages');
 const ICONS_DIR = path.join(DIST_DIR, 'icons');
 export const LOCAL_APPLE_DRM_ORIGIN = 'http://127.0.0.1:47900';
 
+// 通用平台目标表：同时提供 <os>-<arch> 目标键（docs/plugin-native-host-spec.md）与
+// Rust 目标三元组（Coda-Omni/docs/PLUGIN_PROTOCOL.md §5 nativeAddons）。
+export const NATIVE_TARGET_SPECS = {
+  'windows-x86_64': {
+    triple: 'x86_64-pc-windows-msvc',
+    libName: 'itunes_core.dll',
+    sourceNames: ['itunes_core.dll', 'coda_apple_core.dll'],
+    altSubdirs: ['windows-x86_64', 'win-x64', 'x86_64-pc-windows-msvc', ''],
+  },
+  'android-arm64-v8a': {
+    triple: 'aarch64-linux-android',
+    libName: 'libitunes_core.so',
+    sourceNames: ['libitunes_core.so', 'libcoda_apple_core.so'],
+    altSubdirs: ['android-arm64-v8a', 'arm64-v8a', 'jniLibs/arm64-v8a', 'aarch64-linux-android'],
+  },
+  'android-armeabi-v7a': {
+    triple: 'armv7-linux-androideabi',
+    libName: 'libitunes_core.so',
+    sourceNames: ['libitunes_core.so', 'libcoda_apple_core.so'],
+    altSubdirs: ['android-armeabi-v7a', 'armeabi-v7a', 'jniLibs/armeabi-v7a', 'armv7-linux-androideabi'],
+  },
+  'android-x86_64': {
+    triple: 'x86_64-linux-android',
+    libName: 'libitunes_core.so',
+    sourceNames: ['libitunes_core.so', 'libcoda_apple_core.so'],
+    altSubdirs: ['android-x86_64', 'x86_64', 'jniLibs/x86_64', 'x86_64-linux-android'],
+  },
+};
+
+/** 扫描指定原生构建目录，收集已存在的目标平台动态库文件路径与字节内容。 */
+export function collectNativeTargets(nativeDir) {
+  if (!nativeDir || !fs.existsSync(nativeDir)) return {};
+  const found = {};
+  for (const [targetKey, spec] of Object.entries(NATIVE_TARGET_SPECS)) {
+    for (const sub of spec.altSubdirs) {
+      let matchedPath = '';
+      for (const name of spec.sourceNames) {
+        const candidate = sub ? path.join(nativeDir, sub, name) : path.join(nativeDir, name);
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          matchedPath = candidate;
+          break;
+        }
+      }
+      if (matchedPath) {
+        found[targetKey] = {
+          targetKey,
+          triple: spec.triple,
+          libName: spec.libName,
+          relPath: `native/${targetKey}/${spec.libName}`,
+          sourcePath: matchedPath,
+          data: fs.readFileSync(matchedPath),
+        };
+        break;
+      }
+    }
+  }
+  return found;
+}
+
+/** 为指定插件文件集注入单平台或多平台原生动态库，并写入 SHA-256 清单字段。 */
+export function attachNativeBinaries(baseFiles, targets, moduleId = 'core') {
+  const files = baseFiles.map((f) => ({ name: f.name, data: Buffer.from(f.data) }));
+  const meta = files.find((f) => f.name === 'plugin.json');
+  if (!meta) throw new Error('缺少 plugin.json');
+  const manifest = JSON.parse(meta.data.toString('utf8'));
+  const perms = Array.isArray(manifest.permissions) ? [...manifest.permissions] : [];
+  for (const perm of ['native', 'native-addon']) {
+    if (!perms.includes(perm)) perms.push(perm);
+  }
+  manifest.permissions = perms;
+
+  const nativeTargets = {};
+  const nativeAddons = {};
+  for (const target of Object.values(targets)) {
+    const sha256 = crypto.createHash('sha256').update(target.data).digest('hex');
+    nativeTargets[target.targetKey] = { path: target.relPath, sha256 };
+    nativeAddons[target.triple] = { path: target.relPath, sha256 };
+    files.push({ name: target.relPath, data: Buffer.from(target.data) });
+  }
+  manifest.native = {
+    abi: 1,
+    modules: {
+      [moduleId]: {
+        targets: nativeTargets,
+      },
+    },
+  };
+  manifest.nativeAddons = nativeAddons;
+  meta.data = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+  files.sort((a, b) => a.name.localeCompare(b.name));
+  return { files, manifest };
+}
+
+/** 按目标平台逐一构建自包含 .codaplugin 变体包，返回 catalog.json variants 索引。 */
+export function buildNativePluginVariants(pluginId, baseFiles, targets, options = {}) {
+  const entries = Object.values(targets || {});
+  if (entries.length === 0) return {};
+  const outDir = options.variantsOutDir || path.join(DIST_DIR, 'variants');
+  const variantsBaseUrl = String(options.variantsBaseUrl || '').trim().replace(/\/+$/, '');
+  const baseUrl = String(options.baseUrl || '').trim().replace(/\/+$/, '');
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const variants = {};
+  for (const target of entries) {
+    const { files } = attachNativeBinaries(baseFiles, { [target.targetKey]: target }, options.moduleId || 'core');
+    const zipBuf = buildZipBuffer(files);
+    const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
+    const pkgName = `${pluginId}-${target.targetKey}.codaplugin`;
+    const outPath = path.join(outDir, pkgName);
+    fs.writeFileSync(outPath, zipBuf);
+
+    let url;
+    if (variantsBaseUrl) {
+      url = `${variantsBaseUrl}/${pkgName}`;
+    } else if (baseUrl) {
+      url = `${baseUrl}/variants/${pkgName}`;
+    } else {
+      url = `variants/${pkgName}`;
+    }
+    variants[target.targetKey] = {
+      targetTriple: target.triple,
+      url,
+      sha256,
+      sizeBytes: zipBuf.length,
+    };
+  }
+  return variants;
+}
+
 export function appleDrmOrigin(raw = process.env.APPLE_DRM_ORIGIN) {
   if (!raw) return '';
   const url = new URL(raw);
@@ -37,7 +166,7 @@ export function bundleMusicPlugin(main, catalog) {
   return Buffer.concat([catalog, Buffer.from('\n'), main]);
 }
 
-export function configureMusicPlugin(files, drmOrigin) {
+export function configureMusicPlugin(files, drmOrigin, options = {}) {
   if (drmOrigin === undefined) {
     const configured = process.env.APPLE_DRM_ORIGIN || process.env.PUBLIC_BASE_URL || '';
     if (configured) {
@@ -47,7 +176,7 @@ export function configureMusicPlugin(files, drmOrigin) {
         drmOrigin = '';
       }
     } else {
-      drmOrigin = LOCAL_APPLE_DRM_ORIGIN;
+      drmOrigin = '';
     }
   }
   const main = files.find((file) => file.name === 'main.js');
@@ -64,13 +193,16 @@ export function configureMusicPlugin(files, drmOrigin) {
   }
   main.data = Buffer.from(source);
   const drmEnabled = Boolean(drmOrigin);
+  // 默认静态包面向 Windows bridge-rs / Android 通用 coda.native + coda.media 契约，不要求本机运行 Node.js Hub；
+  // 仅在显式传 { nativeHost: false } 且未配置外部 Hub 时才移除静态 VIP 音质声明。
+  const nativeHostEnabled = options.nativeHost !== false;
+  const vipEnabled = Boolean(drmEnabled || nativeHostEnabled);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    // 本机 Hub 统一调度：AAC 256K 走现有会员 AAC worker；ALAC 是原生 Rust
-    // Store/FairPlay 的高端预留档，必须等 Hub 运行态实测通过才开放动态选项。
-    // 插件不含凭据；静态清单不宣称未验证的 ALAC 已可播放。
+    // AAC 256K 优先由插件包自带纯 Rust 核心经通用 coda.native + coda.media 承担，零 Node.js；
+    // ALAC 无损因 Apple 端阻断新设备 Store 注册暂不可用，静态清单明确标为不可选并提供通用 reason。
     const vipIds = ['alac', 'aac-256'];
-    if (drmEnabled) {
+    if (vipEnabled) {
       for (const item of profile.qualities) {
         if (item && vipIds.includes(item.id)) {
           const isAlac = item.id === 'alac';
@@ -79,9 +211,12 @@ export function configureMusicPlugin(files, drmOrigin) {
           if (isAlac) {
             item.label = '无损 ALAC 整曲（暂不可用）';
             item.badge = '暂停';
+            item.reason = 'ALAC 无损暂不可用，请改用会员整曲 AAC 256K';
             item.detail = 'ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K';
           } else {
-            item.detail = '使用当前 Apple Music 订阅账号，通过本机纯本地 FairPlay 核心解码为完整 AAC 256K M4A（支持 Windows Hub 与 Android 独立原生核心）';
+            item.detail = drmEnabled
+              ? '使用当前 Apple Music 订阅账号，通过本地纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（支持插件原生核心与已配置 Hub）'
+              : '使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A（零 Node.js）';
           }
         }
       }
@@ -89,12 +224,10 @@ export function configureMusicPlugin(files, drmOrigin) {
       profile.qualities = profile.qualities.filter((item) => !item || !vipIds.includes(item.id));
     }
     const available = profile.qualities.filter((item) => item && item.available !== false);
-    // ALAC 是可选的高端原生档位，不把“已编出二进制”当成“已验证可播放”；
-    // 默认质量保持在外部已验证的 AAC 256K，避免未实测能力成为默认播放路径。
-    profile.defaultQuality = drmEnabled ? 'aac-256' : 'higher';
-    profile.supportsQualitySwitch = Boolean(drmEnabled && available.length > 1);
+    profile.defaultQuality = vipEnabled ? 'aac-256' : 'higher';
+    profile.supportsQualitySwitch = Boolean(vipEnabled && available.length > 1);
   }
-  if (!drmEnabled) {
+  if (!vipEnabled) {
     manifest.description = 'Apple Music 官方试听预览、资料库、歌词与评论；未启用本机会员整曲解码。';
     if (Array.isArray(manifest.authBadges)) {
       manifest.authBadges = manifest.authBadges.filter((badge) => !/会员|整曲/.test(String(badge)));
@@ -256,17 +389,38 @@ function resolveText(raw, fallback = '') {
   return fallback;
 }
 
-function parseBaseUrlArg() {
-  const idx = process.argv.indexOf('--base-url');
+function parseCliArg(flag) {
+  const idx = process.argv.indexOf(flag);
   if (idx >= 0 && process.argv[idx + 1]) {
-    return process.argv[idx + 1].trim().replace(/\/+$/, '');
+    return process.argv[idx + 1].trim();
   }
+  return '';
+}
+
+function parseBaseUrlArg() {
+  const cli = parseCliArg('--base-url');
+  if (cli) return cli.replace(/\/+$/, '');
   return (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
 }
 
 export function buildAllPlugins(baseUrlOverride = '', options = {}) {
   const baseUrl = (baseUrlOverride || parseBaseUrlArg()).replace(/\/+$/, '');
   const env = options.env || process.env;
+  const distDir = options.distDir || DIST_DIR;
+  const packagesDir = path.join(distDir, 'packages');
+  const iconsDir = path.join(distDir, 'icons');
+  const nativeDir = options.nativeDir !== undefined
+    ? options.nativeDir
+    : (parseCliArg('--native-dir') || env.CODA_NATIVE_DIR || '');
+  const variantsOutDir = options.variantsOutDir !== undefined
+    ? options.variantsOutDir
+    : (parseCliArg('--variants-out-dir') || env.CODA_VARIANTS_OUT_DIR || path.join(distDir, 'variants'));
+  const variantsBaseUrl = (
+    options.variantsBaseUrl !== undefined
+      ? options.variantsBaseUrl
+      : (parseCliArg('--variants-base-url') || env.CODA_VARIANTS_BASE_URL || '')
+  ).trim().replace(/\/+$/, '');
+  const nativeTargets = nativeDir ? collectNativeTargets(nativeDir) : {};
   let drmOrigin = '';
   let explicitDrmOrigin = false;
   if (options.appleDrmOrigin !== undefined) {
@@ -282,8 +436,8 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
       drmOrigin = '';
     }
   }
-  fs.mkdirSync(PACKAGES_DIR, { recursive: true });
-  fs.mkdirSync(ICONS_DIR, { recursive: true });
+  fs.mkdirSync(packagesDir, { recursive: true });
+  fs.mkdirSync(iconsDir, { recursive: true });
 
   const dirs = fs
     .readdirSync(PLUGINS_DIR, { withFileTypes: true })
@@ -301,14 +455,23 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     let manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const id = String(manifest.id || folder);
     const files = walkFiles(pluginDir);
+    let variants = null;
     if (id === 'itunes') {
       const main = files.find((file) => file.name === 'main.js');
       const catalogIndex = files.findIndex((file) => file.name === 'catalog.js');
       if (catalogIndex < 0) throw new Error('缺少曲目目录模块');
       main.data = bundleMusicPlugin(main.data, files.splice(catalogIndex, 1)[0].data);
-      // Apple 会员整曲默认写入本机回环 Hub 地址，不依赖公网在线解码服务；
-      // 显式传入空字符串才禁用，便于构建冒烟测试。
-      configureMusicPlugin(files, explicitDrmOrigin ? drmOrigin : (drmOrigin || LOCAL_APPLE_DRM_ORIGIN));
+      // 默认不写入本机 Node.js Hub 地址（127.0.0.1:47900），双端优先走通用 coda.native + coda.media
+      // 加载插件自带原生核心；仅当显式配置 APPLE_DRM_ORIGIN / PUBLIC_BASE_URL 时才启用外部 Hub 回退。
+      configureMusicPlugin(files, drmOrigin, { nativeHost: !explicitDrmOrigin || Boolean(drmOrigin) });
+      if (Object.keys(nativeTargets).length > 0) {
+        variants = buildNativePluginVariants(id, files, nativeTargets, {
+          variantsOutDir,
+          variantsBaseUrl,
+          baseUrl,
+          moduleId: 'core',
+        });
+      }
     }
     if (id === 'qishui') {
       configureQishuiPlugin(files, drmOrigin);
@@ -321,12 +484,12 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     const sha256 = crypto.createHash('sha256').update(zipBuf).digest('hex');
 
     const pkgName = `${id}.codaplugin`;
-    fs.writeFileSync(path.join(PACKAGES_DIR, pkgName), zipBuf);
+    fs.writeFileSync(path.join(packagesDir, pkgName), zipBuf);
 
     const iconSrc = path.join(pluginDir, 'assets', 'icon.png');
     const hasIcon = fs.existsSync(iconSrc);
     if (hasIcon) {
-      fs.copyFileSync(iconSrc, path.join(ICONS_DIR, `${id}.png`));
+      fs.copyFileSync(iconSrc, path.join(iconsDir, `${id}.png`));
     }
 
     const firstSource = Array.isArray(manifest.sources) ? manifest.sources[0] : {};
@@ -334,7 +497,7 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     const relPkgUrl = `packages/${pkgName}`;
     const relIconUrl = hasIcon ? `icons/${id}.png` : '';
 
-    catalogItems.push({
+    const item = {
       id,
       sourceId: String(firstSource?.id || id),
       name: resolveText(manifest.name, id),
@@ -354,7 +517,11 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
       url: baseUrl ? `${baseUrl}/${relPkgUrl}` : relPkgUrl,
       sha256,
       sizeBytes: zipBuf.length,
-    });
+    };
+    if (variants && Object.keys(variants).length > 0) {
+      item.variants = variants;
+    }
+    catalogItems.push(item);
   }
 
   catalogItems.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
@@ -366,8 +533,8 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     plugins: catalogItems,
   };
 
-  fs.writeFileSync(path.join(DIST_DIR, 'catalog.json'), JSON.stringify(catalog, null, 2) + '\n', 'utf8');
-  fs.writeFileSync(path.join(DIST_DIR, 'index.html'), renderLandingHtml(catalog), 'utf8');
+  fs.writeFileSync(path.join(distDir, 'catalog.json'), JSON.stringify(catalog, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(path.join(distDir, 'index.html'), renderLandingHtml(catalog), 'utf8');
   return catalog;
 }
 

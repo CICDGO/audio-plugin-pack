@@ -1,15 +1,18 @@
 // Apple Music 会员整曲链路离线校验：构建注入、插件调用、Hub 异步解码、Range 与错误映射。
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import zlib from 'node:zlib';
 import {
   LOCAL_APPLE_DRM_ORIGIN,
   appleDrmOrigin,
+  buildAllPlugins,
   bundleMusicPlugin,
   configureMusicPlugin,
 } from './build_plugins.mjs';
@@ -123,7 +126,7 @@ async function testPlugin() {
   const vipTier = profile.qualities.find((item) => item.id === 'aac-256');
   assert.equal(vipTier.available, true);
   assert.equal(vipTier.selectable, true);
-  assert.match(vipTier.detail, /本机.*解码/);
+  assert.match(vipTier.detail, /本地.*解码/);
   assert.doesNotMatch(vipTier.detail, /wrapper/i);
   const alacTier = profile.qualities.find((item) => item.id === 'alac');
   assert.ok(alacTier);
@@ -140,6 +143,9 @@ async function testPlugin() {
   let lastHubBody = null;
   const runtime = plugin(files[0].data, async (url, opts) => {
     if (url === drmOrigin + '/api/itunes/drm/status') {
+      if (nativeGateway === 'offline') {
+        throw new Error('ECONNREFUSED');
+      }
       return response(200, {
         alacPaused: nativeGateway === 'paused',
         alacPausedReason: nativeGateway === 'paused' ? 'ALAC 无损暂不可用，请使用会员 AAC 256K' : '',
@@ -230,53 +236,130 @@ async function testPlugin() {
   assert.match(alacAttempt.message, /暂不可用/);
   assert.equal(hubCalls, 2);
 
-  // Android / 进程内原生宿主（coda.apple.resolvePlayback）：不走任何 HTTP Hub，直接解析 AAC 256K。
+  // 通用宿主原语模式 1（coda.native.call + coda.media.publishLocalFile）：不走任何 HTTP Hub，也不依赖平台专有 coda.apple。
   let nativeHostCalls = 0;
   let nativeHostMode = 'ok';
-  const androidRuntime = plugin(
+  const genericCallRuntime = plugin(
     files[0].data,
-    async () => assert.fail('进程内 coda.apple 宿主解析 AAC/ALAC 时不得访问 HTTP Hub'),
+    async () => assert.fail('通用 coda.native 宿主解析 AAC/ALAC 时不得访问 HTTP Hub'),
     {
-      apple: {
-        isAvailable(q) {
-          return q === 'aac-256';
+      native: {
+        isAvailable(moduleId) {
+          assert.equal(moduleId, 'core');
+          return true;
         },
-        async resolvePlayback(req) {
+        async call(moduleId, op, req, opts) {
           nativeHostCalls += 1;
+          assert.equal(moduleId, 'core');
+          assert.equal(op, 'resolve_web_aac');
           assert.equal(req.trackId, '1440857781');
-          assert.equal(req.quality, 'aac-256');
           assert.equal(req.mediaUserToken, rawToken(vipToken));
+          assert.equal(req.returnBase64, false);
+          assert.equal(opts.timeoutMs, 45000);
           if (nativeHostMode === 'vip_err') {
             return { ok: false, code: 'vip_required', message: '当前账号无有效订阅' };
           }
           return {
-            url: 'file:///data/user/0/dev.codaomni/cache/apple/1440857781.m4a',
+            ok: true,
+            relativePath: 'aac-1440857781-deadbeef.m4a',
+            mimeType: 'audio/mp4',
+            ext: 'm4a',
             quality: 'aac-256',
+          };
+        },
+      },
+      media: {
+        publishLocalFile(relPath, opts) {
+          assert.equal(relPath, 'aac-1440857781-deadbeef.m4a');
+          assert.equal(opts.mimeType, 'audio/mp4');
+          return {
+            url: 'file:///data/user/0/dev.codaomni/cache/plugin-media/itunes/aac-1440857781-deadbeef.m4a',
+            mimeType: 'audio/mp4',
+            expiresAt: Date.now() + 60000,
           };
         },
       },
     },
   );
-  androidRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
-  const androidQualities = await androidRuntime.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(androidQualities.defaultQuality, 'aac-256');
-  assert.equal(androidQualities.qualities.some((q) => q.id === 'alac'), false);
-  const androidAudio = await androidRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
-  assert.equal(androidAudio.isTrial, false);
-  assert.equal(androidAudio.quality, 'aac-256');
-  assert.match(androidAudio.url, /^file:\/\//);
+  genericCallRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
+  const genericQualities = await genericCallRuntime.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(genericQualities.defaultQuality, 'aac-256');
+  assert.equal(genericQualities.qualities.some((q) => q.id === 'alac'), false);
+  const genericAudio = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(genericAudio.isTrial, false);
+  assert.equal(genericAudio.quality, 'aac-256');
+  assert.equal(genericAudio.mimeType, 'audio/mp4');
+  assert.match(genericAudio.url, /^file:\/\//);
   assert.equal(nativeHostCalls, 1);
-  // Android 宿主下显式请求 ALAC 直接返回暂不可用，不访问 127.0.0.1 Hub。
-  const androidAlac = await androidRuntime.caps['playback.audio@1'].getAudioSource(song, 'alac');
-  assert.equal(androidAlac.unavailable, true);
-  assert.equal(androidAlac.reason, 'quality_unsupported');
-  assert.match(androidAlac.message, /暂不可用/);
-  // Android 宿主直接透传 Rust/JNI `{ ok: false, code, message }` 错误结构。
+  // 通用原生宿主下显式请求 ALAC 直接返回暂不可用，不访问 127.0.0.1 Hub。
+  const genericAlac = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'alac');
+  assert.equal(genericAlac.unavailable, true);
+  assert.equal(genericAlac.reason, 'quality_unsupported');
+  assert.match(genericAlac.message, /暂不可用/);
+  // 通用原生宿主直接透传 `{ ok: false, code, message }` 错误结构。
   nativeHostMode = 'vip_err';
-  const androidVipErr = await androidRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
-  assert.equal(androidVipErr.unavailable, true);
-  assert.equal(androidVipErr.reason, 'vip_required');
+  const genericVipErr = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(genericVipErr.unavailable, true);
+  assert.equal(genericVipErr.reason, 'vip_required');
   assert.equal(nativeHostCalls, 2);
+
+  // 通用宿主原语模式 2（Coda-Omni 9ce66134 实装的 coda.media Blob 分块通道 + PLUGIN_PROTOCOL §5 coda.native.invoke）：
+  const blobChunks = [];
+  let blobFinished = false;
+  const blobRuntime = plugin(
+    files[0].data,
+    async () => assert.fail('coda.native.invoke + coda.media Blob 通道不得访问 HTTP Hub'),
+    {
+      native: {
+        async info() {
+          return { name: 'itunes-core', abiVersion: 1, methods: ['resolve_web_aac'] };
+        },
+        async invoke(method, req) {
+          assert.equal(method, 'resolve_web_aac');
+          assert.equal(req.trackId, '1440857781');
+          assert.equal(req.returnBase64, true);
+          return {
+            ok: {
+              ok: true,
+              audioBase64: Buffer.from('FAKE_M4A_AAC_STREAM_BYTES').toString('base64'),
+              mimeType: 'audio/mp4',
+              ext: 'm4a',
+              quality: 'aac-256',
+            },
+          };
+        },
+      },
+      media: {
+        createAudioBlob(opts) {
+          assert.equal(opts.mimeType, 'audio/mp4');
+          assert.equal(opts.ext, 'm4a');
+          return 'blob-handle-1';
+        },
+        appendAudioChunk(handle, chunk) {
+          assert.equal(handle, 'blob-handle-1');
+          assert.equal(typeof chunk.base64, 'string');
+          blobChunks.push(Buffer.from(chunk.base64, 'base64'));
+        },
+        finishAudioBlob(handle) {
+          assert.equal(handle, 'blob-handle-1');
+          blobFinished = true;
+          return { url: 'coda-blob://abc123def456', mimeType: 'audio/mp4', size: 25 };
+        },
+        discardAudioBlob() {
+          assert.fail('正常写入流程不得调用 discardAudioBlob');
+        },
+      },
+    },
+  );
+  blobRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
+  const blobQualities = await blobRuntime.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(blobQualities.defaultQuality, 'aac-256');
+  const blobAudio = await blobRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(blobFinished, true);
+  assert.equal(Buffer.concat(blobChunks).toString('utf8'), 'FAKE_M4A_AAC_STREAM_BYTES');
+  assert.equal(blobAudio.url, 'coda-blob://abc123def456');
+  assert.equal(blobAudio.isTrial, false);
+  assert.equal(blobAudio.quality, 'aac-256');
 
   // Hub 实验性开启 ALAC 但尚未登录 Store 账号：不把 ALAC 列为可播放档位；
   // 显式请求 alac 如实返回 login_required。
@@ -313,15 +396,138 @@ async function testPlugin() {
   hubMode = 'bad';
   assert.equal((await playback.getAudioSource(song, 'aac-256')).reason, 'network_error');
 
+  // 配置了外部 Hub 但服务未运行/不可达时，getTrackQualities 不得误报 aac-256 可用。
+  nativeGateway = 'offline';
+  const offlineHubQualities = await playback.getTrackQualities(song);
+  assert.equal(offlineHubQualities.defaultQuality, 'higher');
+  assert.deepEqual(Array.from(offlineHubQualities.qualities, (item) => item.id), ['higher']);
+  nativeGateway = 'paused';
+
   const privateSong = { id: 'i.private', data: { previewUrl: '' } };
   const privateQualities = await playback.getTrackQualities(privateSong);
   assert.deepEqual(Array.from(privateQualities.qualities, (item) => item.id), ['higher']);
   assert.equal((await playback.getAudioSource(privateSong, 'aac-256')).reason, 'quality_unsupported');
   assert.equal(runtime.fetchCalls > 0, true);
 
+  // 默认静态 CDN 构建（无外部 Node.js Hub）：不写入 127.0.0.1:47900，不添加 127.0.0.1 白名单，
+  // 静态清单保留 aac-256 供 Windows bridge-rs / Android 进程内 coda.apple 使用；
+  // 若宿主暂未挂载 coda.apple，则零网络探测并安全回退试听预览（quality_unsupported）。
+  const zeroNodeFiles = baseFiles.map((file) => ({ ...file, data: Buffer.from(file.data) }));
+  zeroNodeFiles[0].data = bundleMusicPlugin(zeroNodeFiles[0].data, read('plugins/itunes/catalog.js'));
+  configureMusicPlugin(zeroNodeFiles, '');
+  const zeroNodeManifest = JSON.parse(zeroNodeFiles[1].data);
+  assert.equal(zeroNodeManifest.hosts.includes('127.0.0.1'), false);
+  assert.ok(zeroNodeFiles[0].data.toString('utf8').includes("const DRM_SERVICE_ORIGIN = '';"));
+  assert.equal(zeroNodeManifest.sources[0].profile.defaultQuality, 'aac-256');
+  assert.equal(zeroNodeManifest.sources[0].profile.supportsQualitySwitch, true);
+  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256').available, true);
+  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'alac').available, false);
+  const zeroNodeNoHost = plugin(zeroNodeFiles[0].data, async () => assert.fail('默认无 Hub 包不得请求任何外部 Hub'));
+  const zeroNodeNoHostQualities = await zeroNodeNoHost.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(zeroNodeNoHostQualities.defaultQuality, 'higher');
+  assert.deepEqual(Array.from(zeroNodeNoHostQualities.qualities, (item) => item.id), ['higher']);
+  assert.equal((await zeroNodeNoHost.caps['playback.audio@1'].getAudioSource(song, 'aac-256')).reason, 'quality_unsupported');
+  assert.equal((await zeroNodeNoHost.caps['playback.audio@1'].getAudioSource(song)).isTrial, true);
+  const zeroNodeWithHost = plugin(
+    zeroNodeFiles[0].data,
+    async () => assert.fail('通用 coda.native 宿主解析时不得请求任何 HTTP Hub'),
+    {
+      native: {
+        isAvailable: (m) => m === 'core',
+        async call(moduleId, op, req) {
+          assert.equal(moduleId, 'core');
+          assert.equal(op, 'resolve_web_aac');
+          assert.equal(req.trackId, '1440857781');
+          return { ok: true, relativePath: 'aac-1440857781.m4a', mimeType: 'audio/mp4', quality: 'aac-256' };
+        },
+      },
+      media: {
+        publishLocalFile: (rel) => ({ url: 'file:///cache/apple/' + rel, mimeType: 'audio/mp4' }),
+      },
+    },
+  );
+  zeroNodeWithHost.caps['auth@1'].restoreSession({ cookie: vipToken });
+  const zeroNodeNativeQualities = await zeroNodeWithHost.caps['playback.audio@1'].getTrackQualities(song);
+  assert.equal(zeroNodeNativeQualities.defaultQuality, 'aac-256');
+  assert.deepEqual(Array.from(zeroNodeNativeQualities.qualities, (item) => item.id), ['aac-256', 'higher']);
+  const zeroNodeNativeAudio = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
+  assert.equal(zeroNodeNativeAudio.isTrial, false);
+  assert.equal(zeroNodeNativeAudio.quality, 'aac-256');
+  assert.match(zeroNodeNativeAudio.url, /^file:\/\//);
+
+  // 分平台原生动态库 .codaplugin 打包与 catalog.json variants 契约校验。
+  const variantTmp = mkdtempSync(join(tmpdir(), 'coda-native-variants-'));
+  try {
+    const fakeNativeDir = join(variantTmp, 'native-bin');
+    const fakeDistDir = join(variantTmp, 'dist');
+    const fakeWinBin = Buffer.from('MZ-FAKE-WINDOWS-DLL-BINARY');
+    const fakeArm64Bin = Buffer.from('\x7fELF-FAKE-ANDROID-ARM64-SO');
+    mkdirSync(join(fakeNativeDir, 'windows-x86_64'), { recursive: true });
+    mkdirSync(join(fakeNativeDir, 'jniLibs', 'arm64-v8a'), { recursive: true });
+    writeFileSync(join(fakeNativeDir, 'windows-x86_64', 'coda_apple_core.dll'), fakeWinBin);
+    writeFileSync(join(fakeNativeDir, 'jniLibs', 'arm64-v8a', 'libcoda_apple_core.so'), fakeArm64Bin);
+
+    const builtCatalog = buildAllPlugins('', {
+      distDir: fakeDistDir,
+      nativeDir: fakeNativeDir,
+      variantsBaseUrl: 'https://github.com/CICDGO/audio-plugin-pack/releases/download/itunes-v1.4.0',
+      env: {},
+    });
+    const itunesEntry = builtCatalog.plugins.find((p) => p.id === 'itunes');
+    assert.ok(itunesEntry && itunesEntry.variants);
+    assert.equal(itunesEntry.variants['windows-x86_64'].targetTriple, 'x86_64-pc-windows-msvc');
+    assert.equal(
+      itunesEntry.variants['windows-x86_64'].url,
+      'https://github.com/CICDGO/audio-plugin-pack/releases/download/itunes-v1.4.0/itunes-windows-x86_64.codaplugin',
+    );
+    assert.equal(itunesEntry.variants['android-arm64-v8a'].targetTriple, 'aarch64-linux-android');
+
+    const readZipEntryFromBuf = (zip, wanted) => {
+      let off = 0;
+      while (off + 30 <= zip.length && zip.readUInt32LE(off) === 0x04034b50) {
+        const method = zip.readUInt16LE(off + 8);
+        const compSize = zip.readUInt32LE(off + 18);
+        const nameLen = zip.readUInt16LE(off + 26);
+        const extraLen = zip.readUInt16LE(off + 28);
+        const name = zip.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+        const start = off + 30 + nameLen + extraLen;
+        if (name === wanted) {
+          const slice = zip.subarray(start, start + compSize);
+          return method === 0 ? slice : zlib.inflateRawSync(slice);
+        }
+        off = start + compSize;
+      }
+      return null;
+    };
+
+    const winZip = readFileSync(join(fakeDistDir, 'variants', 'itunes-windows-x86_64.codaplugin'));
+    assert.equal(crypto.createHash('sha256').update(winZip).digest('hex'), itunesEntry.variants['windows-x86_64'].sha256);
+    const winMeta = JSON.parse(readZipEntryFromBuf(winZip, 'plugin.json').toString('utf8'));
+    assert.ok(winMeta.permissions.includes('native'));
+    assert.ok(winMeta.permissions.includes('native-addon'));
+    assert.equal(winMeta.hosts.includes('127.0.0.1'), false);
+    assert.equal(winMeta.native.abi, 1);
+    assert.equal(winMeta.native.modules.core.targets['windows-x86_64'].path, 'native/windows-x86_64/itunes_core.dll');
+    assert.equal(winMeta.nativeAddons['x86_64-pc-windows-msvc'].path, 'native/windows-x86_64/itunes_core.dll');
+    const winExtracted = readZipEntryFromBuf(winZip, 'native/windows-x86_64/itunes_core.dll');
+    assert.deepEqual(winExtracted, fakeWinBin);
+    assert.equal(
+      crypto.createHash('sha256').update(winExtracted).digest('hex'),
+      winMeta.native.modules.core.targets['windows-x86_64'].sha256,
+    );
+
+    const armZip = readFileSync(join(fakeDistDir, 'variants', 'itunes-android-arm64-v8a.codaplugin'));
+    const armMeta = JSON.parse(readZipEntryFromBuf(armZip, 'plugin.json').toString('utf8'));
+    assert.equal(armMeta.native.modules.core.targets['android-arm64-v8a'].path, 'native/android-arm64-v8a/libitunes_core.so');
+    assert.equal(armMeta.nativeAddons['aarch64-linux-android'].path, 'native/android-arm64-v8a/libitunes_core.so');
+    assert.deepEqual(readZipEntryFromBuf(armZip, 'native/android-arm64-v8a/libitunes_core.so'), fakeArm64Bin);
+  } finally {
+    rmSync(variantTmp, { recursive: true, force: true });
+  }
+
   const disabledFiles = baseFiles.map((file) => ({ ...file, data: Buffer.from(file.data) }));
   disabledFiles[0].data = bundleMusicPlugin(disabledFiles[0].data, read('plugins/itunes/catalog.js'));
-  configureMusicPlugin(disabledFiles, '');
+  configureMusicPlugin(disabledFiles, '', { nativeHost: false });
   const disabledManifest = JSON.parse(disabledFiles[1].data);
   assert.equal(disabledManifest.sources[0].profile.defaultQuality, 'higher');
   assert.equal(disabledManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256'), undefined);
@@ -343,6 +549,8 @@ async function testPlugin() {
   ].join('.');
   const webToken = vipToken.slice('media-user-token='.length);
   let sawWebAccount = false;
+  let sawSubscriptionCheck = false;
+  let subscriptionMode = 'active';
   const webRuntime = plugin(files[0].data, async (url, opts) => {
     if (url === drmOrigin + '/api/itunes/drm/resolve') {
       return response(200, { url: drmOrigin + '/api/itunes/drm/stream/abcdefghijklmnopqrstuvwxyz012345', expiresAt: Date.now() + 60000 });
@@ -363,10 +571,54 @@ async function testPlugin() {
       assert.equal(opts.headers['Music-User-Token'], undefined);
       return response(200, { data: [{ id: 'us', attributes: { name: 'United States' } }] });
     }
+    if (url.startsWith('https://amp-api.music.apple.com/v1/me/account?meta=subscription')) {
+      sawSubscriptionCheck = true;
+      assert.equal(opts.cookies, false);
+      assert.equal(opts.headers.Authorization, 'Bearer ' + fakeDeveloperToken);
+      assert.equal(opts.headers['Media-User-Token'], webToken);
+      assert.equal(opts.headers['Music-User-Token'], undefined);
+      if (subscriptionMode === 'active') {
+        return response(200, { meta: { subscription: { active: true, storefront: 'us' } } });
+      }
+      if (subscriptionMode === 'inactive') {
+        return response(200, { meta: { subscription: { active: false, storefront: 'us' } } });
+      }
+      if (subscriptionMode === 'restricted') {
+        return response(200, { meta: { subscription: { active: true, can_play_catalog_content: false, storefront: 'us' } } });
+      }
+      return response(503, { error: 'subscription-unavailable' });
+    }
     return response(500, { error: 'unexpected-url:' + url });
   });
   assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
   assert.equal(sawWebAccount, true);
+  assert.equal(sawSubscriptionCheck, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getProfile({ cookie: vipToken }))),
+    { nickname: 'Apple Music (United States)', storefront: 'us' },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: true, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'inactive';
+  assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: false, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'restricted';
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: false, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'error';
+  assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: false, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'active';
   webRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
   assert.equal((await webRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256')).isTrial, false);
 }

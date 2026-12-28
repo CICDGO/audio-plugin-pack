@@ -702,7 +702,7 @@ pub fn decrypt_cbc2_to_m4a(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aes::cipher::BlockEncrypt;
 
@@ -724,7 +724,7 @@ mod tests {
         out
     }
 
-    fn build_synthetic_cbc2_fmp4(
+    pub(crate) fn build_synthetic_cbc2_fmp4(
         scheme: &[u8; 4],
         frma_fmt: &[u8; 4],
         key: &[u8; 16],
