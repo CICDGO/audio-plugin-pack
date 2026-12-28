@@ -13,3 +13,4 @@ aclcheck-*/
 
 # Native Rust crate build output (release binaries, deps, middleware)
 native/apple-core/target/
+dist/variants/

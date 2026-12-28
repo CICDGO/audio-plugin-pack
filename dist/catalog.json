@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798441667652,
+  "updatedAt": 1798443186409,
   "plugins": [
     {
       "id": "itunes",
@@ -10,7 +10,7 @@
       "shortName": "Apple",
       "version": "1.4.0",
       "author": "Community Contributors",
-      "description": "使用有效订阅账号通过客户端内置纯本地 FairPlay 核心解码会员 AAC 256K 整曲（ALAC 无损暂不可用，无需 Node.js），并保留官方试听预览与资料库同步。",
+      "description": "使用有效订阅账号通过插件内置纯本地 FairPlay 原生核心（coda.native + coda.media）解码会员 AAC 256K 整曲（ALAC 无损暂不可用，零 Node.js），并保留官方试听预览与资料库同步。",
       "brandColor": "#FA2D48",
       "palette": [
         "#FA2D48",
@@ -44,6 +44,7 @@
             "label": "无损 ALAC 整曲（暂不可用）",
             "detail": "ALAC 无损暂不可用：Apple 端当前阻断全新本地设备 Store 注册，待后续恢复；请使用会员整曲 AAC 256K",
             "badge": "暂停",
+            "reason": "ALAC 无损暂不可用，请改用会员整曲 AAC 256K",
             "requiresVip": true,
             "available": false,
             "selectable": false
@@ -51,7 +52,7 @@
           {
             "id": "aac-256",
             "label": "会员整曲 AAC 256K",
-            "detail": "使用当前 Apple Music 订阅账号，通过客户端内置纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（无需 Node.js 或外部服务）",
+            "detail": "使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A（零 Node.js）",
             "badge": "VIP",
             "requiresVip": true,
             "available": true,
@@ -69,6 +70,7 @@
         "playback": {
           "strictSourceOnly": true,
           "mayReturnTrial": true,
+          "resolveTimeoutMs": 45000,
           "formats": [
             "m4a",
             "aac"
@@ -109,8 +111,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "701ed6aa27a8ba5fc7c16b2f7bc8f9713251e105985cfedda66d5203f63c9806",
-      "sizeBytes": 23350
+      "sha256": "caa22a95b464429b67c0015a42409cffa4295b2e6e63bb0886cdb79b6ac850bc",
+      "sizeBytes": 24417
     },
     {
       "id": "netease",

@@ -1,7 +1,7 @@
 // Apple Music 全能力 .codaplugin 扩展：接入官方 AMP API、iTunes Search、iCloud 资料库歌单分组、AMLL 与官方 TTML 歌词。
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36';
-// 可选外部 Hub 来源；默认留空，双端优先通过宿主内置原生核心（coda.apple）零 Node.js 解码会员整曲。
+// 可选外部 Hub 来源；默认留空，双端优先通过通用宿主原语（coda.native + coda.media）加载插件自带原生核心，零 Node.js 运行。
 const DRM_SERVICE_ORIGIN = '';
 const APPLE_OFFICIAL_LOGIN_URL = 'https://music.apple.com/cn/login';
 
@@ -185,14 +185,115 @@ function activate(coda) {
     return region === 'cn' ? 'HK' : region.toUpperCase();
   }
 
-  function hasNativeAppleCore() {
-    if (!coda.apple || typeof coda.apple.resolvePlayback !== 'function') return false;
-    if (typeof coda.apple.isAvailable !== 'function') return true;
-    try {
-      return coda.apple.isAvailable('aac-256') !== false;
-    } catch (_e) {
-      return false;
+  const NATIVE_MODULE_ID = 'core';
+  const B64_CHUNK_CHARS = 699048; // 4 的倍数，约 512 KiB 解码字节
+
+  function hasMediaBlobChannel() {
+    return Boolean(
+      coda.media &&
+      ((typeof coda.media.createAudioBlob === 'function' &&
+        typeof coda.media.appendAudioChunk === 'function' &&
+        typeof coda.media.finishAudioBlob === 'function') ||
+        typeof coda.media.publishAudio === 'function'),
+    );
+  }
+
+  function hasLocalFileMediaChannel() {
+    return Boolean(coda.media && typeof coda.media.publishLocalFile === 'function');
+  }
+
+  function hasMediaChannel() {
+    return hasLocalFileMediaChannel() || hasMediaBlobChannel();
+  }
+
+  async function detectNativeCoreMode() {
+    if (!coda.native || !hasMediaChannel()) return '';
+    if (typeof coda.native.call === 'function') {
+      if (typeof coda.native.isAvailable !== 'function') return 'call';
+      try {
+        const ok = await Promise.resolve(coda.native.isAvailable(NATIVE_MODULE_ID));
+        if (ok !== false) return 'call';
+      } catch (_e) {}
     }
+    if (typeof coda.native.invoke === 'function') {
+      if (typeof coda.native.info !== 'function') return 'invoke';
+      try {
+        const info = await Promise.resolve(coda.native.info());
+        if (info && typeof info === 'object') return 'invoke';
+      } catch (_e) {}
+    }
+    return '';
+  }
+
+  function publishNativeAudio(nativeRes) {
+    const mimeType = String((nativeRes && nativeRes.mimeType) || 'audio/mp4');
+    const ext = String((nativeRes && nativeRes.ext) || 'm4a');
+    if (nativeRes && typeof nativeRes.relativePath === 'string' && nativeRes.relativePath.trim() && hasLocalFileMediaChannel()) {
+      const published = coda.media.publishLocalFile(nativeRes.relativePath.trim(), {
+        mimeType,
+        ttlMs: 30 * 60 * 1000,
+      });
+      if (published && typeof published.url === 'string' && published.url.trim()) {
+        return {
+          url: published.url.trim(),
+          mimeType: published.mimeType || mimeType,
+          expiresAt: Number(published.expiresAt) || 0,
+        };
+      }
+    }
+    const audioB64 = nativeRes && typeof nativeRes.audioBase64 === 'string' ? nativeRes.audioBase64.trim() : '';
+    if (audioB64 && coda.media) {
+      if (
+        typeof coda.media.createAudioBlob === 'function' &&
+        typeof coda.media.appendAudioChunk === 'function' &&
+        typeof coda.media.finishAudioBlob === 'function'
+      ) {
+        const handle = coda.media.createAudioBlob({ mimeType, ext });
+        try {
+          for (let off = 0; off < audioB64.length; off += B64_CHUNK_CHARS) {
+            coda.media.appendAudioChunk(handle, { base64: audioB64.slice(off, off + B64_CHUNK_CHARS) });
+          }
+          const blob = coda.media.finishAudioBlob(handle);
+          if (blob && typeof blob.url === 'string' && blob.url.trim()) {
+            return {
+              url: blob.url.trim(),
+              mimeType: blob.mimeType || mimeType,
+              expiresAt: Number(blob.expiresAt) || 0,
+            };
+          }
+        } catch (err) {
+          if (typeof coda.media.discardAudioBlob === 'function') {
+            try { coda.media.discardAudioBlob(handle); } catch (_e) {}
+          }
+          throw err;
+        }
+      } else if (typeof coda.media.publishAudio === 'function') {
+        const blob = coda.media.publishAudio({ base64: audioB64 }, { mimeType, ext });
+        if (blob && typeof blob.url === 'string' && blob.url.trim()) {
+          return {
+            url: blob.url.trim(),
+            mimeType: blob.mimeType || mimeType,
+            expiresAt: Number(blob.expiresAt) || 0,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function mapNativeError(raw) {
+    const errObj = raw && raw.error && typeof raw.error === 'object' ? raw.error : raw;
+    const code = String((errObj && (errObj.reason || errObj.code)) || 'unavailable');
+    const reason = code === 'decrypt_failed'
+      ? 'drm_protected'
+      : (['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported'].includes(code)
+        ? code
+        : 'unavailable');
+    return {
+      unavailable: true,
+      reason,
+      message: (errObj && errObj.message) || 'Apple Music 会员整曲暂不可用',
+    };
   }
 
   const source = {
@@ -452,14 +553,15 @@ function activate(coda) {
       'playback.audio@1': {
         async getTrackQualities(song) {
           const trackId = catalogTrackId(song);
-          const hasNativeHost = hasNativeAppleCore();
+          const nativeMode = await detectNativeCoreMode();
+          const hasNativeCore = Boolean(nativeMode);
           const qualities = [];
           let vipReady = false;
-          if ((hasNativeHost || DRM_SERVICE_ORIGIN) && trackId) {
+          if ((hasNativeCore || DRM_SERVICE_ORIGIN) && trackId) {
             // ALAC 无损因 Apple 端阻断新设备 Store 注册暂不可用，默认不展示；
-            // 未提供宿主内置核心时，先确认显式配置的外部 Hub 可达再暴露会员档，避免无 Node.js 环境误报可用。
+            // 未提供宿主通用原生加载器时，先确认显式配置的外部 Hub 可达再暴露会员档，避免无 Node.js 环境误报可用。
             let alacVerified = false;
-            if (hasNativeHost) {
+            if (hasNativeCore) {
               vipReady = true;
             } else if (DRM_SERVICE_ORIGIN) {
               let nativeAccount = null;
@@ -494,8 +596,8 @@ function activate(coda) {
               qualities.push({
                 id: 'aac-256',
                 label: '会员整曲 AAC 256K',
-                detail: hasNativeHost
-                  ? '使用当前 Apple Music 订阅账号，通过客户端内置纯 Rust FairPlay 核心解码为完整 AAC 256K M4A（ALAC 暂不可用）'
+                detail: hasNativeCore
+                  ? '使用当前 Apple Music 订阅账号，通过插件内置纯 Rust FairPlay 核心（coda.native + coda.media）解码为完整 AAC 256K M4A（ALAC 暂不可用）'
                   : '使用当前 Apple Music 订阅账号，通过本地纯本地 FairPlay 核心解码为完整 AAC 256K M4A（ALAC 暂不可用）',
                 badge: 'VIP',
                 requiresVip: true,
@@ -513,8 +615,9 @@ function activate(coda) {
         },
         async getAudioSource(song, quality) {
           const id = catalogTrackId(song);
-          const hasNativeHost = hasNativeAppleCore();
-          const defaultQuality = (hasNativeHost || DRM_SERVICE_ORIGIN) && id ? 'aac-256' : 'higher';
+          const nativeMode = await detectNativeCoreMode();
+          const hasNativeCore = Boolean(nativeMode);
+          const defaultQuality = (hasNativeCore || DRM_SERVICE_ORIGIN) && id ? 'aac-256' : 'higher';
           const requested = String(quality || defaultQuality).trim().toLowerCase();
           const isAlac = requested === 'alac';
           const isAacVip = requested === 'aac-256' || requested === 'vip';
@@ -526,7 +629,7 @@ function activate(coda) {
             };
           }
           if (isAlac) {
-            if (hasNativeHost || !DRM_SERVICE_ORIGIN || !id) {
+            if (hasNativeCore || !DRM_SERVICE_ORIGIN || !id) {
               return { unavailable: true, reason: 'quality_unsupported', message: 'ALAC 无损暂不可用（Apple 端当前阻断全新本地设备 Store 注册），请改用会员整曲 AAC 256K' };
             }
             try {
@@ -580,13 +683,13 @@ function activate(coda) {
           }
           const requestedVipQuality = 'aac-256';
           if (isAacVip) {
-            if ((!hasNativeHost && !DRM_SERVICE_ORIGIN) || !id) {
+            if ((!hasNativeCore && !DRM_SERVICE_ORIGIN) || !id) {
               return {
                 unavailable: true,
                 reason: 'quality_unsupported',
                 message: !id
                   ? 'Apple Music 缺少公开曲目 ID，无法解码会员整曲'
-                  : '当前客户端未内置 Apple Music 本地原生核心（无需 Node.js），请更新客户端或使用官方试听预览',
+                  : '当前客户端尚未启用插件原生模块加载（coda.native）或未安装当前平台原生插件包，请改用官方试听预览',
               };
             }
             const mt = extractMediaUserToken(savedCookie);
@@ -597,38 +700,41 @@ function activate(coda) {
                 message: '请先登录有有效订阅的 Apple Music 账号，再播放会员整曲',
               };
             }
-            // 优先调用客户端进程内原生核心（例如 Android 独立安装包通过 JNI 挂载的 coda.apple），
-            // 无需任何本机 PC Hub 服务；若宿主未提供进程内核心则走本地 Hub HTTP 接口。
-            if (hasNativeHost) {
+            // 优先通过宿主通用原语（coda.native + coda.media）调用插件包自带的纯 Rust 动态库，
+            // 完全零 Node.js、零宿主平台专有内置代码。
+            if (hasNativeCore) {
               try {
-                const nativeRes = await coda.apple.resolvePlayback({
+                const payload = {
                   trackId: id,
                   mediaUserToken: mt,
                   language: 'zh-Hans-CN',
-                  quality: requestedVipQuality,
-                });
-                if (nativeRes && typeof nativeRes.url === 'string' && /^(?:file|content|https?):\/\//i.test(nativeRes.url)) {
-                  return {
-                    url: nativeRes.url,
-                    quality: nativeRes.quality || requestedVipQuality,
-                    isTrial: false,
-                    resolvedBy: nativeRes.resolvedBy || 'Apple Music · 本地 Rust FairPlay 核心',
-                    expiresAt: Number(nativeRes.expiresAt) || 0,
-                  };
+                  maxBytes: 80 * 1024 * 1024,
+                  returnBase64: !hasLocalFileMediaChannel(),
+                };
+                const rawReply = nativeMode === 'call'
+                  ? await coda.native.call(NATIVE_MODULE_ID, 'resolve_web_aac', payload, { timeoutMs: 45000 })
+                  : await coda.native.invoke('resolve_web_aac', payload);
+                if (rawReply && rawReply.error) {
+                  return mapNativeError(rawReply);
                 }
+                const nativeRes = rawReply && rawReply.ok && typeof rawReply.ok === 'object' ? rawReply.ok : rawReply;
                 if (nativeRes && (nativeRes.unavailable || nativeRes.ok === false)) {
-                  const code = String(nativeRes.reason || nativeRes.code || 'unavailable');
-                  const reason = code === 'decrypt_failed' ? 'drm_protected'
-                    : (['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported'].includes(code) ? code : 'unavailable');
+                  return mapNativeError(nativeRes);
+                }
+                const published = publishNativeAudio(nativeRes);
+                if (published && published.url) {
                   return {
-                    unavailable: true,
-                    reason,
-                    message: nativeRes.message || 'Apple Music 会员整曲暂不可用',
+                    url: published.url,
+                    mimeType: published.mimeType,
+                    quality: (nativeRes && nativeRes.quality) || requestedVipQuality,
+                    isTrial: false,
+                    resolvedBy: 'Apple Music · 插件内置原生核心',
+                    expiresAt: published.expiresAt || Number(nativeRes && nativeRes.expiresAt) || 0,
                   };
                 }
-                return { unavailable: true, reason: 'drm_protected', message: '本地原生 Apple Music 核心未返回可播放的本地音频地址' };
+                return { unavailable: true, reason: 'drm_protected', message: '插件内置原生核心未返回可发布的音频数据' };
               } catch (_e) {
-                return { unavailable: true, reason: 'drm_protected', message: '本地原生 Apple Music 核心解码失败' };
+                return { unavailable: true, reason: 'drm_protected', message: '插件内置原生核心解码失败' };
               }
             }
             if (!DRM_SERVICE_ORIGIN) {

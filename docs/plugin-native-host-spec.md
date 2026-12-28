@@ -223,42 +223,30 @@ itunes-<target>.codaplugin (ZIP)
 
 ## 三、`plugins/itunes/main.js` 脱离 Node.js 与 `coda.apple` 的调用流
 
-采用通用原语后，`plugins/itunes/main.js` 调用流程完全不依赖 `coda.apple` 或 `127.0.0.1:47900`：
+已按本规范与 `Coda-Omni/docs/PLUGIN_PROTOCOL.md`（提交 `9ce66134`）在 `native/apple-core/src/lib.rs`、`scripts/build_plugins.mjs` 与 `plugins/itunes/main.js` 完成双契约兼容落地：
+
+- **原生动态库双 C ABI v1 导出**：同时导出 3 符号 `coda_plugin_abi_version` / `coda_plugin_call` / `coda_plugin_buffer_free`（支持 `work_dir` 受控相对路径写入与 `audioBase64` 模式）及 `PLUGIN_PROTOCOL.md` §5 的 4 符号 `coda_addon_abi_version` / `coda_addon_info` / `coda_addon_invoke` / `coda_addon_free`。
+- **插件侧双路径无缝适配**：`plugins/itunes/main.js` 优先通过 `coda.native.call` 或 `coda.native.invoke` 调用插件自带动态库，并自动将结果交由 `coda.media.publishLocalFile` 或主端 `9ce66134` 已实装的 `coda.media.createAudioBlob` / `appendAudioChunk` / `finishAudioBlob` / `publishAudio`（`coda-blob://` / `file://`）发布，完全零 Node.js、零 `coda.apple`。
 
 ```js
-// 1. 能力探测（纯通用原语）
-function hasEmbeddedNativeCore() {
-  return Boolean(
-    coda.native &&
-    typeof coda.native.isAvailable === 'function' &&
-    typeof coda.native.call === 'function' &&
-    coda.media &&
-    typeof coda.media.publishLocalFile === 'function' &&
-    coda.native.isAvailable('core')
-  );
-}
+// 1. 能力探测（同时兼容 coda.native.call 与 coda.native.invoke，以及 publishLocalFile / Blob 通道）
+const nativeMode = await detectNativeCoreMode(); // 'call' | 'invoke' | ''
 
 // 2. 会员整曲 AAC 256K 解析（完全进程内、零 Node.js、零外部 Hub）
-const nativeRes = await coda.native.call('core', 'resolve_web_aac', {
-  trackId: id,
-  mediaUserToken: mt,
-  language: 'zh-Hans-CN',
-  maxBytes: 80 * 1024 * 1024,
-}, { timeoutMs: 45000 });
+const rawReply = nativeMode === 'call'
+  ? await coda.native.call('core', 'resolve_web_aac', payload, { timeoutMs: 45000 })
+  : await coda.native.invoke('resolve_web_aac', payload);
 
-if (nativeRes && nativeRes.ok && typeof nativeRes.relativePath === 'string') {
-  const published = coda.media.publishLocalFile(nativeRes.relativePath, {
-    mimeType: 'audio/mp4',
-    ttlMs: 30 * 60 * 1000,
-  });
-  return {
-    url: published.url,
-    quality: 'aac-256',
-    isTrial: false,
-    resolvedBy: 'Apple Music · 插件内置原生核心',
-    expiresAt: published.expiresAt || 0,
-  };
-}
+// 3. 通过通用 coda.media 发布为受控可播流（publishLocalFile 或 createAudioBlob 分块写入）
+const published = publishNativeAudio(nativeRes);
+return {
+  url: published.url,
+  mimeType: published.mimeType,
+  quality: 'aac-256',
+  isTrial: false,
+  resolvedBy: 'Apple Music · 插件内置原生核心',
+  expiresAt: published.expiresAt || 0,
+};
 ```
 
 ---
