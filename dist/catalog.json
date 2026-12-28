@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798438538269,
+  "updatedAt": 1798439458434,
   "plugins": [
     {
       "id": "itunes",
@@ -109,8 +109,8 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "5ca3427e053c9cd18c485549052ce2bdda4ccc44865334ecd0943c8b20870131",
-      "sizeBytes": 23101
+      "sha256": "d691d6018f661b2ae1c7108963f6bd6ff1eefeee8ecbd15d9bec270e3687fb27",
+      "sizeBytes": 23219
     },
     {
       "id": "netease",

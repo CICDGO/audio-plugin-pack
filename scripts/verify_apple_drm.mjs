@@ -343,6 +343,8 @@ async function testPlugin() {
   ].join('.');
   const webToken = vipToken.slice('media-user-token='.length);
   let sawWebAccount = false;
+  let sawSubscriptionCheck = false;
+  let subscriptionMode = 'active';
   const webRuntime = plugin(files[0].data, async (url, opts) => {
     if (url === drmOrigin + '/api/itunes/drm/resolve') {
       return response(200, { url: drmOrigin + '/api/itunes/drm/stream/abcdefghijklmnopqrstuvwxyz012345', expiresAt: Date.now() + 60000 });
@@ -363,10 +365,54 @@ async function testPlugin() {
       assert.equal(opts.headers['Music-User-Token'], undefined);
       return response(200, { data: [{ id: 'us', attributes: { name: 'United States' } }] });
     }
+    if (url.startsWith('https://amp-api.music.apple.com/v1/me/account?meta=subscription')) {
+      sawSubscriptionCheck = true;
+      assert.equal(opts.cookies, false);
+      assert.equal(opts.headers.Authorization, 'Bearer ' + fakeDeveloperToken);
+      assert.equal(opts.headers['Media-User-Token'], webToken);
+      assert.equal(opts.headers['Music-User-Token'], undefined);
+      if (subscriptionMode === 'active') {
+        return response(200, { meta: { subscription: { active: true, storefront: 'us' } } });
+      }
+      if (subscriptionMode === 'inactive') {
+        return response(200, { meta: { subscription: { active: false, storefront: 'us' } } });
+      }
+      if (subscriptionMode === 'restricted') {
+        return response(200, { meta: { subscription: { active: true, can_play_catalog_content: false, storefront: 'us' } } });
+      }
+      return response(503, { error: 'subscription-unavailable' });
+    }
     return response(500, { error: 'unexpected-url:' + url });
   });
   assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
   assert.equal(sawWebAccount, true);
+  assert.equal(sawSubscriptionCheck, true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getProfile({ cookie: vipToken }))),
+    { nickname: 'Apple Music (United States)', storefront: 'us' },
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: true, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'inactive';
+  assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: false, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'restricted';
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: false, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'error';
+  assert.equal(await webRuntime.caps['auth@1'].validate({ cookie: vipToken }), true);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await webRuntime.caps['auth@1'].getMembership({ cookie: vipToken }))),
+    { isVip: false, label: 'Apple Music · US' },
+  );
+  subscriptionMode = 'active';
   webRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
   assert.equal((await webRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256')).isTrial, false);
 }

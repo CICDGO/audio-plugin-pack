@@ -166,9 +166,17 @@ function activate(coda) {
     if (!sf || typeof sf.id !== 'string' || !/^[a-z]{2}$/i.test(sf.id)) throw new Error('无法确认 Apple Music 账号区域，请重新授权');
     const sfId = sf.id.toUpperCase();
     const sfName = String((sf.attributes && sf.attributes.name) || 'Apple Music');
+    let isVip = false;
+    try {
+      const account = await ampGet('/v1/me/account?meta=subscription&l=zh-Hans-CN', mt, false);
+      const sub = account && account.meta && account.meta.subscription;
+      if (sub && sub.active === true && sub.can_play_catalog_content !== false && sub.canPlayCatalogContent !== false) {
+        isVip = true;
+      }
+    } catch (_e) {}
     return {
       profile: { nickname: 'Apple Music (' + sfName + ')', storefront: sfId.toLowerCase() },
-      membership: { label: 'Apple Music · ' + sfId },
+      membership: { isVip, label: 'Apple Music · ' + sfId },
     };
   }
 
