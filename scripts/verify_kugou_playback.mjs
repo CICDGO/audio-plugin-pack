@@ -70,7 +70,7 @@ routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
   status: 0, _errno: 0, info: standard,
   relate_goods: [
     { status: 0, _errno: 0, info: { url: 'https://media.invalid/fake-flac', bitrate: 128, duration: 215, extname: 'flac' } },
-    { status: 0, _errno: 0, info: lossless },
+    { status: 0, _errno: 0, hash: 'LOSSLESS', info: lossless },
   ],
 }] }));
 calls.length = 0;
@@ -98,7 +98,7 @@ routes.set('/i/v2/', reply({ status: 1 }));
 for (const entry of [
   { ...standard, info: { is_free_part: 1 } },
   { is_free_part: 1, info: { ...standard, is_free_part: 0 } },
-  { free_part: 1, relate_goods: [{ info: standard }] },
+  { free_part: 1, relate_goods: [{ hash: 'BASE', info: standard }] },
   { status: 0, _errno: 0, info: { ...standard, tracker_type: 'part' } },
 ]) {
   routes.set('/v6/priv_url', reply({ data: [entry] }));
@@ -127,6 +127,53 @@ assert.equal(calls.at(-1).options.headers.Cookie, undefined);
 assert.deepEqual(Array.from(await playback.getTrackQualities(), (item) => item.selectable), [false, false, true]);
 auth.logout();
 assert.equal((await playback.getAudioSource(song, 'standard')).url, standard.url);
+// 上游排序原样保留，实际播放的每个候选必须与所选条目一致。
+routes.set('/api/v3/search/song', reply({ data: { info: [
+  { hash: 'SHORT', filename: '甲 - 测试', duration: 120, hot: 1 },
+  { hash: 'BASE', filename: '甲 - 测试 (with 乙)', timelength: 270000, hot: 9000, sqhash: 'SQ', hqhash: 'HQ' },
+] } }));
+const results = (await caps['search@1'].searchSongs('测试', 2)).items;
+assert.deepEqual(Array.from(results, s => s.id), ['SHORT', 'BASE']);
+const original = results[1];
+assert.equal(original.durationMs, 270000);
+const wrong = { url: 'https://media.invalid/wrong', timelength: 120000, bitrate: 960, extname: 'flac' };
+const valid = { url: 'https://media.invalid/correct', duration: 268, hash: 'BASE', bitrate: 128, filename: '甲 - 测试.mp3' };
+routes.set('/app/i/getSongInfo.php', reply(wrong));
+routes.set('/i/v2/', reply({ ...wrong, timelength: 120 }));
+routes.set('/v6/priv_url', reply({ data: [{ info: wrong }] }));
+const blocked = await playback.getAudioSource(original, 'standard');
+assert.equal(blocked.unavailable, true);
+assert.equal(blocked.url, undefined);
+routes.set('/i/v2/', reply(valid));
+assert.equal((await playback.getAudioSource(original, 'standard')).url, valid.url);
+auth.restoreSession(credentials);
+routes.set('/v5/url', reply(wrong));
+routes.set('/i/v2/', reply(wrong));
+for (const quality of ['lossless', 'exhigh', 'standard']) {
+  const result = await playback.getAudioSource(original, quality);
+  assert.equal(result.unavailable, true);
+  assert.equal(result.url, undefined);
+}
+routes.set('/v5/url', reply(valid));
+const candidate = { hash: 'sq', url: 'https://media.invalid/full', timeLength: 270, bitrate: 980, extname: 'flac' };
+for (const mismatch of [
+  { timelength: 120000 }, { duration: 120 }, { durationMs: 420000 }, { hash: 'UNKNOWN' },
+  { hash: undefined }, { songName: '另一首歌' }, { singername: '丙' }, { filename: '丙 - 测试.flac' },
+  ...['伴奏', '钢琴', '纯音乐', 'Instrumental', '片段', '翻奏'].map(v => ({ filename: '测试 (' + v + ')' })),
+]) {
+  routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [{ info: { ...candidate, ...mismatch } }] }] }));
+  const hit = await playback.getAudioSource(original, 'lossless');
+  assert.equal(hit.url, valid.url, JSON.stringify(mismatch));
+  assert.equal(hit.quality, 'standard');
+}
+routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [
+  { duration: 120, info: { ...candidate, duration: 270, url: wrong.url } },
+  { info: { ...candidate, url: undefined, backup_url: [candidate.url] } },
+] }] }));
+assert.equal((await playback.getAudioSource(original, 'lossless')).url, candidate.url);
+routes.set('/v5/url', reply({ ...candidate, songname: '测试 (钢琴版)', singername: '甲' }));
+assert.equal((await playback.getAudioSource({ ...original, title: '测试 (钢琴版)' }, 'lossless')).url, candidate.url);
+auth.logout();
 // 验证非整页对齐 offset（如首屏 24/36 后接 limit 30/50）不漏专辑/漏歌曲也不提前终止。
 const catalog = caps['catalog@1'];
 const allAlbums = Array.from({ length: 45 }, (_, i) => ({ albumid: String(i + 1), albumname: 'A' + (i + 1), singername: 'S' }));

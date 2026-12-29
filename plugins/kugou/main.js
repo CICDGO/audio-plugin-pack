@@ -198,6 +198,17 @@ function normalizeTimestampMs(raw) {
   return n > 1e12 ? Math.trunc(n) : Math.trunc(n * 1000);
 }
 
+// 酷狗各接口混用秒和毫秒，且同一响应可能同时有原时长和实际文件时长。
+function kugouDurations(row) {
+  const values = [row.durationMs, row.duration_ms, row.timelen, row.timeLen, row.timelength,
+    row.timeLength, row.TimeLength, row.time_length, row.duration, row.Duration, row.file_duration];
+  return values.map((v, i) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.round(i < 2 || n >= 10000 ? n : n * 1000);
+  }).filter(Boolean);
+}
+
 function parseKugouRow(item) {
   if (!item) return null;
   const hash = String(item.hash || item.filehash || item.FileHash || '').trim();
@@ -213,7 +224,7 @@ function parseKugouRow(item) {
   const artistId = String((singerInfo[0] && singerInfo[0].id) || item.singerid || '');
   const album = String(item.album_name || item.AlbumName || (item.albuminfo && item.albuminfo.name) || '');
   const albumId = numericId(item.album_id, item.albumid, item.AlbumID, item.albuminfo && item.albuminfo.id);
-  const durMs = Number(item.timelen || 0) > 0 ? Number(item.timelen) : (Number(item.Duration || item.duration || 0) || 0) * 1000;
+  const durMs = kugouDurations(item)[0] || 0;
   const rawCover = String(item.cover || item.Image || item.album_sizable_cover || (item.trans_param && item.trans_param.union_cover) || '');
   const albumAudioId = numericId(item.album_audio_id, item.audio_id, item.MixSongID, item.Audioid);
   const fileId = numericId(item.fileid, item.file_id, item.FileID);
@@ -535,6 +546,66 @@ function activate(coda) {
       || String(data.tracker_type || '').toLowerCase() === 'part';
   }
 
+  function songText(value) {
+    return String(value || '').toLowerCase().replace(/<[^>]*>/g, '')
+      .replace(/[(（]\s*(?:with|feat\.?|ft\.?)\s+[^)）]*[)）]/gi, '')
+      .replace(/[\s'".,，。·、:：!！?？_()（）【】\[\]《》-]/g, '');
+  }
+
+  function artistNames(value) {
+    return (Array.isArray(value) ? value : [value]).map((v) => typeof v === 'string' ? v : v?.name || v?.singername || '')
+      .join('/').split(/(?:[、,，/&;；]| feat\.? | with )/i).map(songText)
+      .filter((name) => name && name !== '未知歌手' && name !== 'unknown');
+  }
+
+  // 必须先核对曲目再比较音质。关联商品不一定是同一录音，不能仅因其码率高就选中。
+  function checkRecording(song, rows, related) {
+    const hashes = [song.id, song.data?.hqHash, song.data?.sqHash].filter(Boolean)
+      .map((h) => String(h).trim().toLowerCase());
+    const mixId = numericId(song.data?.albumAudioId);
+    const target = Number(song.durationMs) || 0;
+    const title = songText(song.title);
+    const artists = artistNames(song.artists || song.artist || song.artistName);
+    const expected = [song.title, ...artists].join(' ').toLowerCase();
+    const variants = /伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|instrumental|karaoke|\bpiano\b|\bcover\b|\binst\b/gi;
+    let identified = false;
+    let durationMs = 0;
+    let short = false;
+    for (const row of rows) {
+      for (const raw of [row.hash, row.filehash, row.fileHash, row.FileHash, row.file_hash]) {
+        if (!raw) continue;
+        if (!hashes.includes(String(raw).trim().toLowerCase())) return null;
+        identified = true;
+      }
+      const id = numericId(row.album_audio_id, row.albumAudioId, row.MixSongID, row.mixsongid);
+      if (id && mixId) {
+        if (id !== mixId) return null;
+        identified = true;
+      }
+      for (const ms of kugouDurations(row)) {
+        if (ms <= 65000 && target > 90000) short = true;
+        else if (target > 0 && Math.abs(ms - target) > Math.max(8000, Math.min(15000, target * 0.05))) return null;
+        if (!durationMs || ms < durationMs) durationMs = ms;
+      }
+      const file = String(row.filename || row.fileName || row.FileName || row.audio_name || '').trim()
+        .replace(/\.(mp3|flac|m4a|aac|wav)$/i, '');
+      const split = file.indexOf(' - ');
+      const fileTitle = split > 0 ? file.slice(split + 3) : /[\u3400-\u9fff]/.test(file) ? file : '';
+      const names = [row.songname, row.songName, row.SongName, row.song_name, row.title, fileTitle];
+      const singers = [row.singername, row.singerName, row.SingerName, row.singer_name, row.author_name,
+        row.artist, row.artistName, row.artist_name, row.artists, row.singer, row.singerinfo, split > 0 && file.slice(0, split)];
+      const metadata = [file, ...names, ...singers, row.version, row.remark].filter(Boolean).join(' ');
+      if ((metadata.match(variants) || []).some((v) => !expected.includes(v.toLowerCase()))) return null;
+      if (title && names.some((name) => name && songText(name) !== title)) return null;
+      for (const singer of singers) {
+        if (!singer || !artists.length) continue;
+        const actual = artistNames(singer);
+        if (actual.length && !actual.includes(artists[0])) return null;
+      }
+    }
+    return related && !identified ? null : { durationMs, short };
+  }
+
   function parseV5AudioResponse(data, song) {
     if (unsuccessful(data)) return null;
     const url = pickFirstHttpUrl(data.url) || pickFirstHttpUrl(data.backupUrl) || pickFirstHttpUrl(data.backup_url);
@@ -542,12 +613,10 @@ function activate(coda) {
     const rawBr = Number(data.bitRate || data.bitrate || 0) || 0;
     const ext = String(data.extName || data.extname || '').toLowerCase();
     const br = rawBr > 0 ? normalizeBitrate(rawBr) : (ext === 'flac' ? 0 : 128000);
-    const timeLenSec = Number(data.timeLength || data.duration || 0) || 0;
-    const durationMs = timeLenSec > 10000 ? timeLenSec : timeLenSec * 1000;
-    const songDur = Number((song && song.durationMs) || 0) || 0;
-    const isTrial = markedTrial(data)
-      || isKugouTrialUrl(url)
-      || (durationMs > 0 && durationMs <= 65000 && songDur > 90000);
+    const match = checkRecording(song, [data], false);
+    if (!match) return null;
+    const { durationMs, short } = match;
+    const isTrial = markedTrial(data) || isKugouTrialUrl(url) || short;
     return {
       url,
       quality: qualityLabelFrom(br, data.extName || data.extname, rawBr > 0),
@@ -560,7 +629,6 @@ function activate(coda) {
 
   function parsePrivV6AudioResponse(payload, song, quality) {
     if (unsuccessful(payload) || !Array.isArray(payload.data)) return null;
-    const songDur = Number((song && song.durationMs) || 0) || 0;
     let trialCandidate = null;
     const nodes = [];
     // 地址与权限可能分布在同一条记录及其 info，不能先把裸地址当成完整曲目。
@@ -569,7 +637,9 @@ function activate(coda) {
       const details = entry.info && typeof entry.info === 'object' ? entry.info : {};
       if (rowUnsuccessful(details)) return;
       const trial = parentTrial || markedTrial(entry) || markedTrial(details);
-      nodes.push({ data: Object.assign({}, entry, details), trial });
+      const match = checkRecording(song, [entry, details], !includeRelated || payload.data.length > 1);
+      if (!match) return;
+      nodes.push({ data: Object.assign({}, entry, details), trial, match });
       if (includeRelated && Array.isArray(entry.relate_goods)) {
         for (const row of entry.relate_goods) addNode(row, trial, false);
       }
@@ -583,11 +653,8 @@ function activate(coda) {
       const rawBr = Number(n.bitrate || n.bitRate || 0) || 0;
       const ext = String(n.extname || n.extName || '').toLowerCase();
       const br = rawBr > 0 ? normalizeBitrate(rawBr) : (ext === 'flac' ? 0 : 128000);
-      const rawDur = Number(n.duration || n.timeLength || 0) || 0;
-      const durationMs = rawDur > 10000 ? rawDur : rawDur * 1000;
-      const isTrial = nodes[i].trial
-        || isKugouTrialUrl(url)
-        || (durationMs > 0 && durationMs <= 65000 && songDur > 90000);
+      const { durationMs, short } = nodes[i].match;
+      const isTrial = nodes[i].trial || isKugouTrialUrl(url) || short;
       const item = {
         url,
         quality: qualityLabelFrom(br, n.extname || n.extName, rawBr > 0),
