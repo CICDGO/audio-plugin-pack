@@ -334,12 +334,24 @@ function activate(coda) {
               message: '当前插件构建未启用汽水音乐会员原声解码',
             };
           }
-          const seo = await fetchSeoTrack(id);
+          let seo = null;
+          try {
+            seo = await fetchSeoTrack(id);
+          } catch (_e) {
+            return { unavailable: true, reason: 'network_error', message: '汽水音乐播放服务暂时无法连接，请稍后重试' };
+          }
           const vodUrl = seo && seo.track_player && seo.track_player.url_player_info;
           if (!vodUrl || !String(vodUrl).startsWith('http')) {
             return { unavailable: true, reason: 'copyright_restricted', message: '汽水音乐该曲目暂未开放公开播放流' };
           }
-          const vod = await (await coda.net.fetch(vodUrl, { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 })).json();
+          let vod = null;
+          try {
+            const vodRes = await coda.net.fetch(vodUrl, { cookies: false, headers: { 'User-Agent': UA }, timeout: 9000 });
+            if (vodRes.ok === false) throw new Error('HTTP ' + vodRes.status);
+            vod = await vodRes.json();
+          } catch (_e) {
+            return { unavailable: true, reason: 'network_error', message: '汽水音乐播放流服务暂时无法连接，请稍后重试' };
+          }
           const plist = ((vod && vod.Result && vod.Result.Data && vod.Result.Data.PlayInfoList) || []).filter(
             (p) => p && String(p.MainPlayUrl || '').startsWith('http')
           );

@@ -132,4 +132,13 @@ function makeRuntime(fetchImpl) {
   assert.equal(mono.translation, null);
 }
 
-console.log('[OK] 咪咕加密响应解码、listenSong 兜底与 trcUrl 双语歌词离线验证通过');
+// 网络故障不得误报为版权受限或会员受限。
+{
+  const caps = makeRuntime(async () => {
+    throw new Error('ECONNRESET');
+  });
+  assert.equal((await caps['playback.audio@1'].getAudioSource({ id: 'c-net', data: null }, 'standard')).reason, 'network_error');
+  assert.equal((await caps['playback.audio@1'].getAudioSource({ id: 'c-net', data: { copyrightId: 'c-net', contentId: 'cid-net' } }, 'standard')).reason, 'network_error');
+}
+
+console.log('[OK] 咪咕加密响应解码、listenSong 兜底、错误分层与 trcUrl 双语歌词离线验证通过');

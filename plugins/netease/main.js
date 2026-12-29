@@ -16,6 +16,31 @@ const AUDIO_LEVELS = [
   { id: 'jymaster', label: '超清母带', badge: 'Master', requiresVip: true },
 ];
 
+// 覆盖声明档位与上游被动返回的扩展档位显示名，保留真实 level 而不伪装成其它档位。
+const QUALITY_LABELS = {
+  standard: '标准音质',
+  higher: '较高音质',
+  exhigh: '极高音质',
+  lossless: '无损音质',
+  hires: 'Hi-Res 臻音',
+  jymaster: '超清母带',
+  jyeffect: '高清臻音',
+  sky: '沉浸环绕声',
+  dolby: '杜比全景声',
+};
+
+const LEVEL_RANKS = {
+  standard: 0,
+  higher: 1,
+  exhigh: 2,
+  lossless: 3,
+  jyeffect: 4,
+  sky: 4,
+  dolby: 4,
+  hires: 5,
+  jymaster: 6,
+};
+
 function audioOptions(privilege, loggedIn) {
   const max = privilege.playMaxBrLevel || privilege.maxBrLevel;
   const limit = AUDIO_LEVELS.findIndex((tier) => tier.id === max);
@@ -30,9 +55,11 @@ function audioOptions(privilege, loggedIn) {
 }
 
 function audioLevel(item) {
-  const br = Number(item.br) || 0;
-  return item.level || (String(item.type).toLowerCase() === 'flac' || br >= 700000
-    ? 'lossless' : br >= 300000 ? 'exhigh' : br >= 192000 ? 'higher' : 'standard');
+  const raw = String((item && item.level) || '').trim().toLowerCase();
+  if (raw) return raw;
+  const br = Number((item && item.br) || 0) || 0;
+  return String((item && item.type) || '').toLowerCase() === 'flac' || br >= 700000
+    ? 'lossless' : br >= 300000 ? 'exhigh' : br >= 192000 ? 'higher' : 'standard';
 }
 
 function isTrialAudio(item, song) {
@@ -341,7 +368,7 @@ function activate(coda) {
       form: form || {},
       timeout: timeout || 10000,
     });
-    if (res.ok === false) throw new Error('网易云音乐请求失败');
+    if (res.ok === false) throw Object.assign(new Error('网易云音乐请求失败'), { status: res.status });
     return res.json();
   }
 
@@ -967,21 +994,42 @@ function activate(coda) {
           const encodeType = ['jymaster', 'hires', 'lossless'].includes(level) ? 'flac' : 'mp3';
           const cookie = savedCookie;
           const deadline = Date.now() + 4000;
-          const data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
-            ids: '[' + id + ']',
-            level,
-            encodeType,
-          }, cookie);
+          let data = null;
+          let received = false;
+          let rateLimited = false;
+          try {
+            data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
+              ids: '[' + id + ']',
+              level,
+              encodeType,
+            }, cookie);
+            received = true;
+          } catch (err) {
+            if (err && Number(err.status) === 429) rateLimited = true;
+          }
           let item = data && Array.isArray(data.data) ? data.data[0] : null;
           const allowed = (payload, entry) => (payload?.code == null || Number(payload.code) === 200)
             && (entry?.code == null || Number(entry.code) === 200)
             && (entry?.id == null || String(entry.id) === id);
-          if (!allowed(data, item)) {
-            return { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐未授权当前曲目播放' };
+          if (received) {
+            const pCode = Number(data?.code);
+            const eCode = Number(item?.code);
+            if (pCode === -460 || pCode === 429 || eCode === -460 || eCode === 429) {
+              return { unavailable: true, reason: 'rate_limited', message: '网易云音乐请求过于频繁，请稍后重试' };
+            }
+            if (pCode >= 500 || eCode >= 500) {
+              received = false;
+              item = null;
+            } else if (!allowed(data, item)) {
+              return { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐未授权当前曲目播放' };
+            }
           }
           let rawUrl = item && item.url ? String(item.url) : '';
           // 同账号请求返回低档整曲时仍保留原流，只在剩余预算内核对一次目标档。
-          const rank = (entry) => AUDIO_LEVELS.findIndex((tier) => tier.id === audioLevel(entry));
+          const rank = (entry) => {
+            const lvl = audioLevel(entry);
+            return Object.prototype.hasOwnProperty.call(LEVEL_RANKS, lvl) ? LEVEL_RANKS[lvl] : -1;
+          };
           const trial = item && isTrialAudio(item, song);
           const remaining = deadline - Date.now();
           const lower = rawUrl && !trial && hasLogin(cookie) && rank(item) < rank({ level });
@@ -993,14 +1041,28 @@ function activate(coda) {
                 encodeType,
                 header: JSON.stringify({ os: 'pc', appver: '', osver: '', deviceId: 'pyncm!' }),
               }, cookie, 'https://interface3.music.163.com', lower ? remaining : undefined);
+              const eCode = Number(eapi?.data?.code);
               const eItem = eapi && eapi.data && Array.isArray(eapi.data.data) ? eapi.data.data[0] : null;
+              if (eCode === -460 || eCode === 429 || Number(eItem?.code) === -460 || Number(eItem?.code) === 429) {
+                rateLimited = true;
+              } else {
+                received = true;
+              }
               if (eItem?.url && allowed(eapi.data, eItem) && (!rawUrl || (!isTrialAudio(eItem, song) && (trial || rank(eItem) > rank(item))))) {
                 item = eItem;
                 rawUrl = String(eItem.url);
               }
-            } catch (_e) {}
+            } catch (err) {
+              if (err && Number(err.status) === 429) rateLimited = true;
+            }
           }
           if (!rawUrl) {
+            if (rateLimited) {
+              return { unavailable: true, reason: 'rate_limited', message: '网易云音乐请求过于频繁，请稍后重试' };
+            }
+            if (!received) {
+              return { unavailable: true, reason: 'network_error', message: '网易云音乐播放服务暂时无法连接，请稍后重试' };
+            }
             const fee = Number((item && item.fee) ?? (song && song.fee) ?? 0);
             return fee === 1
               ? { unavailable: true, reason: 'vip_required', message: '网易云音乐该曲目需要黑胶 VIP 或购买专辑，暂无法播放' }
@@ -1008,11 +1070,13 @@ function activate(coda) {
           }
           const br = Number(item.br || 128000) || 128000;
           const actualLevel = audioLevel(item);
+          const qualityLabel = QUALITY_LABELS[actualLevel];
           const returnedMs = Number(item.time || 0) || 0;
           const isTrial = isTrialAudio(item, song);
           return {
             url: normalizeUrl(rawUrl),
             quality: actualLevel,
+            ...(qualityLabel ? { qualityLabel } : {}),
             bitrate: br,
             durationMs: returnedMs,
             isTrial,

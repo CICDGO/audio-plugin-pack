@@ -395,12 +395,18 @@ function activate(coda) {
     return Number(payload && (payload.error_code || payload.errcode || payload.err_code)) || 0;
   }
 
-  // 保留明确的授权拒绝，网关故障不能当成一次有效的会员或版权查询。
+  // 保留明确的授权拒绝与限流信号，网关故障不能当成一次有效的会员或版权查询。
   async function readPlaybackReply(res) {
     if (Number(res.status) === 401) return null;
+    if (Number(res.status) === 429) {
+      throw Object.assign(new Error('酷狗播放接口触发限流'), { rateLimited: true });
+    }
     const payload = await res.json();
     const code = responseError(payload);
     if (code === 20017 || code === 20018) return null;
+    if (code === 429 || code === 20035) {
+      throw Object.assign(new Error('酷狗播放接口触发限流'), { rateLimited: true });
+    }
     if (res.ok === false || Number(res.status) >= 400 || !payload || typeof payload !== 'object'
       || Array.isArray(payload) || !Object.keys(payload).length) {
       throw new Error('酷狗播放服务响应异常');
@@ -509,6 +515,13 @@ function activate(coda) {
     }
   }
 
+  const KUGOU_QUALITY_LABELS = {
+    lossless: '无损音质',
+    exhigh: '极高音质',
+    higher: '较高音质',
+    standard: '标准音质',
+  };
+
   // V5、V6 及其 info 混用 bps 和 kbps。零只表示未报告，不能遮住其他字段的反证。
   function audioProfile(...rows) {
     let rate = 0;
@@ -535,7 +548,8 @@ function activate(coda) {
     const bitrate = rate || (ext === 'flac' ? 0 : 128000);
     const lossless = rate >= 700000 || (ext === 'flac' && (!rate || rate > 320000));
     const quality = lossless ? 'lossless' : rate >= 300000 ? 'exhigh' : rate >= 192000 ? 'higher' : 'standard';
-    return { bitrate, quality, ext, reported };
+    const qualityLabel = KUGOU_QUALITY_LABELS[quality] || undefined;
+    return { bitrate, quality, qualityLabel, ext, reported };
   }
 
   function pickFirstHttpUrl(listOrStr) {
@@ -630,7 +644,28 @@ function activate(coda) {
     return [row.hash, row.filehash, row.fileHash, row.FileHash, row.file_hash].filter(Boolean);
   }
 
-  // 同一录音的版本可能位于标题末尾或独立字段。只识别明确的版本标记，保留其它括号内容。
+  const HARMLESS_MEDIA_NOTE_RE = /(?:电视剧|电影|网剧|动画|动漫|游戏|综艺|广播剧|微电影|舞台剧|音乐剧|话剧|纪录片|短剧|影视剧?|番剧|手游|端游|主题曲|插曲|片尾曲|片头曲|推广曲|宣传曲|概念曲|人物曲|角色曲|印象曲|主打曲|主打歌|影视原声|原声带|原声大碟|电视原声|电影原声|动画原声|游戏原声|网剧原声|\bost\b|original\s+soundtrack|theme\s+song|theme\s+from|from\s+["“《])/i;
+  const PROTECTED_VERSION_NOTE_RE = /(?:\blive\b|现场|\bremix\b|混音|\bdj\b|dj版|伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|原版|录音室|清唱|合唱|独唱|女声|男声|粤语|国语|日语|日本版|英文|中文|演唱会|音乐会|巡演|\bacoustic\b|\bunplugged\b|\binstrumental\b|\bkaraoke\b|\bpiano\b|\bcover\b|\binst\b|\boriginal\b|\bstudio\b|\bdemo\b|\bedit\b|\bmix\b|\bver\.?\b|\bversion\b)/i;
+
+  // 仅剥离常见影视/游戏/综艺等无害配乐说明括号，严禁剥离任何版本或异版标记。
+  function stripHarmlessNotes(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    const stripped = text.replace(/\s*(?:\(([^()]+)\)|（([^（）]+)）|【([^【】]+)】|\[([^\[\]]+)\])/g, (full, a, b, c, d) => {
+      const inner = String(a ?? b ?? c ?? d ?? '').trim();
+      if (!inner || PROTECTED_VERSION_NOTE_RE.test(inner)) return full;
+      if (HARMLESS_MEDIA_NOTE_RE.test(inner)) return '';
+      return full;
+    }).trim();
+    return stripped || text;
+  }
+
+  function isDirtyFileName(raw) {
+    const text = String(raw || '').trim();
+    return /^(?:true|false|null|undefined|none|nan|n\/a|unknown|untitled|\d{1,12})$/i.test(text);
+  }
+
+  // 同一录音的版本可能位于标题末尾或独立字段。只识别明确的版本标记，受控剥离无害影视插曲说明，保留其它括号内容。
   function recordingTitles(names, versions) {
     function kind(value) {
       const label = String(value).trim();
@@ -642,10 +677,16 @@ function activate(coda) {
     const kinds = new Set(versions.map(kind).filter(Boolean));
     const titles = names.filter(Boolean).map((name) => {
       const raw = String(name).trim();
-      const suffix = raw.match(/[(（]([^()（）]+)[)）]$/);
+      const cleaned = stripHarmlessNotes(raw);
+      const suffix = cleaned.match(/[(（]([^()（）]+)[)）]$/);
       const version = suffix && kind(suffix[1]);
       if (version) kinds.add(version);
-      return { full: songText(raw), base: songText(version ? raw.slice(0, suffix.index) : raw) };
+      return {
+        raw,
+        dirty: isDirtyFileName(raw),
+        full: songText(cleaned),
+        base: songText(version ? cleaned.slice(0, suffix.index) : cleaned),
+      };
     });
     return { titles, version: [...kinds][0], conflict: kinds.size > 1 };
   }
@@ -661,7 +702,7 @@ function activate(coda) {
   }
 
   // 必须先核对曲目再比较音质。关联商品不一定是同一录音，不能仅因其码率高就选中。
-  function checkRecording(song, rows, related, variantHash) {
+  function checkRecording(song, rows, related, variantHash, tier, profile) {
     const hashes = [song.id, song.data?.hqHash, song.data?.sqHash].filter(Boolean)
       .map((h) => String(h).trim().toLowerCase());
     const mixId = recordingIds(song.data || {})[0] || recordingIds(song)[0];
@@ -675,33 +716,48 @@ function activate(coda) {
     const candidateNames = [], candidateVersions = [];
     const artists = artistNames(song.artists || song.artist || song.artistName);
     const expected = [song.title, ...selectedVersions, ...artists].join(' ').toLowerCase();
-    const variants = /伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|instrumental|karaoke|\bpiano\b|\bcover\b|\binst\b/gi;
+    const variants = /伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|dj版|instrumental|karaoke|\bpiano\b|\bcover\b|\binst\b|\bdj\b/gi;
     const live = /\blive\b|现场/i;
     const remix = /\bremix\b|混音/i;
     let identified = false;
+    let stdHashMatched = false;
+    let fileHashMatched = false;
+    let knownHashMatched = false;
+    let recordingIdMatched = false;
+    let artistIdMatched = false;
+    let durationMatched = false;
     let durationMs = 0;
     let short = false;
     for (const row of rows) {
       const standard = String(row.std_hash || '').trim().toLowerCase();
       if (standard && !/^0+$/.test(standard)) {
         if (standard !== hashes[0]) return null;
+        stdHashMatched = true;
         // 直返的标准整曲可能只给 std_hash。关联商品仍需独立的档位 hash 或录音 ID。
         if (!related) identified = true;
       }
       for (const raw of fileHashes(row)) {
         const hash = String(raw).trim().toLowerCase();
         if (variantHash ? hash !== variantHash.toLowerCase() : !hashes.includes(hash)) return null;
+        fileHashMatched = true;
+        if (hashes.includes(hash)) knownHashMatched = true;
         identified = true;
       }
       for (const id of recordingIds(row)) {
         if (seenMixId && id !== seenMixId) return null;
         seenMixId = id;
-        if (mixId) identified = true;
+        if (mixId) {
+          identified = true;
+          recordingIdMatched = true;
+        }
       }
-      if (artistId && singerIds(row).some((id) => id !== artistId)) return null;
+      const rowSingers = singerIds(row);
+      if (artistId && rowSingers.some((id) => id !== artistId)) return null;
+      if (artistId && rowSingers.includes(artistId)) artistIdMatched = true;
       for (const ms of kugouDurations(row)) {
         if (ms <= 65000 && target > 90000) short = true;
         else if (target > 0 && Math.abs(ms - target) > Math.max(8000, Math.min(15000, target * 0.05))) return null;
+        else if (target > 0) durationMatched = true;
         if (!durationMs || ms < durationMs) durationMs = ms;
       }
       const file = fileNames(row);
@@ -726,35 +782,76 @@ function activate(coda) {
     // V6 名称和版本可以分别出现在条目与 info。双方都确认同一版本才允许比较基础标题。
     const candidate = recordingTitles(candidateNames, candidateVersions);
     if (candidate.conflict || (candidate.version && candidate.version !== (selected.version || 'original'))) return null;
+    const corroboratedIdentity = durationMatched || recordingIdMatched || artistIdMatched;
+    // 128/320 档位上游文件名常省略目标标题中已有的 Live/Remix 标记：仅对实际非无损的 128/320 音频，
+    // 且在标准哈希+档位哈希+时长/同录音身份联合确认且无冲突版本时放行。
+    const isLossyTier = (tier === '128' || tier === '320')
+      && (!profile || (profile.quality !== 'lossless' && profile.ext !== 'flac'));
+    const allowOmittedVersion = isLossyTier
+      && Boolean(selected.version) && !candidate.version
+      && stdHashMatched && fileHashMatched && corroboratedIdentity;
+    // 明显脏文件名（如 True）必须有标准哈希+已知目标档哈希+时长/歌手/录音 ID 强证据才允许放行。
+    const allowDirtyTitle = stdHashMatched && knownHashMatched && corroboratedIdentity;
     for (const name of candidate.titles) {
       if (!title || name.full === title.full) continue;
-      if (!selected.version || candidate.version !== selected.version || name.base !== title.base) return null;
+      if (selected.version && candidate.version === selected.version && name.base === title.base) continue;
+      if (allowOmittedVersion && name.base === title.base) continue;
+      if (name.dirty && allowDirtyTitle) continue;
+      return null;
     }
     return related && !identified ? null : { durationMs, short, recordingId: identified ? seenMixId : '' };
+  }
+
+  // 检测 V5 仅因上游脏文件名且队列缺少目标档哈希而暂缓放行的候选，留待 V6 同录音核验后再决定是否采信。
+  function canHoldPendingDirtyV5(song, data, variant, tier, profile) {
+    if (!variant || (tier !== '320' && tier !== 'flac') || !profile) return false;
+    const file = fileNames(data);
+    const names = recordingNames(data, file);
+    if (!names.length || !names.every((n) => isDirtyFileName(n))) return false;
+    const tempSong = {
+      ...song,
+      data: {
+        ...song.data,
+        ...(tier === '320' ? { hqHash: variant } : { sqHash: variant }),
+      },
+    };
+    return Boolean(checkRecording(tempSong, [data], false, '', tier, profile));
   }
 
   function rememberRecording(song, match) {
     if (match.recordingId) song.data.albumAudioId = match.recordingId;
   }
 
-  function parseV5AudioResponse(data, song, requestedHash, tier) {
+  function parseV5AudioResponse(data, song, requestedHash, tier, diagnostics) {
     if (unsuccessful(data)) return null;
     const url = pickFirstHttpUrl(data.url) || pickFirstHttpUrl(data.backupUrl) || pickFirstHttpUrl(data.backup_url);
     if (!url) return null;
     const profile = audioProfile(data);
-    if (!profile) return null;
+    if (!profile) {
+      if (diagnostics) diagnostics.rejected = true;
+      return null;
+    }
     // V5 请求基础 hash 时返回所授档位的 hash，std_hash 才是原曲标准文件。
     const base = String(song.id).toLowerCase();
     const variant = requestedHash === base && String(data.std_hash || '').toLowerCase() === base
       ? missingVariantHash(song, data.hash, tier, profile) : '';
-    const match = checkRecording(song, [data], false, variant);
-    if (!match) return null;
+    const match = checkRecording(song, [data], false, variant, tier, profile);
+    if (!match) {
+      if (diagnostics) {
+        diagnostics.rejected = true;
+        if (!diagnostics.pendingDirty && canHoldPendingDirtyV5(song, data, variant, tier, profile)) {
+          diagnostics.pendingDirty = { data, hash: variant.toLowerCase(), tier };
+        }
+      }
+      return null;
+    }
     const { durationMs, short } = match;
     const isTrial = markedTrial(data) || isKugouTrialUrl(url) || short;
     if (!isTrial) rememberRecording(song, match);
     return {
       url,
       quality: profile.quality,
+      ...(profile.qualityLabel ? { qualityLabel: profile.qualityLabel } : {}),
       bitrate: profile.bitrate,
       durationMs: durationMs || undefined,
       isTrial,
@@ -762,7 +859,7 @@ function activate(coda) {
     };
   }
 
-  function parsePrivV6AudioResponse(payload, song, quality) {
+  function parsePrivV6AudioResponse(payload, song, quality, diagnostics) {
     if (unsuccessful(payload) || rowUnsuccessful(payload) || !Array.isArray(payload.data)) return null;
     let trialCandidate = null;
     const nodes = [];
@@ -773,6 +870,8 @@ function activate(coda) {
       if (rowUnsuccessful(details)) return;
       const trial = parentTrial || rowTrial(entry, song) || rowTrial(details, song);
       const profile = audioProfile(entry, details);
+      const hasUrl = Boolean(pickFirstHttpUrl(details.tracker_url) || pickFirstHttpUrl(entry.url)
+        || pickFirstHttpUrl(details.url) || pickFirstHttpUrl(entry.backup_url) || pickFirstHttpUrl(details.backup_url));
       // V6 关联文件通常不带 std_hash。仅可信父项与子项的非零录音 ID 一致时补认。
       const audioId = numericId(entry.album_audio_id);
       const requestedTier = quality === 'exhigh' ? '320' : quality === 'lossless' ? 'flac' : '';
@@ -799,8 +898,25 @@ function activate(coda) {
           }
         }
       }
-      const match = checkRecording(song, rows, !includeRelated || payload.data.length > 1, variant);
-      if (match && profile) nodes.push({ data: Object.assign({}, entry, details), trial, match, profile });
+      const rowTier = entry.quality === '128' || entry.quality === '320' || entry.quality === 'flac' ? entry.quality : '';
+      const match = checkRecording(song, rows, !includeRelated || payload.data.length > 1, variant, rowTier, profile);
+      if (match && profile) {
+        nodes.push({ data: Object.assign({}, entry, details), trial, match, profile });
+        if (!hasUrl && !trial && Number(details.tracker_status) === 1 && diagnostics) {
+          diagnostics.authorizedNoUrl = true;
+        }
+      } else if (hasUrl && diagnostics) {
+        diagnostics.rejected = true;
+      }
+      // 无 URL 的已授权关联子项也能在队列缺 hash 时独立核验并佐证该录音的 320/FLAC 哈希。
+      if (!match && !trial && parentAudioId && parentAudioId === audioId && Number(details.tracker_status) === 1
+        && (entry.quality === '320' || entry.quality === 'flac') && profile && diagnostics) {
+        const corroborated = missingVariantHash(song, entry.hash, entry.quality, profile);
+        if (corroborated && checkRecording(song, rows, true, corroborated, entry.quality, profile)) {
+          diagnostics.authorizedNoUrl = true;
+          diagnostics.corroboratedHashes[entry.quality] = corroborated.toLowerCase();
+        }
+      }
       // 父容器可能没有自己的录音标识。拒绝和试听向下生效，子项的身份独立核对。
       if (includeRelated && Array.isArray(entry.relate_goods)) {
         const base = String(entry.hash || '').toLowerCase() === String(song.id).toLowerCase();
@@ -829,6 +945,7 @@ function activate(coda) {
       const item = {
         url,
         quality: profile.quality,
+        ...(profile.qualityLabel ? { qualityLabel: profile.qualityLabel } : {}),
         bitrate: profile.bitrate,
         durationMs: durationMs || undefined,
         isTrial,
@@ -889,7 +1006,15 @@ function activate(coda) {
       timeout: timeoutMs || 3000,
     });
     const data = await readPlaybackReply(res);
-    return { hit: data && parseV5AudioResponse(data, song, hash.toLowerCase(), kgQuality), authRejected: !data };
+    const diagnostics = { rejected: false, pendingDirty: null };
+    const hit = data && parseV5AudioResponse(data, song, hash.toLowerCase(), kgQuality, diagnostics);
+    return {
+      hit,
+      authRejected: !data,
+      ok: Boolean(data && !unsuccessful(data)),
+      rejected: diagnostics.rejected,
+      pendingDirty: diagnostics.pendingDirty,
+    };
   }
 
   async function fetchPrivUrlV6(song, hash, auth, vipInfo, quality, timeoutMs) {
@@ -956,7 +1081,16 @@ function activate(coda) {
       timeout: timeoutMs || 3500,
     });
     const payload = await readPlaybackReply(res);
-    return { hit: payload && parsePrivV6AudioResponse(payload, song, quality), authRejected: !payload };
+    const diagnostics = { rejected: false, authorizedNoUrl: false, corroboratedHashes: {} };
+    const hit = payload && parsePrivV6AudioResponse(payload, song, quality, diagnostics);
+    return {
+      hit,
+      authRejected: !payload,
+      ok: Boolean(payload && !unsuccessful(payload) && !rowUnsuccessful(payload)),
+      rejected: diagnostics.rejected,
+      authorizedNoUrl: diagnostics.authorizedNoUrl,
+      corroboratedHashes: diagnostics.corroboratedHashes,
+    };
   }
 
   async function searchSongs(keyword, limit, offset) {
@@ -1514,6 +1648,13 @@ function activate(coda) {
           let trialFallback = null;
           let authRejected = incompleteSession && !hasAuth;
           let received = false;
+          let rateLimited = false;
+          let verificationRejected = false;
+          let authGatewayOk = false;
+          let authGatewayFailed = false;
+          let v6AuthorizedNoUrl = false;
+          let verifiedVip = Boolean(hasAuth && cachedVip(auth)?.isVip === true);
+          let pendingDirty = null;
           // 在已有授权结果中优先找用户选择的档位，保留更高码率回退且避免无损已命中仍继续超预算请求。
           function match(hit) {
             if (!hit) return null;
@@ -1535,16 +1676,25 @@ function activate(coda) {
                 const resV5 = await fetchV5Url(song, plan[i].hash, plan[i].quality, auth, callTimeout(2600));
                 received = true;
                 if (resV5.authRejected) { authRejected = true; break; }
+                if (resV5.ok) authGatewayOk = true;
+                else authGatewayFailed = true;
+                if (resV5.rejected) verificationRejected = true;
+                if (!pendingDirty && resV5.pendingDirty) pendingDirty = resV5.pendingDirty;
                 const hit = match(resV5.hit);
                 if (hit) return hit;
                 if (fullFallback) break;
-              } catch (_e) {}
+              } catch (err) {
+                if (err && err.rateLimited) rateLimited = true;
+                authGatewayFailed = true;
+              }
             }
             if (!authRejected && remainingMs() >= 600) {
               const vipInfo = await fetchVipInfo(cookie, auth, callTimeout(1800));
               if (vipInfo.authRejected) {
                 authRejected = true;
               } else {
+                if (vipInfo.isVip === true) verifiedVip = true;
+                else if (vipInfo.isVip === false) verifiedVip = false;
                 // 专用 hash 可能仅返回低档，保留整曲候选并给基础 hash 留出查询时间。
                 const base = hash.toLowerCase();
                 const privHashes = plan[0].hash !== base && vipInfo.isVip !== false ? [plan[0].hash, base] : [base];
@@ -1555,9 +1705,23 @@ function activate(coda) {
                     const resV6 = await fetchPrivUrlV6(song, candidate, auth, vipInfo, requested, callTimeout(budget));
                     received = true;
                     if (resV6.authRejected) { authRejected = true; break; }
+                    if (resV6.ok) authGatewayOk = true;
+                    else authGatewayFailed = true;
+                    if (resV6.rejected) verificationRejected = true;
+                    if (resV6.authorizedNoUrl) v6AuthorizedNoUrl = true;
                     const hit = match(resV6.hit);
                     if (hit) return hit;
-                  } catch (_e) {}
+                    if (pendingDirty && resV6.corroboratedHashes?.[pendingDirty.tier] === pendingDirty.hash) {
+                      song.data[pendingDirty.tier === '320' ? 'hqHash' : 'sqHash'] = pendingDirty.hash;
+                      const promoted = parseV5AudioResponse(pendingDirty.data, song, pendingDirty.hash, pendingDirty.tier);
+                      pendingDirty = null;
+                      const matchedPromoted = match(promoted);
+                      if (matchedPromoted) return matchedPromoted;
+                    }
+                  } catch (err) {
+                    if (err && err.rateLimited) rateLimited = true;
+                    authGatewayFailed = true;
+                  }
                 }
               }
             }
@@ -1577,11 +1741,15 @@ function activate(coda) {
               if (!data && hasAuth) authRejected = true;
               if (!authRejected && data) {
                 h5Privilege = Number(data.privilege) || 0;
-                const hit = parseV5AudioResponse(data, song);
+                const diag = { rejected: false };
+                const hit = parseV5AudioResponse(data, song, hash.toLowerCase(), '128', diag);
+                if (diag.rejected) verificationRejected = true;
                 if (hit && !hit.isTrial) return hit;
                 if (hit && (!trialFallback || (hit.bitrate || 0) > (trialFallback.bitrate || 0))) trialFallback = hit;
               }
-            } catch (_e) {}
+            } catch (err) {
+              if (err && err.rateLimited) rateLimited = true;
+            }
           }
           // 官方 trackercdn v2 兜底：不依赖登录态，适合公开曲目或 V5/V6 网关临时失败。
           if (!authRejected && remainingMs() >= 500) {
@@ -1598,7 +1766,9 @@ function activate(coda) {
                 const payload = await readPlaybackReply(res);
                 if (!payload) continue;
                 received = true;
-                const hit = parseV5AudioResponse(payload, song);
+                const diag = { rejected: false };
+                const hit = parseV5AudioResponse(payload, song, candidate.hash, candidate.quality, diag);
+                if (diag.rejected) verificationRejected = true;
                 if (!hit) continue;
                 if (hit.isTrial) {
                   if (!trialFallback || (hit.bitrate || 0) > (trialFallback.bitrate || 0)) trialFallback = hit;
@@ -1607,7 +1777,9 @@ function activate(coda) {
                 const matched = match(hit);
                 if (matched) return matched;
                 if (fullFallback) return fullFallback;
-              } catch (_e) {}
+              } catch (err) {
+                if (err && err.rateLimited) rateLimited = true;
+              }
             }
           }
           if (!authRejected && !hasAuth && remainingMs() >= 500) {
@@ -1615,17 +1787,36 @@ function activate(coda) {
               const guest = { uid: '0', token: '', mid: auth.mid, dfid: auth.dfid };
               const result = await fetchPrivUrlV6(song, hash.toLowerCase(), guest, null, requested, callTimeout(2200));
               received = true;
+              if (result.rejected) verificationRejected = true;
+              if (result.authorizedNoUrl) v6AuthorizedNoUrl = true;
               if (result.hit && !result.hit.isTrial) return result.hit;
               if (result.hit && (!trialFallback || (result.hit.bitrate || 0) > (trialFallback.bitrate || 0))) trialFallback = result.hit;
-            } catch (_e) {}
+            } catch (err) {
+              if (err && err.rateLimited) rateLimited = true;
+            }
           }
           if (authRejected) {
             if (cookie === savedCookie) vipCache = null;
             return { unavailable: true, reason: 'login_required', message: '酷狗未接受当前播放授权，请在插件中心重新扫码登录' };
           }
           if (trialFallback) return trialFallback;
+          if (rateLimited) {
+            return { unavailable: true, reason: 'rate_limited', message: '酷狗播放接口请求过于频繁，请稍后重试' };
+          }
           if (!received) {
             return { unavailable: true, reason: 'network_error', message: '酷狗播放服务暂时无法连接，请稍后重试' };
+          }
+          if (verificationRejected) {
+            return { unavailable: true, reason: 'unavailable', message: '酷狗音乐返回的音频与当前曲目校验未匹配，请稍后重试' };
+          }
+          if (hasAuth && authGatewayFailed && !authGatewayOk) {
+            return { unavailable: true, reason: 'network_error', message: '酷狗播放接口暂时异常，请稍后重试' };
+          }
+          if (v6AuthorizedNoUrl) {
+            return { unavailable: true, reason: 'unavailable', message: '酷狗播放接口暂时未返回可用音频地址，请稍后重试' };
+          }
+          if (verifiedVip && Number(song && song.fee) !== 1) {
+            return { unavailable: true, reason: 'unavailable', message: '酷狗音乐暂时未返回当前账号的可播放地址，请稍后重试' };
           }
           return h5Privilege >= 8 || Number(song && song.fee) === 1
             ? { unavailable: true, reason: 'vip_required', message: '酷狗音乐该曲目需要平台会员或受版权限制，请登录对应账号后重试' }

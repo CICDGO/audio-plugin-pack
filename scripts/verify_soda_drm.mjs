@@ -127,6 +127,11 @@ async function testPlugin() {
     Array.from((await disabledRuntime.caps['playback.audio@1'].getTrackQualities(song)).qualities, (item) => item.id),
     ['higher', 'standard'],
   );
+  // 公开直链拉取遇网络异常返回结构化 network_error，不抛未捕获异常也不误报 vip_required。
+  const netErrRuntime = loadQishui(disabled[0].data, async () => { throw new Error('ECONNRESET'); });
+  const netErrRes = await netErrRuntime.caps['playback.audio@1'].getAudioSource(song, 'higher');
+  assert.equal(netErrRes.unavailable, true);
+  assert.equal(netErrRes.reason, 'network_error');
 }
 
 async function testHub() {

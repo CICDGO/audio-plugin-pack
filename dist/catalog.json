@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798561799848,
+  "updatedAt": 1798564518971,
   "plugins": [
     {
       "id": "itunes",
@@ -102,28 +102,14 @@
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
       "sha256": "c89bd55959dbfd397effff33c57142544a230b0de5b7d84b96e614af81984705",
-      "sizeBytes": 36342,
-      "variants": {
-        "windows-x86_64": {
-          "targetTriple": "x86_64-pc-windows-msvc",
-          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.4/itunes-windows-x86_64.codaplugin",
-          "sha256": "23d32a8439ebd63fb9d25bced5e2e23c993ae56dce40b2ff8f261c08580bdef0",
-          "sizeBytes": 2014909
-        },
-        "android-arm64-v8a": {
-          "targetTriple": "aarch64-linux-android",
-          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.4/itunes-android-arm64-v8a.codaplugin",
-          "sha256": "00352156586ce90b07d64c0bc638f90eee2747cd20516d8c528638b43d03d7f3",
-          "sizeBytes": 2344926
-        }
-      }
+      "sizeBytes": 36342
     },
     {
       "id": "netease",
       "sourceId": "netease",
       "name": "网易云音乐",
       "shortName": "网易云",
-      "version": "1.0.9",
+      "version": "1.0.10",
       "author": "Community Contributors",
       "description": "热歌推荐、聚合搜歌、六档音质与官方 EAPI 取流兜底、双语歌词、听友热评、登录后发表评论与回复，支持扫码、验证码与密码登录同步歌单",
       "brandColor": "#E60026",
@@ -255,8 +241,8 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "dfc9efa2d3045aaa857c487894786665926f3ca852bf6c38066e979fdfbb432e",
-      "sizeBytes": 29898
+      "sha256": "0e835f92ae866480685e6368d81503a6b5df7c1442a44cf1eb264e08ce130ecd",
+      "sizeBytes": 30557
     },
     {
       "id": "qqmusic",
@@ -376,7 +362,7 @@
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.2.6",
+      "version": "1.2.7",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
       "brandColor": "#0088FF",
@@ -476,15 +462,15 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "118cd90a49f7651142b1fb24245725749b49edf2de6923288c71e45e86b8a877",
-      "sizeBytes": 39175
+      "sha256": "e3a8de9626ca001cbb5ba190a3c64c274df503e6dbe752d9f82dce4b029e23c6",
+      "sizeBytes": 42044
     },
     {
       "id": "migu",
       "sourceId": "migu",
       "name": "咪咕音乐",
       "shortName": "咪咕",
-      "version": "1.1.3",
+      "version": "1.1.4",
       "author": "Community Contributors",
       "description": "咪咕尖叫热榜、精选歌单、全网搜索、歌手/专辑/歌单详情、SQ/HQ/PQ 取流、官方加密响应解码、listenSong 兜底与同步歌词",
       "brandColor": "#E11D48",
@@ -580,15 +566,15 @@
       },
       "iconUrl": "icons/migu.png",
       "url": "packages/migu.codaplugin",
-      "sha256": "5197538f83b8a8293033687c606cedb479a94cf086ef7d4db99645a105290a4f",
-      "sizeBytes": 21674
+      "sha256": "dea7c8e17781eaee5450e13fef44a6231fa06613c6e45896857d4a738da08568",
+      "sizeBytes": 21875
     },
     {
       "id": "kuwo",
       "sourceId": "kuwo",
       "name": "酷我音乐",
       "shortName": "酷我",
-      "version": "1.2.3",
+      "version": "1.2.4",
       "author": "Community Contributors",
       "description": "酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、无损 FLAC 与 320K 取流、同步歌词、听友热评与账号歌单同步",
       "brandColor": "#F59E0B",
@@ -687,15 +673,15 @@
       },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "eb978c71f05cc4f3c57264cdae8712ee055fed7d8f7df3a8e13ba3a456510f3c",
-      "sizeBytes": 40867
+      "sha256": "226f404e47ec04d91b321b293ec6b6a375dda6b556c37e0c73c95de02efdf0b0",
+      "sizeBytes": 41014
     },
     {
       "id": "qishui",
       "sourceId": "qishui",
       "name": "汽水音乐",
       "shortName": "汽水",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "author": "Community Contributors",
       "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；部署 Hub 后可启用会员原声解码。",
       "brandColor": "#10B981",
@@ -788,8 +774,8 @@
       },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "2b81860fae034ed158334a6cb88faf7295679a22b13b489cedc51b304ccd41c8",
-      "sizeBytes": 26118
+      "sha256": "abf6ba47474d9b6bdac5ac83ceaab0a20d1056ac7e2bf878ef765c2740c813f0",
+      "sizeBytes": 26240
     },
     {
       "id": "bilibili",
@@ -992,7 +978,7 @@
       "sourceId": "ccmixter",
       "name": "ccMixter",
       "shortName": "ccMixter",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": "Community Contributors",
       "description": "ccMixter 开放音乐社区：XSPF 搜索、趋势推荐、知识共享许可信息与官方音频流",
       "brandColor": "#60A840",
@@ -1055,8 +1041,8 @@
       },
       "iconUrl": "icons/ccmixter.png",
       "url": "packages/ccmixter.codaplugin",
-      "sha256": "7baea0d0fdb1d38b480aaaa47b5467c5a5fcbd180ea22aafb1ccdf181d0cabde",
-      "sizeBytes": 27834
+      "sha256": "4721e926cf32079c238c1a23718305e244bca9b2480003c14946686285c9632c",
+      "sizeBytes": 28055
     }
   ]
 }
