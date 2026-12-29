@@ -424,6 +424,39 @@ for (const version of ['Live', 'Remix']) {
   }
   routes.set('/v6/priv_url', v6(byId, { ...parent, version }));
   assert.equal((await playback.getAudioSource(fromSuffix, 'lossless')).url, lossless.url);
+
+  // 子项的裸名不能遮住父项标题后缀。ID 相同并不表示 Live 和 Remix 可以互换。
+  for (const location of ['name', 'info.name']) {
+    const container = (label, row) => {
+      const name = '甲 - Starlight (' + label + ')';
+      return { ...parent, ...(location === 'name' ? { name } : { info: { name } }), relate_goods: [row] };
+    };
+    const invalid = container(other, { ...byId, info: { ...byId.info, tracker_url: [wrong.url] } });
+    const correct = container(version, byId);
+    for (const fallback of [false, true]) {
+      routes.set('/v5/url', reply(fallback ? base : { status: 1 }));
+      routes.set('/v6/priv_url', reply({ data: [invalid] }));
+      const hit = await playback.getAudioSource(fromField, 'lossless');
+      assert.equal(hit.url, fallback ? base.url : undefined, version + ' / ' + location + ' / fallback=' + fallback);
+      if (fallback) {
+        assert.equal(hit.quality, 'standard');
+        assert.equal(hit.isTrial, false);
+      } else assert.equal(hit.unavailable, true);
+    }
+    routes.set('/v5/url', reply({ status: 1 }));
+    for (const data of [[correct], [container(version, { ...byId, name: undefined })], [invalid, correct]]) {
+      routes.set('/v6/priv_url', reply({ data }));
+      const hit = await playback.getAudioSource(fromField, 'lossless');
+      assert.equal(hit.url, lossless.url);
+      assert.equal(hit.quality, 'lossless');
+      assert.equal(hit.isTrial, false);
+    }
+    // 父项独立版本与标题后缀不可相互遮蔽。
+    routes.set('/v6/priv_url', reply({ data: [{ ...invalid, version }] }));
+    assert.equal((await playback.getAudioSource(fromField, 'lossless')).url, undefined);
+    routes.set('/v6/priv_url', reply({ data: [{ ...correct, version: other }] }));
+    assert.equal((await playback.getAudioSource(fromField, 'lossless')).url, undefined);
+  }
 }
 
 routes.set('/v5/url', reply(base));

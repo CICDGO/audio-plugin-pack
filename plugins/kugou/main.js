@@ -622,6 +622,14 @@ function activate(coda) {
     return { titles, artists };
   }
 
+  function recordingNames(row, file = fileNames(row)) {
+    return [row.songname, row.songName, row.SongName, row.song_name, row.title, ...file.titles].filter(Boolean);
+  }
+
+  function fileHashes(row) {
+    return [row.hash, row.filehash, row.fileHash, row.FileHash, row.file_hash].filter(Boolean);
+  }
+
   // 同一录音的版本可能位于标题末尾或独立字段。只识别明确的版本标记，保留其它括号内容。
   function recordingTitles(names, versions) {
     function kind(value) {
@@ -680,8 +688,7 @@ function activate(coda) {
         // 直返的标准整曲可能只给 std_hash。关联商品仍需独立的档位 hash 或录音 ID。
         if (!related) identified = true;
       }
-      for (const raw of [row.hash, row.filehash, row.fileHash, row.FileHash, row.file_hash]) {
-        if (!raw) continue;
+      for (const raw of fileHashes(row)) {
         const hash = String(raw).trim().toLowerCase();
         if (variantHash ? hash !== variantHash.toLowerCase() : !hashes.includes(hash)) return null;
         identified = true;
@@ -698,7 +705,7 @@ function activate(coda) {
         if (!durationMs || ms < durationMs) durationMs = ms;
       }
       const file = fileNames(row);
-      const names = [row.songname, row.songName, row.SongName, row.song_name, row.title, ...file.titles];
+      const names = recordingNames(row, file);
       const singers = [row.singername, row.singerName, row.SingerName, row.singer_name, row.author_name,
         row.artist, row.artistName, row.artist_name, row.artists, row.singer, row.singerinfo, ...file.artists];
       const versions = kugouVersions(row);
@@ -777,11 +784,17 @@ function activate(coda) {
         // 独立子项可以来自无标识容器，但不能借父级冲突的录音 ID 或标准 hash 提质。
         const confirmed = recordingIds(song.data)[0] || recordingIds(song)[0] || audioId;
         if (confirmed && parentRows.some((r) => recordingIds(r).some((id) => id !== confirmed))) return;
-        const ownName = rows.some((r) => fileNames(r).titles.length || r.songname || r.songName || r.SongName || r.song_name || r.title);
-        const ownVersion = rows.some((r) => kugouVersions(r).length);
+        const names = rows.flatMap((r) => recordingNames(r));
+        const versions = rows.flatMap(kugouVersions);
+        // 子项只有录音 ID 和裸名时，父标题仍能指明版本。只继承版本，不把父项 hash 当成子项身份。
+        if (!rows.some((r) => fileHashes(r).length) && !recordingTitles(names, versions).version) {
+          const inherited = recordingTitles(parentRows.flatMap((r) => recordingNames(r)), parentRows.flatMap(kugouVersions));
+          if (inherited.conflict) return;
+          if (inherited.version) rows.push({ version: inherited.version });
+        }
         for (const r of parentRows) {
-          rows.push({ name: ownName ? undefined : r.name, std_hash: r.std_hash });
-          if (!ownVersion) {
+          rows.push({ name: names.length ? undefined : r.name, std_hash: r.std_hash });
+          if (!versions.length) {
             for (const version of kugouVersions(r)) rows.push({ version });
           }
         }
