@@ -362,6 +362,18 @@ function verifyDistSync(pluginDirs) {
     ) {
       errors.push(`${manifest.id} 的 catalog.description 与发布包内清单不同步（请重新运行 npm run build）`);
     }
+    if (manifest.id === 'itunes') {
+      const requiredVariants = ['windows-x86_64', 'android-arm64-v8a'];
+      if (!entry.variants || typeof entry.variants !== 'object') {
+        errors.push('dist/catalog.json 中的 itunes 缺少 variants 原生变体声明');
+      } else {
+        for (const targetKey of requiredVariants) {
+          if (!entry.variants[targetKey]) {
+            errors.push(`dist/catalog.json 中的 itunes 缺少必需的原生变体: ${targetKey}`);
+          }
+        }
+      }
+    }
     if (entry.variants && typeof entry.variants === 'object') {
       for (const [targetKey, variant] of Object.entries(entry.variants)) {
         const vUrl = String(variant?.url || '').trim();

@@ -596,11 +596,14 @@ function activate(coda) {
             const base = 'https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3';
             let data = await getJson(base + brParam, 8000, undefined, cookie);
             if (version !== sessionVersion) return changed;
-            received = true;
+            if (data && typeof data === 'object') received = true;
+            else if (!lastError) lastError = new Error('酷我备用接口返回非 JSON 响应');
             let url = String((data && data.url) || '');
             if (!url.startsWith('http') && wantHigh) {
               data = await getJson(base, 8000, undefined, cookie);
               if (version !== sessionVersion) return changed;
+              if (data && typeof data === 'object') received = true;
+              else if (!lastError) lastError = new Error('酷我备用接口返回非 JSON 响应');
               url = String((data && data.url) || '');
             }
             if (url.startsWith('http')) {

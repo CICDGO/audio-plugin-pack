@@ -48,7 +48,7 @@ const coda = {
     async fetch(url, opts = {}) {
       calls.push({ url, opts });
       if (url.startsWith('https://mobi.kuwo.cn/mobi.s?')) {
-        if (mobiMode === 'network_down') throw new Error('ETIMEDOUT');
+        if (mobiMode === 'network_down' || mobiMode === 'html_error_page') throw new Error('ETIMEDOUT');
         if (mobiMode === 'rate_limited') return response(429, {});
         if (mobiMode === 'denied') return response(403, {});
         if (mobiMode === 'downgrade') {
@@ -64,6 +64,7 @@ const coda = {
       if (url.startsWith('https://antiserver.kuwo.cn/anti.s?')) {
         if (mobiMode === 'network_down') throw new Error('ETIMEDOUT');
         if (mobiMode === 'rate_limited') return response(429, {});
+        if (mobiMode === 'html_error_page') return response(200, '<html><body>502 Bad Gateway</body></html>', true);
         return response(200, { url: url.includes('128kmp3') ? 'http://kw-bj.kuwo.cn/a128.mp3' : 'http://kw-bj.kuwo.cn/a320.mp3' });
       }
       if (url.startsWith('https://www.kuwo.cn/api/www/user/playlist?')) {
@@ -154,6 +155,8 @@ mobiMode = 'denied';
 assert.equal((await playback.getAudioSource(song, 'lossless')).reason, 'vip_required');
 assert.equal(calls.length - start, 3);
 mobiMode = 'network_down';
+assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'network_error');
+mobiMode = 'html_error_page';
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'network_error');
 mobiMode = 'rate_limited';
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'rate_limited');

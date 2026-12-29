@@ -548,6 +548,9 @@ function activate(coda) {
               if (info && info.contentId) contentId = String(info.contentId).trim();
             } catch (error) {
               if (error?.status === 401) return expire();
+              if (error?.status === 429) {
+                return { unavailable: true, reason: 'rate_limited', message: '咪咕音乐播放接口请求过于频繁，请稍后重试' };
+              }
               resourceFetchError = true;
             }
             if (version !== sessionVersion) return changed;
@@ -587,6 +590,10 @@ function activate(coda) {
                 + '&netType=00&scene=';
               const payload = await fetchJson(url, { cookie, headers: extraHeaders, timeout: fullFallback ? remaining : 8000 });
               if (version !== sessionVersion) return changed;
+              if (String(payload?.code || '') === '429') {
+                rateLimited = true;
+                continue;
+              }
               received = true;
               if (isExpired(payload)) return expire();
               const d = payload && payload.data;
@@ -650,8 +657,6 @@ function activate(coda) {
               if (version !== sessionVersion) return changed;
               if (probe && probe.status === 429) {
                 rateLimited = true;
-              } else if (probe && probe.status < 500) {
-                received = true;
               }
               if (probe && probe.status >= 200 && probe.status < 400) {
                 return {

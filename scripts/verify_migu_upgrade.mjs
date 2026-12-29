@@ -132,13 +132,30 @@ function makeRuntime(fetchImpl) {
   assert.equal(mono.translation, null);
 }
 
-// 网络故障不得误报为版权受限或会员受限。
+// 网络故障、429 限流与 503+404 组合不得误报为版权受限或会员受限。
 {
   const caps = makeRuntime(async () => {
     throw new Error('ECONNRESET');
   });
   assert.equal((await caps['playback.audio@1'].getAudioSource({ id: 'c-net', data: null }, 'standard')).reason, 'network_error');
   assert.equal((await caps['playback.audio@1'].getAudioSource({ id: 'c-net', data: { copyrightId: 'c-net', contentId: 'cid-net' } }, 'standard')).reason, 'network_error');
+}
+{
+  const caps429 = makeRuntime(async (rawUrl) => {
+    if (rawUrl.includes('resourceinfo.do')) return { ok: false, status: 429, headers: new Headers(), json: async () => ({}) };
+    if (rawUrl.includes('listen-url/v2.4')) return { ok: false, status: 429, headers: new Headers(), json: async () => ({}) };
+    return { ok: false, status: 404, headers: new Headers() };
+  });
+  assert.equal((await caps429['playback.audio@1'].getAudioSource({ id: 'c-429', data: null }, 'standard')).reason, 'rate_limited');
+  assert.equal((await caps429['playback.audio@1'].getAudioSource({ id: 'c-429', data: { copyrightId: 'c-429', contentId: 'cid-429' } }, 'standard')).reason, 'rate_limited');
+}
+{
+  const caps503404 = makeRuntime(async (rawUrl) => {
+    if (rawUrl.includes('listen-url/v2.4')) return { ok: false, status: 503, headers: new Headers(), json: async () => ({}) };
+    if (rawUrl.includes('listenSong.do')) return { ok: false, status: 404, headers: new Headers() };
+    throw new Error('unexpected ' + rawUrl);
+  });
+  assert.equal((await caps503404['playback.audio@1'].getAudioSource({ id: 'c-503', data: { copyrightId: 'c-503', contentId: 'cid-503' } }, 'standard')).reason, 'network_error');
 }
 
 console.log('[OK] 咪咕加密响应解码、listenSong 兜底、错误分层与 trcUrl 双语歌词离线验证通过');

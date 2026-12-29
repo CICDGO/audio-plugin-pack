@@ -65,6 +65,24 @@ const coda = {
       if (mode === 'sky') {
         return response(200, { code: 200, data: [{ id: 123456, url: 'https://m701.music.126.net/sky.flac', br: 2200000, level: 'sky', time: 250000, fee: 1 }] });
       }
+      if (mode === 'eapi_500') {
+        if (url === 'https://music.163.com/api/song/enhance/player/url/v1') {
+          return response(200, { code: 503, message: 'upstream busy' });
+        }
+        return response(200, JSON.stringify({ code: 500, message: 'eapi error' }), true);
+      }
+      if (mode === 'proto_level') {
+        return response(200, { code: 200, data: [{ id: 123456, url: 'https://m701.music.126.net/proto.flac', br: 1800000, type: 'flac', level: 'toString', time: 250000, fee: 0 }] });
+      }
+      if (mode === 'unknown_ext_level') {
+        if (url === 'https://music.163.com/api/song/enhance/player/url/v1') {
+          return response(200, { code: 200, data: [{ id: 123456, url: 'https://m701.music.126.net/vivid.flac', br: 1800000, type: 'flac', level: 'vivid', time: 250000, fee: 1 }] });
+        }
+        return response(200, JSON.stringify({
+          code: 200,
+          data: [{ id: 123456, url: 'https://m701.music.126.net/std128.mp3', br: 128000, level: 'standard', time: 250000, fee: 1 }],
+        }), true);
+      }
       if (url === 'https://music.163.com/api/song/enhance/player/url/v1') {
         return response(200, { data: [{ url: '', fee: 1, freeTrialInfo: { start: 0, end: 30 }, br: 128000 }] });
       }
@@ -121,5 +139,24 @@ mode = 'rate_limited';
 const rateErr = await caps['playback.audio@1'].getAudioSource({ id: '123456', durationMs: 250000, fee: 1 }, 'lossless');
 assert.equal(rateErr.unavailable, true);
 assert.equal(rateErr.reason, 'rate_limited');
+
+// EAPI 回退返回 JSON code >= 500 判 network_error，不误报版权或 VIP。
+mode = 'eapi_500';
+const eapi500 = await caps['playback.audio@1'].getAudioSource({ id: '123456', durationMs: 250000, fee: 1 }, 'lossless');
+assert.equal(eapi500.unavailable, true);
+assert.equal(eapi500.reason, 'network_error');
+
+// QUALITY_LABELS 原型键防护（toString 等不得泄露函数）。
+mode = 'proto_level';
+const protoRes = await caps['playback.audio@1'].getAudioSource({ id: '123456', durationMs: 250000 }, 'lossless');
+assert.equal(protoRes.url, 'https://m701.music.126.net/proto.flac');
+assert.equal(protoRes.qualityLabel, undefined);
+
+// 未知扩展高码率 level 不得被 EAPI 返回的 standard 反向降级。
+mode = 'unknown_ext_level';
+const extRes = await caps['playback.audio@1'].getAudioSource({ id: '123456', durationMs: 250000, fee: 1 }, 'jymaster');
+assert.equal(extRes.url, 'https://m701.music.126.net/vivid.flac');
+assert.equal(extRes.quality, 'vivid');
+assert.equal(extRes.qualityLabel, undefined);
 
 console.log('[OK] 网易云官方 EAPI 取流重试、jyeffect/sky 音质对齐与错误分层离线验证通过');

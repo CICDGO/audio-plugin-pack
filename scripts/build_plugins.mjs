@@ -439,6 +439,22 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     .map((d) => d.name)
     .sort();
 
+  const existingVariantsById = new Map();
+  const existingCatalogPath = path.join(distDir, 'catalog.json');
+  if (!nativeDir && fs.existsSync(existingCatalogPath)) {
+    try {
+      const existingCatalog = JSON.parse(fs.readFileSync(existingCatalogPath, 'utf8'));
+      for (const entry of existingCatalog?.plugins || []) {
+        if (entry?.id && entry?.variants && typeof entry.variants === 'object') {
+          existingVariantsById.set(String(entry.id), {
+            version: String(entry.version || ''),
+            variants: entry.variants,
+          });
+        }
+      }
+    } catch {}
+  }
+
   const catalogItems = [];
 
   for (const folder of dirs) {
@@ -514,6 +530,11 @@ export function buildAllPlugins(baseUrlOverride = '', options = {}) {
     };
     if (variants && Object.keys(variants).length > 0) {
       item.variants = variants;
+    } else if (!nativeDir) {
+      const preserved = existingVariantsById.get(id);
+      if (preserved && preserved.version === item.version) {
+        item.variants = preserved.variants;
+      }
     }
     catalogItems.push(item);
   }

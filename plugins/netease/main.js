@@ -1028,7 +1028,14 @@ function activate(coda) {
           // 同账号请求返回低档整曲时仍保留原流，只在剩余预算内核对一次目标档。
           const rank = (entry) => {
             const lvl = audioLevel(entry);
-            return Object.prototype.hasOwnProperty.call(LEVEL_RANKS, lvl) ? LEVEL_RANKS[lvl] : -1;
+            if (Object.prototype.hasOwnProperty.call(LEVEL_RANKS, lvl)) return LEVEL_RANKS[lvl];
+            const brVal = Number((entry && entry.br) || 0) || 0;
+            const isFlac = String((entry && entry.type) || '').toLowerCase() === 'flac';
+            if (brVal >= 1400000) return LEVEL_RANKS.hires;
+            if (isFlac || brVal >= 700000) return LEVEL_RANKS.lossless;
+            if (brVal >= 300000) return LEVEL_RANKS.exhigh;
+            if (brVal >= 192000) return LEVEL_RANKS.higher;
+            return LEVEL_RANKS.standard;
           };
           const trial = item && isTrialAudio(item, song);
           const remaining = deadline - Date.now();
@@ -1043,8 +1050,11 @@ function activate(coda) {
               }, cookie, 'https://interface3.music.163.com', lower ? remaining : undefined);
               const eCode = Number(eapi?.data?.code);
               const eItem = eapi && eapi.data && Array.isArray(eapi.data.data) ? eapi.data.data[0] : null;
-              if (eCode === -460 || eCode === 429 || Number(eItem?.code) === -460 || Number(eItem?.code) === 429) {
+              const eiCode = Number(eItem?.code);
+              if (eCode === -460 || eCode === 429 || eiCode === -460 || eiCode === 429) {
                 rateLimited = true;
+              } else if (eCode >= 500 || eiCode >= 500) {
+                // 服务端 5xx 异常不视为有效业务拒绝，保留 network_error 判断。
               } else {
                 received = true;
               }
@@ -1070,7 +1080,9 @@ function activate(coda) {
           }
           const br = Number(item.br || 128000) || 128000;
           const actualLevel = audioLevel(item);
-          const qualityLabel = QUALITY_LABELS[actualLevel];
+          const qualityLabel = Object.prototype.hasOwnProperty.call(QUALITY_LABELS, actualLevel)
+            ? QUALITY_LABELS[actualLevel]
+            : undefined;
           const returnedMs = Number(item.time || 0) || 0;
           const isTrial = isTrialAudio(item, song);
           return {

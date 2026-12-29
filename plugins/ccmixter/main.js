@@ -104,7 +104,8 @@ function activate(coda) {
               try {
                 const xml = await query({ ids: id }, 8000);
                 const tracks = parseXspfTracks(xml);
-                const matched = tracks.find((t) => String(t.id) === id) || (tracks.length === 1 ? tracks[0] : null);
+                const matched = tracks.find((t) => String(t.id).trim() === id)
+                  || (tracks.length === 1 && !/^\d+$/.test(String(tracks[0].id || '').trim()) ? tracks[0] : null);
                 url = String((matched && matched.data && matched.data.url) || '').trim();
               } catch (_e) {
                 return { unavailable: true, reason: 'network_error', message: 'ccMixter 播放服务暂时无法连接，请稍后重试' };

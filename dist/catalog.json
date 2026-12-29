@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798564518971,
+  "updatedAt": 1798566418912,
   "plugins": [
     {
       "id": "itunes",
@@ -102,7 +102,21 @@
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
       "sha256": "c89bd55959dbfd397effff33c57142544a230b0de5b7d84b96e614af81984705",
-      "sizeBytes": 36342
+      "sizeBytes": 36342,
+      "variants": {
+        "windows-x86_64": {
+          "targetTriple": "x86_64-pc-windows-msvc",
+          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.4/itunes-windows-x86_64.codaplugin",
+          "sha256": "23d32a8439ebd63fb9d25bced5e2e23c993ae56dce40b2ff8f261c08580bdef0",
+          "sizeBytes": 2014909
+        },
+        "android-arm64-v8a": {
+          "targetTriple": "aarch64-linux-android",
+          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.4/itunes-android-arm64-v8a.codaplugin",
+          "sha256": "00352156586ce90b07d64c0bc638f90eee2747cd20516d8c528638b43d03d7f3",
+          "sizeBytes": 2344926
+        }
+      }
     },
     {
       "id": "netease",
@@ -241,8 +255,8 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "0e835f92ae866480685e6368d81503a6b5df7c1442a44cf1eb264e08ce130ecd",
-      "sizeBytes": 30557
+      "sha256": "45af50f1ba6ea0cdce35fe14d00a8a4d97b8e7fbaf8dc07872d67db9fed9b697",
+      "sizeBytes": 30753
     },
     {
       "id": "qqmusic",
@@ -462,8 +476,8 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "e3a8de9626ca001cbb5ba190a3c64c274df503e6dbe752d9f82dce4b029e23c6",
-      "sizeBytes": 42044
+      "sha256": "91a58dfd3a43a50d0fdfc5ca7f971121e396e363d2456fe5824c8e5d29b3305e",
+      "sizeBytes": 44458
     },
     {
       "id": "migu",
@@ -566,8 +580,8 @@
       },
       "iconUrl": "icons/migu.png",
       "url": "packages/migu.codaplugin",
-      "sha256": "dea7c8e17781eaee5450e13fef44a6231fa06613c6e45896857d4a738da08568",
-      "sizeBytes": 21875
+      "sha256": "5f69f656986da0a12a9cf83831c581c36c15fbabca6019fb0660fc69527e33b9",
+      "sizeBytes": 21894
     },
     {
       "id": "kuwo",
@@ -673,8 +687,8 @@
       },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "226f404e47ec04d91b321b293ec6b6a375dda6b556c37e0c73c95de02efdf0b0",
-      "sizeBytes": 41014
+      "sha256": "ab121bd576f7d61fc20757c25962f1c54e86faf6e652fb77a257180a86db43d5",
+      "sizeBytes": 41075
     },
     {
       "id": "qishui",
@@ -774,8 +788,8 @@
       },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "abf6ba47474d9b6bdac5ac83ceaab0a20d1056ac7e2bf878ef765c2740c813f0",
-      "sizeBytes": 26240
+      "sha256": "a910a974a02079b881e773c1065b970687a8270d9ea59801bf8928fb1c71b024",
+      "sizeBytes": 26312
     },
     {
       "id": "bilibili",
@@ -1041,8 +1055,8 @@
       },
       "iconUrl": "icons/ccmixter.png",
       "url": "packages/ccmixter.codaplugin",
-      "sha256": "4721e926cf32079c238c1a23718305e244bca9b2480003c14946686285c9632c",
-      "sizeBytes": 28055
+      "sha256": "3433dae154e8d9611e0c6151107904602ec65f7252643834a2c76edc2aad153e",
+      "sizeBytes": 28077
     }
   ]
 }
