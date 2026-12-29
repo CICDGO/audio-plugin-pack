@@ -298,6 +298,84 @@ for (const response of [
 routes.set('/v6/priv_url', v6(child));
 assert.equal((await playback.getAudioSource(queued, 'exhigh')).url, base.url);
 assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: 'd'.repeat(32) } }, 'lossless')).url, base.url);
+
+// V5 已确认标准整曲的录音 ID。V6 即便父子内部一致也必须匹配，顺序不得影响选曲。
+const group = (id, url) => ({ ...parent, album_audio_id: id, name: '甲 - 星海',
+  relate_goods: [{ ...child, album_audio_id: id, info: { ...child.info, tracker_url: [url] } }] });
+const seven = group('7', wrong.url);
+const eight = group(8, lossless.url);
+routes.set('/v5/url', reply({ ...base, std_hash: queued.id, album_audio_id: '8' }));
+for (const [data, expected] of [[[seven], base.url], [[seven, eight], lossless.url], [[eight, seven], lossless.url]]) {
+  routes.set('/v6/priv_url', reply({ status: 1, data }));
+  calls.length = 0;
+  const hit = await playback.getAudioSource(queued, 'lossless');
+  assert.equal(hit.url, expected);
+  assert.equal(hit.quality, expected === base.url ? 'standard' : 'lossless');
+  const request = calls.find(c => c.pathname === '/v6/priv_url');
+  assert.equal(JSON.parse(request.options.body).resource.album_audio_id, '8');
+}
+assert.equal(queued.data, null);
+// V5 仅给 std_hash 时也能确认录音。即使子项 hash 已知，也不可忽略父容器与该录音冲突。
+routes.set('/v5/url', reply({ ...base, hash: undefined, std_hash: queued.id, album_audio_id: '8' }));
+routes.set('/v6/priv_url', reply({ data: [seven] }));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+routes.set('/v6/priv_url', v6({ ...child, album_audio_id: undefined }));
+assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: sq } }, 'lossless')).url, base.url);
+routes.set('/v6/priv_url', v6({ info: child.info }, { ...parent, album_audio_id: '8' }));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url, '父级 ID 不能单独证明子项身份');
+routes.set('/v5/url', reply(base));
+routes.set('/v6/priv_url', reply({ data: [seven] }));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).url, wrong.url, '录音 ID 不跨调用缓存');
+
+// 字符串或数值零都只是占位。归一化后各字段必须指向同一码率。
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const rates of [{ bitRate: '0', bitrate: 128000 }, { bitRate: 0, bitrate: 128000 }, { bitRate: '0', br: 128 },
+  { bitRate: 848000, bitrate: 848, br: '128' }, { bitRate: 848, bitrate: 900000 }]) {
+  routes.set('/v5/url', reply({ ...v5, ...rates }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, undefined, JSON.stringify(rates));
+}
+for (const [rates, expected] of [[{ bitRate: '0', bitrate: 0 }, 0], [{ bitRate: '0', bitrate: 848, br: '848000' }, 848000]]) {
+  routes.set('/v5/url', reply({ ...v5, ...rates }));
+  const hit = await playback.getAudioSource(queued, 'lossless');
+  assert.equal(hit.quality, 'lossless');
+  assert.equal(hit.bitrate, expected);
+}
+routes.set('/v5/url', reply({ ...v5, bitRate: '0', br: 128000 }));
+assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: sq } }, 'lossless')).quality, 'standard');
+routes.set('/v5/url', reply(base));
+for (const bad of [{ br: 128 }, { bitrate: 128000 }, { info: { ...child.info, bitRate: '0', br: '128' } }]) {
+  routes.set('/v6/priv_url', v6({ ...child, ...bad }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+}
+
+const english = { ...queued, title: 'Starlight' };
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const fileName of ['Moonlight Sonata', 'Starlight (Remix)', 'Moonlight.mp3', 'Starlight (Live)']) {
+  routes.set('/v5/url', reply({ ...v5, fileName }));
+  assert.equal((await playback.getAudioSource(english, 'lossless')).url, undefined, fileName);
+}
+for (const fileName of ['Starlight', sq + '.flac', 'Q1dCNEZmZ0Z3cVl0T3k5UQ==.flac']) {
+  routes.set('/v5/url', reply({ ...v5, fileName }));
+  assert.equal((await playback.getAudioSource(english, 'lossless')).url, lossless.url, fileName);
+}
+routes.set('/v5/url', reply(base));
+const unnamed = { ...child, name: undefined };
+const liveQueue = { ...queued, data: { version: 'Live', sqHash: sq } };
+for (const [track, containerName] of [[queued, '甲 - 异曲'], [queued, '甲 - 星海 (Live)'],
+  [{ ...queued, data: { sqHash: sq } }, '甲 - 星海 (Live)'], [liveQueue, '甲 - 星海 (原版)']]) {
+  routes.set('/v6/priv_url', v6(unnamed, { ...parent, name: containerName }));
+  assert.equal((await playback.getAudioSource(track, 'lossless')).url, base.url, containerName);
+}
+routes.set('/v6/priv_url', v6(unnamed, { ...parent, name: '甲 - 星海 (Live)' }));
+assert.equal((await playback.getAudioSource(liveQueue, 'lossless')).url, lossless.url);
+for (const bad of [{ std_hash: hq }, { info: { ...child.info, std_hash: hq } }, { name: 'Moonlight Sonata' }]) {
+  const invalid = { ...child, ...bad, info: { ...child.info, ...bad.info, tracker_url: [wrong.url] } };
+  routes.set('/v6/priv_url', v6(invalid));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+  const good = { ...child, info: { ...child.info, std_hash: queued.id.toLowerCase() } };
+  routes.set('/v6/priv_url', reply({ data: [{ ...parent, relate_goods: [invalid, good] }] }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, lossless.url);
+}
 auth.logout();
 // 验证非整页对齐 offset（如首屏 24/36 后接 limit 30/50）不漏专辑/漏歌曲也不提前终止。
 const catalog = caps['catalog@1'];
