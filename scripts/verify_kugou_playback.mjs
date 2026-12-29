@@ -55,7 +55,7 @@ assert.equal(album.tracks[0].album.id, albumId);
 // 临时错误和缺失数据不能把下一次会员查询短路为非会员。
 for (const failure of [reply({}, 503), reply({ status: 0 }), reply({ data: {} })]) {
   routes.set('/v1/get_union_vip', failure);
-  assert.equal(await auth.getMembership(), null);
+  await assert.rejects(auth.getMembership(), /会员状态暂时无法确认/);
 }
 routes.set('/v1/get_union_vip', reply({ data: { busi_vip: [
   { is_vip: 0, vip_type: 6, vip_token: 'expired' },
@@ -70,7 +70,7 @@ routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
   status: 0, _errno: 0, info: standard,
   relate_goods: [
     { status: 0, _errno: 0, info: { url: 'https://media.invalid/fake-flac', bitrate: 128, duration: 215, extname: 'flac' } },
-    { status: 0, _errno: 0, info: lossless },
+    { status: 0, _errno: 0, hash: 'LOSSLESS', info: lossless },
   ],
 }] }));
 calls.length = 0;
@@ -94,10 +94,11 @@ routes.set('/v5/url', reply({ status: 1 }));
 assert.equal((await playback.getAudioSource(song, 'standard')).url, standard.url);
 
 routes.set('/app/i/getSongInfo.php', reply({ status: 1 }));
+routes.set('/i/v2/', reply({ status: 1 }));
 for (const entry of [
   { ...standard, info: { is_free_part: 1 } },
   { is_free_part: 1, info: { ...standard, is_free_part: 0 } },
-  { free_part: 1, relate_goods: [{ info: standard }] },
+  { free_part: 1, relate_goods: [{ hash: 'BASE', info: standard }] },
   { status: 0, _errno: 0, info: { ...standard, tracker_type: 'part' } },
 ]) {
   routes.set('/v6/priv_url', reply({ data: [entry] }));
@@ -105,7 +106,7 @@ for (const entry of [
 }
 routes.set('/v6/priv_url', reply({ data: [] }));
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'vip_required');
-for (const path of ['/v5/url', '/v6/priv_url', '/app/i/getSongInfo.php']) routes.set(path, reply(standard, 503));
+for (const path of ['/v5/url', '/v6/priv_url', '/app/i/getSongInfo.php', '/i/v2/']) routes.set(path, reply(standard, 503));
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'network_error');
 
 // 公开响应不能覆盖明确的会话拒绝，也不能收到已被拒绝的凭据。
@@ -120,12 +121,138 @@ for (const denial of [reply({ error_code: 20018, ...standard }), reply(standard,
   assert.equal(calls[1].options.headers.Cookie, undefined);
 }
 auth.restoreSession({ cookie: 'userid=0; token=offline' });
-assert.equal(auth.getProfile(), null);
+assert.equal(await auth.getProfile(), null);
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'login_required');
 assert.equal(calls.at(-1).options.headers.Cookie, undefined);
 assert.deepEqual(Array.from(await playback.getTrackQualities(), (item) => item.selectable), [false, false, true]);
 auth.logout();
 assert.equal((await playback.getAudioSource(song, 'standard')).url, standard.url);
+// 上游排序原样保留，实际播放的每个候选必须与所选条目一致。
+routes.set('/api/v3/search/song', reply({ data: { info: [
+  { hash: 'SHORT', filename: '甲 - 测试', duration: 120, hot: 1 },
+  { hash: 'BASE', filename: '甲 - 测试 (with 乙)', timelength: 270000, hot: 9000, sqhash: 'SQ', hqhash: 'HQ' },
+] } }));
+const results = (await caps['search@1'].searchSongs('测试', 2)).items;
+assert.deepEqual(Array.from(results, s => s.id), ['SHORT', 'BASE']);
+const original = results[1];
+assert.equal(original.durationMs, 270000);
+const wrong = { url: 'https://media.invalid/wrong', timelength: 120000, bitrate: 960, extname: 'flac' };
+const valid = { url: 'https://media.invalid/correct', duration: 268, hash: 'BASE', bitrate: 128, filename: '甲 - 测试.mp3' };
+routes.set('/app/i/getSongInfo.php', reply(wrong));
+routes.set('/i/v2/', reply({ ...wrong, timelength: 120 }));
+routes.set('/v6/priv_url', reply({ data: [{ info: wrong }] }));
+const blocked = await playback.getAudioSource(original, 'standard');
+assert.equal(blocked.unavailable, true);
+assert.equal(blocked.url, undefined);
+routes.set('/i/v2/', reply(valid));
+assert.equal((await playback.getAudioSource(original, 'standard')).url, valid.url);
+auth.restoreSession(credentials);
+routes.set('/v5/url', reply(wrong));
+routes.set('/i/v2/', reply(wrong));
+for (const quality of ['lossless', 'exhigh', 'standard']) {
+  const result = await playback.getAudioSource(original, quality);
+  assert.equal(result.unavailable, true);
+  assert.equal(result.url, undefined);
+}
+routes.set('/v5/url', reply(valid));
+const candidate = { hash: 'sq', url: 'https://media.invalid/full', timeLength: 270, bitrate: 980, extname: 'flac' };
+for (const mismatch of [
+  { timelength: 120000 }, { duration: 120 }, { durationMs: 420000 }, { hash: 'UNKNOWN' },
+  { hash: undefined }, { songName: '另一首歌' }, { singername: '丙' }, { filename: '丙 - 测试.flac' },
+  ...['伴奏', '钢琴', '纯音乐', 'Instrumental', '片段', '翻奏'].map(v => ({ filename: '测试 (' + v + ')' })),
+]) {
+  routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [{ info: { ...candidate, ...mismatch } }] }] }));
+  const hit = await playback.getAudioSource(original, 'lossless');
+  assert.equal(hit.url, valid.url, JSON.stringify(mismatch));
+  assert.equal(hit.quality, 'standard');
+}
+routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [
+  { duration: 120, info: { ...candidate, duration: 270, url: wrong.url } },
+  { info: { ...candidate, url: undefined, backup_url: [candidate.url] } },
+] }] }));
+assert.equal((await playback.getAudioSource(original, 'lossless')).url, candidate.url);
+routes.set('/v5/url', reply({ ...candidate, songname: '测试 (钢琴版)', singername: '甲' }));
+assert.equal((await playback.getAudioSource({ ...original, title: '测试 (钢琴版)' }, 'lossless')).url, candidate.url);
+
+// 一条响应内的录音 ID 必须相互一致，首个匹配字段不能掩盖后续冲突。
+const identifiedSong = { ...original, artistId: '123', data: { ...original.data, albumAudioId } };
+const direct = { ...candidate, hash: undefined, songname: '测试', singername: '甲', album_audio_id: albumAudioId };
+const conflict = { MixSongID: '9007199254740997' };
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const mismatch of [conflict, { mixsongid: '655' }, { audio_id: 655 }, { singerid: 456 }, { artistId: '456' },
+  { singerinfo: [{ id: 456, name: '甲' }] }, { version: 'Live' }, { version: '现场版' }]) {
+  routes.set('/v5/url', reply({ ...direct, ...mismatch }));
+  const result = await playback.getAudioSource(identifiedSong, 'lossless');
+  assert.equal(result.unavailable, true, 'V5 必须拦截 ' + JSON.stringify(mismatch));
+  assert.equal(result.url, undefined);
+}
+routes.set('/v5/url', reply({ ...direct, ...conflict }));
+assert.equal((await playback.getAudioSource(original, 'lossless')).unavailable, true);
+routes.set('/v5/url', reply({ ...direct, MixSongID: albumAudioId, singerid: '123', audio_id: '0' }));
+assert.equal((await playback.getAudioSource(identifiedSong, 'lossless')).url, candidate.url);
+routes.set('/v5/url', reply({ ...direct, version: 'Live' }));
+assert.equal((await playback.getAudioSource({ ...identifiedSong, version: 'Live' }, 'lossless')).url, candidate.url);
+
+routes.set('/v5/url', reply(valid));
+for (const entry of [{ info: { ...direct, ...conflict } }, { ...conflict, info: direct },
+  { relate_goods: [{ ...direct, ...conflict }] }, { info: { ...direct, singer_id: 456 } }, { info: { ...direct, version: 'LIVE' } }]) {
+  routes.set('/v6/priv_url', reply({ data: [entry] }));
+  const result = await playback.getAudioSource(identifiedSong, 'lossless');
+  assert.equal(result.url, valid.url, 'V6 冲突不应覆盖标准整曲');
+  assert.equal(result.quality, 'standard');
+}
+
+// 多顶层项中无标识父容器不能直接播放，SQ 子项仍须独立核验，且不能越过父级权限。
+const container = { info: direct, relate_goods: [{ info: candidate }] };
+const multi = (parent) => reply({ data: [{ hash: 'OTHER', info: wrong }, parent] });
+routes.set('/v6/priv_url', multi({ ...container, info: { ...candidate, hash: undefined, url: wrong.url } }));
+const sqHit = await playback.getAudioSource(identifiedSong, 'lossless');
+assert.equal(sqHit.url, candidate.url);
+assert.equal(sqHit.quality, 'lossless');
+assert.equal(sqHit.isTrial, false);
+for (const parent of [{ _errno: 8 }, { status: -1 }, { info: { error_code: 8 } }, { free_part: 1 },
+  { info: { tracker_type: 'part' } }, { info: { duration: 60 } }, { url: 'https://example.test/yp/p_0_60/demo.mp3' },
+  { relate_goods: [{ info: direct, ...conflict }] }]) {
+  routes.set('/v6/priv_url', multi({ relate_goods: container.relate_goods, ...parent }));
+  assert.equal((await playback.getAudioSource(identifiedSong, 'lossless')).url, valid.url, JSON.stringify(parent));
+}
+routes.set('/v5/url', reply({ status: 1 }));
+routes.set('/v6/priv_url', multi({ is_free_part: 1, relate_goods: container.relate_goods }));
+const restricted = await playback.getAudioSource(identifiedSong, 'lossless');
+assert.equal(restricted.url, candidate.url);
+assert.equal(restricted.isTrial, true);
+
+// 搜索返回项原样传给播放接口。标题、歌手、录音 ID 和时长相同时，仍须保留独立版本。
+const sea = { filename: '甲 - 星海', hash: 'BASE', sqhash: 'SQ', album_audio_id: 7, singerid: 10, duration: 270 };
+routes.set('/api/v3/search/song', reply({ data: { info: [{ ...sea, version: 'Live' }, sea] } }));
+const [liveTrack, studioTrack] = (await caps['search@1'].searchSongs('星海', 2)).items;
+routes.set('/api/v3/search/song', reply({ data: { info: [] } }));
+routes.set('/song_search_v2', reply({ data: { lists: [{
+  FileName: sea.filename, FileHash: sea.hash, SQFileHash: sea.sqhash, MixSongID: 7, SingerId: 10, duration: 270, Version: '现场版',
+}] } }));
+const [webLive] = (await caps['search@1'].searchSongs('星海', 1)).items;
+for (const [selected, returnedVersion, matches] of [
+  [liveTrack, 'Live', true], [webLive, 'Live', true], [studioTrack, 'Live', false],
+  [liveTrack, '原版', false], [studioTrack, '原版', true],
+]) {
+  assert.equal(selected.title, '星海');
+  const sq = { ...candidate, album_audio_id: 7, singerid: 10, filename: sea.filename, version: returnedVersion };
+  routes.set('/v5/url', reply(sq));
+  routes.set('/v6/priv_url', reply({ data: [] }));
+  calls.length = 0;
+  const directHit = await playback.getAudioSource(selected, 'lossless');
+  assert.equal(calls[0].pathname, '/v5/url');
+  routes.set('/v5/url', reply({ ...valid, filename: sea.filename, duration: 270 }));
+  routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [{ info: sq }] }] }));
+  calls.length = 0;
+  const relatedHit = await playback.getAudioSource(selected, 'lossless');
+  assert.ok(calls.some(c => c.pathname === '/v6/priv_url'));
+  assert.deepEqual([directHit.url, relatedHit.url], matches ? [sq.url, sq.url] : [undefined, valid.url]);
+  assert.deepEqual([directHit.quality, relatedHit.quality], matches ? ['lossless', 'lossless'] : [undefined, 'standard']);
+}
+assert.equal(liveTrack.data.version, 'Live');
+assert.equal(webLive.data.version, '现场版');
+auth.logout();
 // 验证非整页对齐 offset（如首屏 24/36 后接 limit 30/50）不漏专辑/漏歌曲也不提前终止。
 const catalog = caps['catalog@1'];
 const allAlbums = Array.from({ length: 45 }, (_, i) => ({ albumid: String(i + 1), albumname: 'A' + (i + 1), singername: 'S' }));

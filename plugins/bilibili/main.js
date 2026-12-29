@@ -107,6 +107,7 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let sessionVersion = 0;
 
   async function ensureGuestCookie() {
     if (savedCookie) return savedCookie;
@@ -125,22 +126,31 @@ function activate(coda) {
     const ck = cookieOverride !== undefined ? cookieOverride : savedCookie;
     if (ck) headers.Cookie = ck;
     const res = await coda.net.fetch(url, { cookies: false, headers, timeout: timeout || 9000 });
+    if (res.ok === false) throw new Error('哔哩哔哩请求失败');
     return { data: await res.json(), setCookies: collectSetCookies(res) };
   }
 
-  async function fetchProfileAndMembership(creds) {
-    const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-    if (!ck) return { profile: null, membership: null };
+  async function fetchProfileAndMembership(creds, strict = false) {
+    const ck = String(creds?.cookie ?? savedCookie).trim();
+    if (!getCookieVal(ck, 'SESSDATA')) return { profile: null, membership: null };
     try {
       const { data } = await apiGet('https://api.bilibili.com/x/web-interface/nav', ck, 8000);
       const nav = data && data.data;
-      if (!nav || nav.isLogin !== true) return { profile: null, membership: null };
+      if (!nav || Number(data.code || 0) !== 0) throw new Error('账号资料不可用');
+      if (nav.isLogin !== true) return { profile: null, membership: null };
+      // 已过期账号可能仍有标签，会员有效性只看官方状态字段。
+      const status = nav.vip?.status ?? nav.vipStatus ?? nav.vip_status ?? nav.vip?.isVip;
+      const isVip = status == null ? undefined : Number(status) === 1;
+      if (strict && isVip == null) throw new Error('缺少会员状态');
       const vipLabel = nav.vip && nav.vip.label && nav.vip.label.text ? String(nav.vip.label.text).trim() : '';
       return {
-        profile: { id: String(nav.mid || 0), nickname: String(nav.uname || 'B站听友'), avatarUrl: normalizeUrl(nav.face || '') },
-        membership: vipLabel ? { isVip: true, label: vipLabel } : null,
+        profile: { id: String(nav.mid || 0), isVip, nickname: String(nav.uname || 'B站听友'), avatarUrl: normalizeUrl(nav.face || '') },
+        membership: isVip ? { isVip: true, label: vipLabel || '大会员' } : null,
       };
-    } catch (_e) { return { profile: null, membership: null }; }
+    } catch (_e) {
+      if (strict) throw new Error('哔哩哔哩会员状态暂时无法确认');
+      return { profile: null, membership: null };
+    }
   }
 
   async function searchSongs(keyword, limit) {
@@ -332,8 +342,63 @@ function activate(coda) {
         },
       },
       'coda.comments@1': {
+        async postComment(input) {
+          const trackId = typeof input?.trackId === 'string' ? input.trackId.trim() : '';
+          const content = typeof input?.content === 'string' ? input.content.trim() : '';
+          const reply = typeof input?.replyToCommentId === 'string' ? input.replyToCommentId.trim() : '';
+          const validId = (id) => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9]\d*$/.test(id);
+          if (!/^BV[A-Za-z0-9]+(?:#[1-9]\d*)?$/.test(trackId) || !content || [...content].length > 1000
+            || (input.replyToCommentId !== undefined && (!validId(reply) || reply.length > 256))) {
+            return { ok: false, code: 'invalid_comment', error: '评论参数无效' };
+          }
+          const login = { ok: false, code: 'login_required', error: '请先登录后再发表评论' };
+          const changed = { ok: false, code: 'account_changed', error: '账号已变化，请刷新评论' };
+          const failed = { ok: false, code: 'comment_failed', error: '未确认发表结果，请刷新评论' };
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          const csrf = getCookieVal(cookie, 'bili_jct');
+          if (!getCookieVal(cookie, 'SESSDATA') || !csrf) return login;
+          try {
+            const bvid = trackId.split('#')[0];
+            const headers = { 'User-Agent': UA, Referer: BILI_REFERER, Origin: 'https://www.bilibili.com', Cookie: cookie };
+            const view = await coda.net.fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid),
+              { cookies: false, headers, redirect: 'manual', timeout: 3000 });
+            if (view.status === 401) return login;
+            if (!isHttpOk(view)) return failed;
+            const metadata = await view.json();
+            if (version !== sessionVersion) return changed;
+            if (Number(metadata?.code) === -101) return login;
+            const aid = metadata?.data?.aid;
+            if (String(metadata?.code) !== '0' || !validId(aid) || metadata.data.bvid !== bvid) return failed;
+            const form = { type: '1', oid: String(aid), message: content, plat: '1', csrf };
+            // 评论列表只暴露根评论，直接回复时 root 与 parent 指向同一条。
+            if (reply) { form.root = reply; form.parent = reply; }
+            const res = await coda.net.fetch('https://api.bilibili.com/x/v2/reply/add', {
+              method: 'POST', cookies: false, headers, form, redirect: 'manual', timeout: 6000,
+            });
+            if (version !== sessionVersion) return changed;
+            if (res.status === 401) return login;
+            if (!isHttpOk(res)) return failed;
+            const body = await res.json();
+            if (version !== sessionVersion) return changed;
+            if ([-101, -111, 401].includes(Number(body?.code))) return login;
+            const item = body?.data?.reply;
+            const id = item?.rpid_str || item?.rpid;
+            const text = item?.content?.message;
+            if (String(body?.code) !== '0' || body.data?.need_captcha || !validId(id)
+              || typeof text !== 'string' || !text.trim() || (item.oid && String(item.oid) !== form.oid)
+              || (body.data.rpid_str && body.data.rpid_str !== String(id))) return failed;
+            const uid = getCookieVal(cookie, 'DedeUserID');
+            if (uid && item.mid && uid !== String(item.mid)) return failed;
+            return {
+              id: String(id), content: text.trim(), time: Number(item.ctime) * 1000 || Date.now(),
+              likedCount: Number(item.like) || 0,
+              user: { nickname: String(item.member?.uname || 'B站听友'), avatarUrl: normalizeUrl(item.member?.avatar) },
+            };
+          } catch (_e) { return version === sessionVersion ? failed : changed; }
+        },
         async getComments(song, sort, offset, limit) {
-          const bvid = song && song.id ? String(song.id).trim() : '';
+          const bvid = song && song.id ? String(song.id).trim().split('#')[0] : '';
           if (!bvid) return { items: [], total: 0, hasMore: false };
           let aid = Number((song.data && song.data.aid) || 0) || 0;
           if (aid <= 0) {
@@ -353,7 +418,7 @@ function activate(coda) {
             const m = r.member || {};
             const ctime = Number(r.ctime || 0) || 0;
             return {
-              id: String(r.rpid || ''),
+              id: String(r.rpid_str || r.rpid || ''),
               content,
               likedCount: Number(r.like || 0) || 0,
               time: ctime * 1000,
@@ -387,7 +452,7 @@ function activate(coda) {
           }
           if (cid <= 0) return { unavailable: true, reason: 'unavailable', message: '未能获取该投稿的分 P 音频信息' };
           const { data } = await apiGet('https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(bvid) + '&cid=' + cid + '&fnval=16&fourk=1', undefined, 10000);
-          const dash = (data && data.data && data.data.dash) || {};
+          const dash = Number(data?.code || 0) === 0 ? data?.data?.dash || {} : {};
           const toArray = (value) => (Array.isArray(value) ? value : (value && typeof value === 'object' ? [value] : []))
             .filter((item) => item && (item.baseUrl || item.base_url || item.backupUrl || item.backup_url));
           const withUrls = (item) => {
@@ -443,7 +508,7 @@ function activate(coda) {
             bitrate: bw,
             backupUrls: selected.urls.slice(1),
             headers: { Referer: BILI_REFERER, 'User-Agent': UA },
-            isTrial: false,
+            isTrial: Number(data.data.is_preview ?? data.data.isPreview) === 1,
             resolvedBy: '哔哩哔哩音乐',
           };
         },
@@ -469,6 +534,7 @@ function activate(coda) {
               const pairs = q.split('&').filter((seg) => allow[seg.split('=')[0]]);
               if (pairs.length > 0) finalCookie = pairs.join('; ');
             }
+            sessionVersion++;
             savedCookie = finalCookie;
             return { status: 'confirmed', message: 'B 站登录成功', credentials: { cookie: finalCookie } };
           }
@@ -477,10 +543,16 @@ function activate(coda) {
           return { status: 'waiting', message: '等待手机 B 站扫码' };
         },
         cancelQr() {},
-        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
+        validate(creds) { return Boolean(getCookieVal(creds?.cookie, 'SESSDATA')); },
+        restoreSession(creds) {
+          sessionVersion++;
+          const cookie = String(creds?.cookie || '').trim();
+          savedCookie = getCookieVal(cookie, 'SESSDATA') ? cookie : '';
+          return Boolean(savedCookie);
+        },
         async getProfile(creds) { return (await fetchProfileAndMembership(creds)).profile; },
-        async getMembership(creds) { return (await fetchProfileAndMembership(creds)).membership; },
-        logout() { savedCookie = ''; },
+        async getMembership(creds) { return (await fetchProfileAndMembership(creds, true)).membership; },
+        logout() { sessionVersion++; savedCookie = ''; },
       },
       'library@1': {
         async getUserPlaylists() {

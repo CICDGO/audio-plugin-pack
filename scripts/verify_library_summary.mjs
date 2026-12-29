@@ -52,7 +52,7 @@ export async function verifyLibrarySummary(id, runtime) {
   };
   coda.storage.set('amp_dev_token', 'offline-fixture'.repeat(8));
   coda.storage.set('amp_dev_token_at', Date.now());
-  const cookie = 'uin=1; userid=1; token=offline; media-user-token=offline-fixture-for-tests';
+  const cookie = 'uin=1; userid=1; token=offline; MUSIC_U=offline; SESSDATA=offline; qqmusic_key=offline; media-user-token=offline-fixture-for-tests';
   await caps['auth@1'].restoreSession({ cookie });
   const rows = await getUserPlaylists();
   assert.equal(requests.length, EXPECTED_CALLS[id], '歌单摘要触发额外请求');

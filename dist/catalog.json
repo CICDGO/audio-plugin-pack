@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798477172610,
+  "updatedAt": 1798557779659,
   "plugins": [
     {
       "id": "itunes",
@@ -123,9 +123,9 @@
       "sourceId": "netease",
       "name": "网易云音乐",
       "shortName": "网易云",
-      "version": "1.0.7",
+      "version": "1.0.9",
       "author": "Community Contributors",
-      "description": "热歌推荐、聚合搜歌、六档音质与官方 EAPI 取流兜底、双语歌词、听友热评；支持扫码、验证码与密码登录同步歌单",
+      "description": "热歌推荐、聚合搜歌、六档音质与官方 EAPI 取流兜底、双语歌词、听友热评、登录后发表评论与回复，支持扫码、验证码与密码登录同步歌单",
       "brandColor": "#E60026",
       "palette": [
         "#E60026",
@@ -255,17 +255,17 @@
       },
       "iconUrl": "icons/netease.png",
       "url": "packages/netease.codaplugin",
-      "sha256": "7243fa7774f1eb8ef339fa2861a16c5882e7051bc9fa9dca49a6f11805049762",
-      "sizeBytes": 28673
+      "sha256": "dfc9efa2d3045aaa857c487894786665926f3ca852bf6c38066e979fdfbb432e",
+      "sizeBytes": 29898
     },
     {
       "id": "qqmusic",
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.10",
+      "version": "1.1.14",
       "author": "Community Contributors",
-      "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词与听友热评；支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
+      "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词、听友热评与登录后发表评论，支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
       "palette": [
         "#22C55E",
@@ -309,7 +309,7 @@
           {
             "id": "exhigh",
             "label": "极高音质",
-            "detail": "320 kbps（登录可用）",
+            "detail": "320 kbps（以平台授权为准）",
             "badge": "320k",
             "bitrateKbps": 320,
             "requiresVip": true,
@@ -368,15 +368,15 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "b7b048d0a6b6363fb4ac75e02d27b892320dc210d9702fc705161e7326ef5fa5",
-      "sizeBytes": 41799
+      "sha256": "093fab2f4207c4bb4383a7cf42e09313b629ab01087599884c482c8c7c70269d",
+      "sizeBytes": 45533
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.2.1",
+      "version": "1.2.5",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
       "brandColor": "#0088FF",
@@ -420,7 +420,7 @@
           {
             "id": "exhigh",
             "label": "极高音质",
-            "detail": "320 kbps（登录可用）",
+            "detail": "320 kbps（以平台授权为准）",
             "badge": "320k",
             "bitrateKbps": 320,
             "requiresVip": true,
@@ -476,15 +476,15 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "639f0a0a4e7478bc1d78232ca024113ecc1898d601036afaf425d9284dd5c522",
-      "sizeBytes": 34000
+      "sha256": "25ceaf3cbb193a0bb116e475d88425dbeb7c0fb454a574dc3c3d5b65157de981",
+      "sizeBytes": 36676
     },
     {
       "id": "migu",
       "sourceId": "migu",
       "name": "咪咕音乐",
       "shortName": "咪咕",
-      "version": "1.1.1",
+      "version": "1.1.3",
       "author": "Community Contributors",
       "description": "咪咕尖叫热榜、精选歌单、全网搜索、歌手/专辑/歌单详情、SQ/HQ/PQ 取流、官方加密响应解码、listenSong 兜底与同步歌词",
       "brandColor": "#E11D48",
@@ -526,7 +526,7 @@
           {
             "id": "exhigh",
             "label": "极高音质",
-            "detail": "HQ 320 kbps（登录可用）",
+            "detail": "HQ 320 kbps（以平台授权为准）",
             "badge": "320k",
             "bitrateKbps": 320,
             "requiresVip": true,
@@ -580,15 +580,15 @@
       },
       "iconUrl": "icons/migu.png",
       "url": "packages/migu.codaplugin",
-      "sha256": "059d1a3b31b6160abe6a4377da2f6925fe2cb4a3160517e20de59d4983f85a0b",
-      "sizeBytes": 20873
+      "sha256": "5197538f83b8a8293033687c606cedb479a94cf086ef7d4db99645a105290a4f",
+      "sizeBytes": 21674
     },
     {
       "id": "kuwo",
       "sourceId": "kuwo",
       "name": "酷我音乐",
       "shortName": "酷我",
-      "version": "1.2.1",
+      "version": "1.2.3",
       "author": "Community Contributors",
       "description": "酷我飙升热榜、精选歌单、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、无损 FLAC 与 320K 取流、同步歌词、听友热评与账号歌单同步",
       "brandColor": "#F59E0B",
@@ -687,15 +687,15 @@
       },
       "iconUrl": "icons/kuwo.png",
       "url": "packages/kuwo.codaplugin",
-      "sha256": "0ff4fdb57f4fe3663dff667765e2948705105293ff983242c88ceafd1e1aa6a1",
-      "sizeBytes": 40404
+      "sha256": "eb978c71f05cc4f3c57264cdae8712ee055fed7d8f7df3a8e13ba3a456510f3c",
+      "sizeBytes": 40867
     },
     {
       "id": "qishui",
       "sourceId": "qishui",
       "name": "汽水音乐",
       "shortName": "汽水",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "author": "Community Contributors",
       "description": "汽水潮流热歌榜、精选歌单、逐字歌词与听友热评；部署 Hub 后可启用会员原声解码。",
       "brandColor": "#10B981",
@@ -788,17 +788,17 @@
       },
       "iconUrl": "icons/qishui.png",
       "url": "packages/qishui.codaplugin",
-      "sha256": "ef08dcca6ce906da77074572f308548c4864513ad2af926380bca2cf502cf1cd",
-      "sizeBytes": 26083
+      "sha256": "2b81860fae034ed158334a6cb88faf7295679a22b13b489cedc51b304ccd41c8",
+      "sizeBytes": 26118
     },
     {
       "id": "bilibili",
       "sourceId": "bilibili",
       "name": "哔哩哔哩音乐",
       "shortName": "B站音乐",
-      "version": "1.2.0",
+      "version": "1.2.2",
       "author": "Community Contributors",
-      "description": "B 站音乐区排行榜、UP 主与音乐搜索、FLAC/杜比/高码 DASH 音频流、多 P 展开、视频热评与收藏夹同步",
+      "description": "B 站音乐区排行榜、UP 主与音乐搜索、FLAC/杜比/高码 DASH 音频流、多 P 展开、视频热评、登录后发表评论与回复、收藏夹同步",
       "brandColor": "#FB7299",
       "palette": [
         "#FB7299",
@@ -876,7 +876,7 @@
         ],
         "playback": {
           "strictSourceOnly": true,
-          "mayReturnTrial": false,
+          "mayReturnTrial": true,
           "formats": [
             "flac",
             "m4s",
@@ -910,8 +910,8 @@
       },
       "iconUrl": "icons/bilibili.png",
       "url": "packages/bilibili.codaplugin",
-      "sha256": "ad76d991fa86d045bd78c1a59c1fec8ec2aa3c223a04a7535776c5c595fbff89",
-      "sizeBytes": 21402
+      "sha256": "16861f63aa0f28857bfae62bd171b48afe92bcf7b93ea48ff0ef8eb2b194e496",
+      "sizeBytes": 22759
     },
     {
       "id": "audius",

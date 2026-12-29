@@ -385,6 +385,24 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let incompleteSession = false;
+  let membershipCache = null;
+  let sessionVersion = 0;
+
+  function setSession(cookie, incomplete = false) {
+    sessionVersion++;
+    savedCookie = cookie;
+    incompleteSession = incomplete;
+    membershipCache = null;
+  }
+
+  function revokeSession(cookie, version) {
+    const active = extractAuthContext(savedCookie);
+    const rejected = extractAuthContext(cookie);
+    if (version === sessionVersion && active.isLoggedIn && rejected.uin === active.uin
+      && rejected.musicKey === active.musicKey) setSession('', true);
+    throw Object.assign(new Error('QQ 音乐账号授权失效'), { code: 'login_required' });
+  }
   const qrSessions = {};
   const localSessions = {};
 
@@ -470,24 +488,55 @@ function activate(coda) {
     return (sip.endsWith('/') ? sip : sip + '/') + String(purl).replace(/^\/+/, '');
   }
 
-  async function resolveSongMediaMid(song) {
-    const mid = song && song.id ? String(song.id).trim() : '';
-    const cached = song && song.data && song.data.mediaMid ? String(song.data.mediaMid).trim() : '';
-    if (cached) return cached;
-    if (!mid) return '';
+  function matchingIds(expected, values, required = false) {
+    const ids = values.filter((id) => id != null);
+    return (!required || ids.length > 0) && ids.every((id) => String(id).trim() === expected);
+  }
+
+  async function resolveSongMedia(mid, knownId, cookie, timeout, replacing) {
     try {
-      const { data } = await postMusicu({
+      const { data, res } = await postMusicu({
         comm: { ct: 24, cv: 0 },
         req: { module: 'music.pf_song_detail_svr', method: 'get_song_detail_yqq', param: { song_mid: mid } },
-      }, '');
-      const mediaMid = data && data.req && data.req.data && data.req.data.track_info && data.req.data.track_info.file && data.req.data.track_info.file.media_mid;
-      return String(mediaMid || mid).trim();
+      }, cookie, timeout);
+      if (!isHttpOk(res) || Number(data?.code || 0) !== 0 || Number(data?.req?.code || 0) !== 0) return null;
+      const track = data?.req?.data?.track_info;
+      if (!track || !matchingIds(mid, [track.mid, track.songmid, track.song_mid], replacing)) return null;
+      const songId = String(knownId || track.id || track.songid || track.songId || '').trim();
+      if (songId && !matchingIds(songId, [track.id, track.songid, track.songId, track.song_id], replacing)) return null;
+      const ids = [track.file?.media_mid, track.file?.mediaMid, track.strMediaMid, track.media_mid, track.mediaMid];
+      const mediaMid = ids.find(Boolean);
+      if (typeof mediaMid !== 'string' || !/^[a-zA-Z0-9]+$/.test(mediaMid) || !matchingIds(mediaMid, ids)) return null;
+      return { mediaMid, songId };
     } catch (_e) {
-      return mid;
+      return null;
     }
   }
 
-  async function requestUrlGetVkeyBatch(mid, mediaMid, profiles, auth, guid) {
+  function qqFileProfile(file, info) {
+    // 各别名可能混用 kbps 和 bps。跳过占位值，任意两项有效码率冲突时不认定档位。
+    let bitrate;
+    for (const value of [info.bitrate, info.bitRate, info.br]) {
+      const raw = Number(value);
+      if (!Number.isFinite(raw) || raw <= 0) continue;
+      const bps = raw > 5000 ? raw : raw * 1000;
+      if (bitrate !== undefined && bitrate !== bps) return undefined;
+      bitrate = bps;
+    }
+    const profiles = Object.values(QQ_AUDIO_PROFILES);
+    const named = profiles.find((p) => file.startsWith(p.prefix) && file.endsWith(p.ext));
+    if (named) {
+      if (bitrate !== undefined && (named.quality === 'lossless' ? bitrate <= 320000 : bitrate < named.bitrate)) return undefined;
+      return named;
+    }
+    // 普通文件名不表示低档。仅使用返回格式及实际码率，不按请求所在的批次位置推断。
+    const ext = file.match(/\.[a-z0-9]+$/i)?.[0].toLowerCase();
+    const format = String(info.format || '').trim().toLowerCase();
+    if (format && ext && '.' + format !== ext) return undefined;
+    return profiles.find((p) => p.quality !== 'lossless' && p.ext === (ext || '.' + format) && p.bitrate === bitrate);
+  }
+
+  async function requestUrlGetVkeyBatch(mid, mediaMid, profiles, auth, guid, cookie, timeout, replacement) {
     const payload = { comm: buildVkeyComm(auth, 19) };
     for (let i = 0; i < profiles.length; i++) {
       const p = profiles[i];
@@ -505,34 +554,53 @@ function activate(coda) {
         },
       };
     }
-    const { data } = await postMusicu(payload);
+    const { data, res } = await postMusicu(payload, cookie, timeout);
+    if (!isHttpOk(res) || Number(data?.code || 0) !== 0) throw new Error('QQ 音乐播放请求失败');
     let trialFallback = null;
+    let full = null;
     let encrypted = false;
     for (let i = 0; i < profiles.length; i++) {
-      const p = profiles[i];
-      const rd = data && data['req_' + i] && data['req_' + i].data;
+      const row = data && data['req_' + i];
+      if (Number(row?.code || 0) !== 0) continue;
+      const rd = row && row.data;
       const info = rd && Array.isArray(rd.midurlinfo) ? rd.midurlinfo[0] : null;
       const purl = String((info && (info.purl || info.wifiurl)) || '').trim();
       if (isEncryptedPurl(purl, info)) {
         encrypted = true;
         continue;
       }
-      if (!purl) continue;
+      if (!purl || Number(info.result || 0) !== 0) continue;
       const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
+      // 批次中的高档请求也可能返回标准文件，不能把低码率结果标成所请求的高档。
+      const file = purl.split(/[?#]/)[0].split('/').pop();
+      const actual = qqFileProfile(file, info);
+      if (!matchingIds(mid, [info.songmid, info.song_mid, info.songMid], Boolean(replacement))) continue;
+      if (replacement && !matchingIds(replacement.songId, [info.songid, info.songId, info.song_id])) continue;
+      if (!matchingIds(mediaMid, [info.media_mid, info.mediaMid, info.strMediaMid])) continue;
+      // 只有返回文件本身能同时证明媒体标识和档位，才能替换首轮整曲。
+      if (replacement) {
+        if (!actual || file !== actual.prefix + mediaMid + actual.ext
+          || !matchingIds(file, [info.filename, info.fileName])) continue;
+        const format = String(info.format || '').toLowerCase();
+        if (format && '.' + format !== actual.ext) continue;
+      }
       const item = {
         url: buildStreamUrl(rd, purl),
-        quality: p.quality,
-        bitrate: p.bitrate,
+        quality: actual?.quality || 'standard',
+        bitrate: actual?.bitrate,
         isTrial,
         resolvedBy: 'QQ 音乐',
       };
-      if (!isTrial) return { full: item, trial: trialFallback };
-      if (!trialFallback) trialFallback = item;
+      if (!isTrial) {
+        if (!full || (item.bitrate || 0) > (full.bitrate || 0)) full = item;
+        if (full.bitrate === profiles[0].bitrate) break;
+      } else if (!trialFallback) trialFallback = item;
     }
-    return { full: null, trial: trialFallback, encrypted };
+    return { full, trial: trialFallback, encrypted };
   }
 
-  async function postMusicu(payload, ck) {
+  async function postMusicu(payload, ck, timeout) {
+    const version = sessionVersion;
     const headers = { 'User-Agent': UA, Referer: 'https://y.qq.com/' };
     const effective = ck !== undefined ? ck : savedCookie;
     if (effective) headers.Cookie = effective;
@@ -541,9 +609,15 @@ function activate(coda) {
       cookies: false,
       headers,
       json: payload,
-      timeout: 10000,
+      timeout: timeout || 10000,
     });
-    return { data: await res.json(), setCookies: collectSetCookies(res), res };
+    if (res.status === 401) revokeSession(effective, version);
+    const data = await res.json();
+    if (Number(data?.code) === 401 || Object.keys(payload).some((k) => /^req(_\d+)?$/.test(k)
+      && (Number(data?.[k]?.code) === 401 || Number(data?.[k]?.data?.midurlinfo?.[0]?.result) === 401))) {
+      revokeSession(effective, version);
+    }
+    return { data, setCookies: collectSetCookies(res), res };
   }
 
   async function followCheckSig(startUrl, jar) {
@@ -1245,27 +1319,67 @@ function activate(coda) {
     };
   }
 
-  async function resolveSongNumericId(song) {
+  async function resolveSongNumericId(song, forWrite = false) {
     const cached = song && song.data && song.data.songId ? String(song.data.songId).trim() : '';
     if (cached && /^\d+$/.test(cached)) return cached;
     const mid = song && song.id ? String(song.id).trim() : '';
     if (!mid) return '';
     if (/^\d+$/.test(mid)) return mid;
     try {
-      const { data } = await postMusicu({
+      const { data, res } = await postMusicu({
         comm: { ct: 24, cv: 0 },
         req: { module: 'music.pf_song_detail_svr', method: 'get_song_detail_yqq', param: { song_mid: mid } },
-      }, '');
-      const sid = data && data.req && data.req.data && data.req.data.track_info && data.req.data.track_info.id;
+      }, '', forWrite ? 3000 : undefined);
+      const track = data?.req?.data?.track_info;
+      if (forWrite && (!isHttpOk(res) || Number(data?.code || 0) !== 0 || Number(data?.req?.code || 0) !== 0
+        || !track || !matchingIds(mid, [track.mid, track.songmid, track.song_mid], true))) return '';
+      const sid = track?.id;
+      if (forWrite && typeof sid === 'number' && !Number.isSafeInteger(sid)) return '';
       return sid ? String(sid) : '';
     } catch (_e) { return ''; }
   }
 
   async function fetchHomepageData(uin, ck) {
+    const version = sessionVersion;
     const res = await coda.net.fetch('https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?format=json&inCharset=utf-8&outCharset=utf-8&cid=205360838&userid=' + uin + '&reqfrom=1&reqtype=0', {
       cookies: false, headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Cookie: ck }, timeout: 9000,
     });
-    return (await res.json()).data || {};
+    if (res.status === 401) revokeSession(ck, version);
+    const payload = await res.json();
+    if (Number(payload?.code) === 401) revokeSession(ck, version);
+    if (!isHttpOk(res) || Number(payload?.code || 0) !== 0 || !payload?.data) {
+      throw new Error('QQ 音乐账号资料暂时无法获取');
+    }
+    const creator = payload.data.creator || {};
+    for (const raw of [creator.musicid, creator.str_musicid, creator.uin, creator.musicId]) {
+      if (raw == null || raw === '') continue;
+      const account = String(raw).trim().replace(/^o?0*/i, '');
+      if (account && account !== uin) revokeSession(ck, version);
+    }
+    if (version !== sessionVersion) throw new Error('QQ 音乐账号已变化');
+    return payload.data;
+  }
+
+  // 只读取当前音乐账号的明确会员字段。主页图标、昵称和 Cookie 中的等级均不是授权依据。
+  function readMembership(data, auth, cookie) {
+    const creator = data.creator || {};
+    const account = extractMusicId(creator);
+    if (!auth.isLoggedIn || (account && account !== auth.uin)) return null;
+    const detail = creator.vip_info || creator.vipInfo || data.vip_info || data.vipInfo || {};
+    const flag = creator.is_vip ?? creator.isVip ?? detail.is_vip ?? detail.isVip
+      ?? data.is_vip ?? data.isVip;
+    // 旧版主页用 vip 返回数字等级，明确的有效状态优先于等级。
+    const value = flag ?? creator.vip;
+    if (![true, false, 1, 0, '1', '0'].includes(value)
+      && (flag != null || !/^\d+$/.test(value))) return null;
+    const isVip = Number(value) > 0;
+    if (cookie === savedCookie) membershipCache = { cookie, isVip, expires: Date.now() + 60000 };
+    return isVip;
+  }
+
+  function cachedMembership(cookie) {
+    return membershipCache && membershipCache.cookie === cookie && membershipCache.expires > Date.now()
+      ? membershipCache.isVip : null;
   }
 
   async function loadUserLibrary(summaryOnly) {
@@ -1391,61 +1505,86 @@ function activate(coda) {
       'playback.audio@1': {
         async getTrackQualities() {
           const auth = extractAuthContext(savedCookie);
+          const loggedIn = auth.isLoggedIn;
+          const selectable = loggedIn && cachedMembership(savedCookie) !== false;
+          const reason = selectable ? undefined : loggedIn ? '当前账号未开通会员' : '需登录QQ 音乐账号';
           return [
-            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: true, reason: auth.isLoggedIn ? undefined : '需登录 QQ 音乐绿钻' },
-            { id: 'exhigh', label: '极高音质', detail: '320 kbps（登录可用）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable: true, reason: auth.isLoggedIn ? undefined : '需登录 QQ 音乐账号' },
+            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable, reason },
+            { id: 'exhigh', label: '极高音质', detail: '320 kbps（以平台授权为准）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable, reason },
             { id: 'standard', label: '标准音质', detail: '128 kbps / M4A', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
           ];
         },
         async getAudioSource(song, quality) {
+          const version = sessionVersion;
+          const changed = { unavailable: true, reason: 'login_required', message: 'QQ 音乐账号已变化或授权失效' };
           const mid = song && song.id ? String(song.id).trim() : '';
           if (!mid) return { unavailable: true, reason: 'unavailable', message: 'QQ 音乐缺少有效的曲目 MID' };
-          const auth = extractAuthContext(savedCookie);
+          const cookie = savedCookie;
+          const auth = extractAuthContext(cookie);
           const guid = makeSessionGuid(auth.uin);
-          const profiles = selectQqAudioProfiles(quality, auth.isLoggedIn);
-          const cachedMediaMid = song && song.data && song.data.mediaMid ? String(song.data.mediaMid).trim() : '';
+          const profiles = selectQqAudioProfiles(quality, auth.isLoggedIn && cachedMembership(cookie) !== false);
+          const fileMid = String(song.data?.mediaMid || '').trim();
+          const cachedMediaMid = fileMid !== mid ? fileMid : '';
+          const deadline = Date.now() + 4000;
+          let fullFallback = null;
           let trialFallback = null;
           let encrypted = false;
           let received = false;
           try {
-            const first = await requestUrlGetVkeyBatch(mid, cachedMediaMid || mid, profiles, auth, guid);
+            const first = await requestUrlGetVkeyBatch(mid, cachedMediaMid || mid, profiles, auth, guid, cookie);
+            if (version !== sessionVersion) return changed;
             received = true;
             encrypted = first.encrypted;
-            if (first.full) return first.full;
+            if (first.full && (cachedMediaMid || first.full.quality === profiles[0].quality)) return first.full;
+            fullFallback = first.full;
             if (first.trial) trialFallback = first.trial;
           } catch (_e) {}
-          if (!cachedMediaMid) {
-            const resolvedMediaMid = await resolveSongMediaMid(song);
-            if (resolvedMediaMid && resolvedMediaMid !== mid) {
+          if (version !== sessionVersion) return changed;
+          // 首轮用歌曲 MID 只拿到低档时，留住可播整曲，限时补查一次真实文件 MID。
+          if (!cachedMediaMid && (!fullFallback || deadline - Date.now() >= 600)) {
+            const timeout = fullFallback ? Math.floor((deadline - Date.now()) / 2) : undefined;
+            const resolved = await resolveSongMedia(mid, song.data?.songId, cookie, timeout, Boolean(fullFallback));
+            if (version !== sessionVersion) return changed;
+            const remaining = deadline - Date.now();
+            if (resolved && resolved.mediaMid !== mid && (!fullFallback || remaining >= 300)) {
               try {
-                const second = await requestUrlGetVkeyBatch(mid, resolvedMediaMid, profiles, auth, guid);
+                const second = await requestUrlGetVkeyBatch(mid, resolved.mediaMid, profiles, auth, guid,
+                  cookie, fullFallback ? remaining : undefined, fullFallback ? resolved : null);
+                if (version !== sessionVersion) return changed;
                 received = true;
                 encrypted = encrypted || second.encrypted;
-                if (second.full) return second.full;
+                if (second.full && (!fullFallback || (fullFallback.bitrate > 0 && second.full.bitrate > fullFallback.bitrate))) return second.full;
                 if (second.trial && !trialFallback) trialFallback = second.trial;
               } catch (_e) {}
             }
           }
+          if (version !== sessionVersion) return changed;
+          if (fullFallback) return fullFallback;
           try {
-            const { data } = await postMusicu({
+            const { data, res } = await postMusicu({
               comm: buildVkeyComm(auth, 24),
               req: {
                 module: 'vkey.GetVkeyServer',
                 method: 'CgiGetVkey',
                 param: { guid, songmid: [mid], songtype: [0], uin: auth.uin, loginflag: auth.isLoggedIn ? 1 : 0, platform: '20' },
               },
-            });
+            }, cookie);
+            if (version !== sessionVersion) return changed;
+            if (!isHttpOk(res) || Number(data?.code || 0) !== 0 || Number(data?.req?.code || 0) !== 0) throw new Error('播放请求失败');
             const rd = data && data.req && data.req.data;
             const info = rd && Array.isArray(rd.midurlinfo) ? rd.midurlinfo[0] : null;
             const purl = String((info && (info.purl || info.wifiurl)) || '').trim();
             received = true;
             if (isEncryptedPurl(purl, info)) {
               encrypted = true;
-            } else if (purl) {
+            } else if (purl && Number(info.result || 0) === 0) {
               const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
+              const file = purl.split('?')[0].split('/').pop();
+              const actual = qqFileProfile(file, info);
               const legacy = {
                 url: buildStreamUrl(rd, purl),
-                quality: 'higher',
+                quality: actual?.quality || 'standard',
+                bitrate: actual?.bitrate,
                 isTrial,
                 resolvedBy: 'QQ 音乐',
               };
@@ -1453,7 +1592,8 @@ function activate(coda) {
               if (!trialFallback) trialFallback = legacy;
             }
           } catch (_e) {}
-          if (savedCookie && !auth.isLoggedIn) {
+          if (version !== sessionVersion) return changed;
+          if (incompleteSession && !auth.isLoggedIn) {
             return { unavailable: true, reason: 'login_required', message: 'QQ 音乐缺少播放授权，请在插件中心重新扫码登录' };
           }
           if (trialFallback) return trialFallback;
@@ -1509,6 +1649,56 @@ function activate(coda) {
       },
       'catalog@1': { getPlaylistDetail, getPlaylistTracksPage, getArtistDetail, getArtistSongs, getArtistAlbums, getAlbumDetail },
       'coda.comments@1': {
+        async postComment(input) {
+          const trackId = typeof input?.trackId === 'string' ? input.trackId.trim() : '';
+          const content = typeof input?.content === 'string' ? input.content.trim() : '';
+          const reply = typeof input?.replyToCommentId === 'string' ? input.replyToCommentId.trim() : '';
+          const validId = (id) => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9]\d*$/.test(id);
+          if (!/^[A-Za-z0-9]+$/.test(trackId) || !content || [...content].length > 300
+            || (input.replyToCommentId !== undefined && (!reply || [...reply].length > 256))) {
+            return { ok: false, code: 'invalid_comment', error: '评论参数无效' };
+          }
+          const login = { ok: false, code: 'login_required', error: '请先登录后再发表评论' };
+          const changed = { ok: false, code: 'account_changed', error: '账号已变化，请刷新评论' };
+          const failed = { ok: false, code: 'comment_failed', error: '未确认发表结果，请刷新评论' };
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          const auth = extractAuthContext(cookie);
+          if (!auth.isLoggedIn) return login;
+          if (reply) return { ok: false, code: 'comment_unsupported', error: 'QQ 音乐暂不支持回复指定评论' };
+          try {
+            const songId = await resolveSongNumericId({ id: trackId }, true);
+            if (version !== sessionVersion) return changed;
+            if (!validId(songId)) return failed;
+            const key = getCookieValue(cookie, 'p_skey') || getCookieValue(cookie, 'skey') || auth.musicKey;
+            const res = await coda.net.fetch('https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg', {
+              method: 'POST', cookies: false, redirect: 'manual', timeout: 6000,
+              headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/', Origin: 'https://y.qq.com', Cookie: cookie },
+              form: {
+                cmd: '1', reqtype: '2', biztype: '1', topid: songId, content, format: 'json',
+                inCharset: 'utf8', outCharset: 'utf-8', loginUin: auth.uin, hostUin: '0', g_tk: String(hash33(5381, key)),
+              },
+            });
+            if (version !== sessionVersion) return changed;
+            if (res.status === 401) revokeSession(cookie, version);
+            if (!isHttpOk(res)) return failed;
+            const body = await res.json();
+            if (version !== sessionVersion) return changed;
+            if ([401, 1000].includes(Number(body?.code))) revokeSession(cookie, version);
+            // 此接口以 newcommentid 确认发表，只有取得真实新 ID 才能采用已提交的正文。
+            const commentId = body?.newcommentid;
+            const opaqueId = typeof commentId === 'string' && /^[a-zA-Z0-9]+(?:[_-][a-zA-Z0-9]+)+$/.test(commentId);
+            if (String(body?.code) !== '0' || !(validId(commentId) || opaqueId)
+              || (body.topid != null && String(body.topid) !== songId)) return failed;
+            return {
+              id: String(commentId), content, time: Date.now(), likedCount: 0,
+              user: { nickname: extractPtNick(cookie, auth.uin, coda) || 'QQ 音乐听友', avatarUrl: qqUserAvatar(auth.uin) },
+            };
+          } catch (error) {
+            if (error?.code === 'login_required') return login;
+            return version === sessionVersion ? failed : changed;
+          }
+        },
         async getComments(song, sort, offset, limit) {
           const songId = await resolveSongNumericId(song);
           if (!songId) return { items: [], total: 0, hasMore: false };
@@ -1616,7 +1806,7 @@ function activate(coda) {
               if (musicId) { extra.push('uin=' + musicId); extra.push('wxuin=' + musicId); }
               extra.push('tmeLoginType=1');
               if (extra.length > 0) cookies = mergeCookies(cookies, extra.join('; '));
-              savedCookie = requireMusicAuthorization(cookies);
+              setSession(requireMusicAuthorization(cookies));
               return { status: 'confirmed', nickname: (d && d.nick) || 'QQ 音乐听友', avatarUrl: normalizeUrl((d && (d.logo || d.headimgurl)) || ''), message: '登录成功', credentials: { cookie: cookies } };
             }
             return { status: 'waiting', message: '等待扫码确认' };
@@ -1653,7 +1843,7 @@ function activate(coda) {
               storedCookie = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
             }
             const nickname = (fields[5] || '').trim() || extractPtNick(storedCookie, uin, coda) || (uin !== '0' ? 'QQ 听友 (' + uin + ')' : 'QQ 音乐听友');
-            savedCookie = requireMusicAuthorization(storedCookie);
+            setSession(requireMusicAuthorization(storedCookie));
             return { status: 'confirmed', nickname, avatarUrl: qqUserAvatar(uin), message: '登录成功', credentials: { cookie: storedCookie } };
           }
           return { status: 'waiting', message: '等待扫码确认' };
@@ -1724,7 +1914,7 @@ function activate(coda) {
             storedCookie = buildCookieHeaderForHost(jar, 'u.y.qq.com', { excludePtloginOnly: true });
           }
           const matched = (sess.accounts || []).find((a) => a.uin === cleanUin);
-          savedCookie = requireMusicAuthorization(storedCookie);
+          setSession(requireMusicAuthorization(storedCookie));
           return {
             ok: true,
             nickname: (matched && matched.nickname) || extractPtNick(storedCookie, cleanUin, coda) || ('QQ 听友 (' + cleanUin + ')'),
@@ -1732,46 +1922,51 @@ function activate(coda) {
             credentials: { cookie: storedCookie },
           };
         },
-        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
+        validate(creds) { return extractAuthContext(String(creds?.cookie || '')).isLoggedIn; },
+        restoreSession(creds) {
+          const cookie = String(creds?.cookie || '').trim();
+          const valid = extractAuthContext(cookie).isLoggedIn;
+          setSession(valid ? cookie : '', Boolean(cookie && !valid));
+          return Boolean(savedCookie);
+        },
         async getProfile(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          const uin = extractUin(ck);
-          if (uin === '0' && !ck) return null;
+          const version = sessionVersion;
+          const ck = String(creds?.cookie ?? savedCookie).trim();
+          const auth = extractAuthContext(ck);
+          if (!auth.isLoggedIn) return null;
+          const uin = auth.uin;
+          let isVip;
           let nickname = extractPtNick(ck, uin, coda);
           let avatarUrl = qqUserAvatar(uin);
           if (uin !== '0' && ck) {
             try {
               const d = await fetchHomepageData(uin, ck);
+              isVip = readMembership(d, auth, ck) ?? undefined;
               const creator = d && d.creator;
               if (creator && creator.nick) nickname = String(creator.nick).trim();
               if (creator && creator.headpic) avatarUrl = normalizeUrl(creator.headpic);
-            } catch (_e) {}
+            } catch (error) {
+              if (error?.code === 'login_required' || version !== sessionVersion) return null;
+            }
           }
           return {
             id: uin,
+            isVip,
             nickname: nickname || (uin !== '0' ? 'QQ 听友 (' + uin + ')' : 'QQ 音乐听友'),
             avatarUrl,
           };
         },
         async getMembership(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          const uin = extractUin(ck);
-          if (uin === '0' || !ck) return null;
-          try {
-            const d = await fetchHomepageData(uin, ck);
-            const creator = d && d.creator;
-            const lvList = (creator && Array.isArray(creator.lvinfo) ? creator.lvinfo : []);
-            const hasVipIcon = lvList.some((it) => {
-              const icon = String((it && (it.iconurl || it.icon)) || '').toLowerCase();
-              return icon.indexOf('vip') >= 0 || icon.indexOf('svip') >= 0 || icon.indexOf('green') >= 0;
-            });
-            if (hasVipIcon || Number((creator && (creator.is_vip || creator.vip)) || 0) > 0) {
-              return { isVip: true, label: 'QQ 音乐绿钻' };
-            }
-          } catch (_e) {}
-          return null;
+          const ck = String(creds?.cookie ?? savedCookie).trim();
+          const auth = extractAuthContext(ck);
+          if (!auth.isLoggedIn) return null;
+          let isVip;
+          try { isVip = readMembership(await fetchHomepageData(auth.uin, ck), auth, ck); }
+          catch (error) { if (error?.code === 'login_required') return null; }
+          if (isVip == null) throw new Error('QQ 音乐会员状态暂时无法确认');
+          return isVip ? { isVip: true, label: 'QQ 音乐绿钻' } : null;
         },
-        logout() { savedCookie = ''; },
+        logout() { setSession(''); },
       },
       'library@1': {
         async getUserPlaylists() { return (await loadUserLibrary(true)).playlists; },

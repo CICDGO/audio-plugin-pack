@@ -14,6 +14,8 @@ import { verifyLibrarySummary } from './verify_library_summary.mjs';
 import { verifyNeteaseLibrary } from './verify_netease_library.mjs';
 import { verifyPlaybackSessions } from './verify_playback_sessions.mjs';
 import { verifyVipPlayback } from './verify_vip_playback.mjs';
+import { verifyQualityEntitlements } from './verify_quality_entitlements.mjs';
+import { verifyPostComments } from './verify_post_comments.mjs';
 import { verifyPopularityAndLikes } from './verify_popularity_and_likes.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -47,6 +49,7 @@ const PARITY_COLUMNS = [
   { key: 'audio', label: '音源', check: (c) => typeof c['playback.audio@1']?.getAudioSource === 'function' },
   { key: 'lrc', label: '歌词', check: (c) => typeof c['lyrics@1']?.getLyrics === 'function' },
   { key: 'cmt', label: '评论', check: (c) => typeof c['coda.comments@1']?.getComments === 'function' },
+  { key: 'post', label: '发评', check: (c) => [c['coda.comments@1'], c['comments@1']].some((api) => typeof api?.postComment === 'function') },
   { key: 'auth', label: '登录', check: (c) => typeof c['auth@1']?.getProfile === 'function' },
   { key: 'lib', label: '歌单同步', check: (c) => typeof c['library@1']?.getUserLibrary === 'function' },
 ];
@@ -616,6 +619,10 @@ async function main() {
     }
 
     const caps = srcDef.capabilities;
+    await verifyPostComments(id, loadPluginInSandbox(pluginDir, manifest));
+    if (id !== 'itunes') {
+      await verifyQualityEntitlements(id, loadPluginInSandbox(pluginDir, manifest));
+    }
     if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
     if (id === 'migu') await verifyMiguSearch((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
     if (id === 'kugou' || id === 'qqmusic' || id === 'migu') {

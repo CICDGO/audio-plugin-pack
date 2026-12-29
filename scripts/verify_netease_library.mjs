@@ -109,6 +109,10 @@ export async function verifyNeteaseLibrary({ coda, registered }) {
       assert.equal(options.form.ids, '[7]');
       return respond({ privileges: [{ id: 1, st: -1 }, privilege] });
     }
+    if (url.pathname.startsWith('/eapi/')) {
+      formats.push('retry');
+      throw new Error('补查离线，须保留首轮整曲');
+    }
     formats.push(options.form.encodeType);
     return respond({ data: [{ br: 192000, url: 'https://audio.invalid/demo', time: 257000 }] });
   };
@@ -125,5 +129,5 @@ export async function verifyNeteaseLibrary({ coda, registered }) {
   const audio = await playback.getAudioSource(track, 'lossless');
   assert.equal(audio.quality, 'higher');
   await playback.getAudioSource(track, 'standard');
-  assert.deepEqual(formats, ['flac', 'mp3']);
+  assert.deepEqual(formats, ['flac', 'retry', 'mp3']);
 }

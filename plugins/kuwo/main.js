@@ -210,11 +210,17 @@ function parseSong(item) {
 
 function activate(coda) {
   let savedCookie = '';
+  let sessionVersion = 0;
   const libraryCache = { key: '', value: null, at: 0 };
 
-  async function getJson(url, timeout, extraHeaders) {
+  function sessionUser(cookie) {
+    const uid = getCookieVal(cookie, 'userid') || getCookieVal(cookie, 'uid');
+    return /^[1-9]\d*$/.test(uid) && getCookieVal(cookie, 'kw_token') ? uid : '';
+  }
+
+  async function getJson(url, timeout, extraHeaders, cookie = savedCookie) {
     const headers = Object.assign({ 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' }, extraHeaders || {});
-    if (savedCookie) headers.Cookie = savedCookie;
+    if (cookie) headers.Cookie = cookie;
     const budget = timeout || 8500;
     const start = Date.now();
     let res;
@@ -223,7 +229,7 @@ function activate(coda) {
     } catch (error) {
       // 公开元数据只在连接很快中断时重试一次，沿用原有总时间预算。
       const elapsed = Date.now() - start;
-      if (elapsed >= 1200 || savedCookie || !url.startsWith('https://search.kuwo.cn/')) throw error;
+      if (elapsed >= 1200 || cookie || !url.startsWith('https://search.kuwo.cn/')) throw error;
       res = await coda.net.fetch(url, { cookies: false, headers, timeout: budget - elapsed });
     }
     if (res.status >= 400) throw new Error('上游请求失败 HTTP ' + res.status);
@@ -266,20 +272,25 @@ function activate(coda) {
     };
   }
 
-  async function fetchMobiAudio(id, quality, timeout) {
+  async function fetchMobiAudio(id, quality, timeout, cookie) {
     const req = quality === 'lossless'
       ? { format: 'flac', br: '2000kflac' }
       : (quality === 'exhigh' ? { format: 'mp3', br: '320kmp3' } : { format: 'mp3', br: '128kmp3' });
-    const query = 'user=0&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format='
+    const query = 'user=' + (sessionUser(cookie) || '0')
+      + '&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format='
       + req.format + '&br=' + req.br + '&rid=' + encodeURIComponent(id);
     const headers = { 'User-Agent': 'okhttp/3.10.0', Referer: 'https://www.kuwo.cn/' };
-    if (savedCookie) headers.Cookie = savedCookie;
+    if (cookie) headers.Cookie = cookie;
     const res = await coda.net.fetch('https://mobi.kuwo.cn/mobi.s?f=kuwo&q=' + encodeURIComponent(encryptKuwoQuery(query)), {
       cookies: false,
       headers,
       timeout: timeout || 9000,
     });
-    if (!res.ok) throw new Error('酷我移动取流接口 HTTP ' + res.status);
+    if (!res.ok) {
+      const error = new Error('酷我移动取流接口 HTTP ' + res.status);
+      error.status = res.status;
+      throw error;
+    }
     return parseMobiReply(await res.text());
   }
 
@@ -542,6 +553,9 @@ function activate(coda) {
           ];
         },
         async getAudioSource(song, quality) {
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          const changed = { unavailable: true, reason: 'login_required', message: '酷我账号已变化，请重新播放' };
           const id = String((song && song.id) || '').replace(/^MUSIC_/, '');
           if (!id) return { unavailable: true, reason: 'unavailable', message: '酷我音乐缺少有效的曲目 RID' };
           const requested = String(quality || 'exhigh').toLowerCase();
@@ -549,23 +563,39 @@ function activate(coda) {
             ? ['lossless', 'exhigh', 'standard']
             : (requested === 'standard' ? ['standard'] : ['exhigh', 'standard']);
           let lastError = null;
+          let fullFallback = null;
+          const deadline = Date.now() + 4000;
           for (let i = 0; i < order.length; i++) {
             const tier = order[i];
+            const remaining = deadline - Date.now();
+            if (fullFallback && (remaining < 400 || tier === 'standard')) break;
             try {
-              const hit = await fetchMobiAudio(id, tier, 9000);
-              if (hit && hit.url) return hit;
+              const hit = await fetchMobiAudio(id, tier, fullFallback ? remaining : 9000, cookie);
+              if (version !== sessionVersion) return changed;
+              if (!hit?.url) continue;
+              // 无损请求直接回落 128k 时，继续核对同一会话的 320k 档。
+              if (!fullFallback || hit.bitrate > fullFallback.bitrate) fullFallback = hit;
+              if (hit.quality === tier || fullFallback.quality !== 'standard') break;
             } catch (error) {
+              if (version !== sessionVersion) return changed;
+              if (error.status === 401 || error.status === 403) {
+                return { unavailable: true, reason: error.status === 401 ? 'login_required' : 'vip_required', message: '酷我音乐拒绝了当前播放授权' };
+              }
               lastError = error;
             }
           }
+          if (fullFallback) return fullFallback;
           // 旧版公开接口作为兜底；被曲目授权拒绝时仍由上方 mobi 接口给出更准确结果。
           const wantHigh = requested === 'exhigh' || requested === 'lossless' || requested === 'hires' || requested === 'jymaster';
           const brParam = wantHigh ? '&br=320kmp3' : '&br=128kmp3';
           try {
-            let data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3' + brParam, 8000);
+            const base = 'https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3';
+            let data = await getJson(base + brParam, 8000, undefined, cookie);
+            if (version !== sessionVersion) return changed;
             let url = String((data && data.url) || '');
             if (!url.startsWith('http') && wantHigh) {
-              data = await getJson('https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3', 8000);
+              data = await getJson(base, 8000, undefined, cookie);
+              if (version !== sessionVersion) return changed;
               url = String((data && data.url) || '');
             }
             if (url.startsWith('http')) {
@@ -581,7 +611,8 @@ function activate(coda) {
           } catch (error) {
             lastError = error;
           }
-          if (savedCookie && /refuse|denied|权限|会员/i.test(String(lastError && lastError.message || ''))) {
+          if (version !== sessionVersion) return changed;
+          if (cookie && /refuse|denied|权限|会员/i.test(String(lastError && lastError.message || ''))) {
             return { unavailable: true, reason: 'login_required', message: '酷我音乐未接受当前播放授权，请重新登录' };
           }
           return { unavailable: true, reason: 'copyright_restricted', message: '酷我音乐该曲目受版权或会员限制，暂无法播放' };
@@ -721,21 +752,23 @@ function activate(coda) {
         webLoginTitle: '酷我音乐',
         webLoginHint: '请登录酷我音乐后导入网页会话 Cookie（包含 userid 与 kw_token），请勿输入账号密码。',
         webLoginTokenLabel: '酷我音乐 Cookie',
-        async validate(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          return Boolean(getCookieVal(ck, 'userid') || getCookieVal(ck, 'uid'));
+        validate(creds) { return Boolean(sessionUser(creds?.cookie)); },
+        restoreSession(creds) {
+          sessionVersion++;
+          const cookie = String(creds?.cookie || '').trim();
+          savedCookie = sessionUser(cookie) ? cookie : '';
+          return Boolean(savedCookie);
         },
-        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
         getProfile(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          if (!ck) return null;
-          const uid = getCookieVal(ck, 'userid') || getCookieVal(ck, 'uid') || '';
+          const ck = String(creds?.cookie ?? savedCookie).trim();
+          const uid = sessionUser(ck);
+          if (!uid) return null;
           let nick = getCookieVal(ck, 'uname') || getCookieVal(ck, 'nickname') || '';
           try { nick = decodeURIComponent(nick); } catch (_e) {}
           return { id: uid, nickname: nick || (uid ? '酷我用户 ' + uid : '酷我听友') };
         },
         getMembership() { return null; },
-        logout() { savedCookie = ''; },
+        logout() { sessionVersion++; savedCookie = ''; },
       },
       'library@1': {
         async getUserPlaylists() {

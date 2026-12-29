@@ -5,7 +5,7 @@
     "zh-Hans": "酷狗音乐",
     "en": "Kugou Music"
   },
-  "version": "1.2.1",
+  "version": "1.2.5",
   "author": "Community Contributors",
   "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
   "brandColor": "#0088FF",
@@ -59,7 +59,7 @@
         "supportsQualitySwitch": true,
         "qualities": [
           { "id": "lossless", "label": "无损音质", "detail": "FLAC 16bit（登录 VIP）", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
-          { "id": "exhigh", "label": "极高音质", "detail": "320 kbps（登录可用）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
+          { "id": "exhigh", "label": "极高音质", "detail": "320 kbps（以平台授权为准）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
           { "id": "standard", "label": "标准音质", "detail": "128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
         ],
         "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3"] },

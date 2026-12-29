@@ -29,6 +29,17 @@ function audioOptions(privilege, loggedIn) {
   }).reverse();
 }
 
+function audioLevel(item) {
+  const br = Number(item.br) || 0;
+  return item.level || (String(item.type).toLowerCase() === 'flac' || br >= 700000
+    ? 'lossless' : br >= 300000 ? 'exhigh' : br >= 192000 ? 'higher' : 'standard');
+}
+
+function isTrialAudio(item, song) {
+  const ms = Number(item.time) || 0;
+  return Boolean(item.freeTrialInfo) || (ms > 0 && ms <= 65000 && song.durationMs > 90000);
+}
+
 function normalizeUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
@@ -214,6 +225,7 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let sessionVersion = 0;
   const playlistIndexCache = new Map();
   let likedPlaylistMeta = null;
   function clearLibraryCache() {
@@ -241,7 +253,7 @@ function activate(coda) {
   }
 
   function hasLogin(ck) {
-    return String(ck !== undefined ? ck : savedCookie).indexOf('MUSIC_U=') >= 0;
+    return Boolean(getCookieVal(ck !== undefined ? ck : savedCookie, 'MUSIC_U'));
   }
 
   function encryptEapiParams(apiPath, payloadJson) {
@@ -252,7 +264,7 @@ function activate(coda) {
     return String(encHex).toUpperCase();
   }
 
-  async function postEapi(apiPath, bodyObj, sessionCookie, apiHost) {
+  async function postEapi(apiPath, bodyObj, sessionCookie, apiHost, timeout) {
     const deviceId = getDeviceId();
     const ts = Date.now();
     const suffix = Math.floor(1000 + Math.random() * 8999);
@@ -284,8 +296,12 @@ function activate(coda) {
         Cookie: mergeCookies(baseCk, sessionCookie || ''),
       },
       form: { params },
-      timeout: 10000,
+      ...(apiPath.startsWith('/api/resource/comments/') ? { redirect: 'manual' } : {}),
+      timeout: timeout || 10000,
     });
+    if (res.ok === false || res.status >= 300) {
+      throw Object.assign(new Error('网易云音乐 EAPI 请求失败'), { status: res.status });
+    }
     const setCookies = collectSetCookies(res);
     const txt = await res.text();
     let data = null;
@@ -325,6 +341,7 @@ function activate(coda) {
       form: form || {},
       timeout: timeout || 10000,
     });
+    if (res.ok === false) throw new Error('网易云音乐请求失败');
     return res.json();
   }
 
@@ -854,24 +871,29 @@ function activate(coda) {
     };
   }
 
-  async function fetchProfileAndMembership(creds) {
-    const ck = (creds && creds.cookie) || savedCookie;
-    if (!String(ck || '').trim()) return { profile: null, membership: null };
+  async function fetchProfileAndMembership(creds, strict = false) {
+    const ck = creds?.cookie ?? savedCookie;
+    if (!hasLogin(ck)) return { profile: null, membership: null };
     try {
       const data = await apiPostFormJson('https://music.163.com/api/nuser/account/get', {}, ck, 8000);
       const prof = data && data.profile;
-      if (!prof || typeof prof !== 'object') return { profile: null, membership: null };
-      const uid = Number(prof.userId || 0) || 0;
-      const vipType = Number((data.account && data.account.vipType) || 0) || 0;
+      if (!prof?.userId || (data.code != null && Number(data.code) !== 200)) throw new Error('账号资料不可用');
+      const account = data.account || {};
+      const flag = account.isVip ?? account.is_vip ?? prof.isVip ?? prof.is_vip;
+      const tier = account.vipType ?? account.vip_type ?? prof.vipType ?? prof.vip_type;
+      const isVip = flag != null ? Number(flag) === 1 : tier == null ? undefined : Number(tier) > 0;
+      if (strict && isVip == null) throw new Error('缺少会员状态');
       return {
         profile: {
-          id: String(uid),
+          id: String(prof.userId),
+          isVip,
           nickname: String(prof.nickname || '网易云听友'),
           avatarUrl: normalizeUrl(prof.avatarUrl || ''),
         },
-        membership: vipType > 0 ? { isVip: true, label: '黑胶 VIP' } : null,
+        membership: isVip ? { isVip: true, label: '黑胶 VIP' } : null,
       };
     } catch (_e) {
+      if (strict) throw new Error('网易云音乐会员状态暂时无法确认');
       return { profile: null, membership: null };
     }
   }
@@ -888,6 +910,7 @@ function activate(coda) {
     }
     const finalCookie = mergeCookies(setCookies, (data && data.cookie) || '');
     if (!finalCookie.trim()) throw new Error('网易云未返回有效登录凭据，请改用扫码登录');
+    sessionVersion++;
     savedCookie = finalCookie;
     clearLibraryCache();
     return {
@@ -942,25 +965,36 @@ function activate(coda) {
           if (!id) return { unavailable: true, reason: 'unavailable', message: '网易云音乐缺少有效的曲目 ID' };
           const level = AUDIO_LEVELS.some((tier) => tier.id === quality) ? quality : 'standard';
           const encodeType = ['jymaster', 'hires', 'lossless'].includes(level) ? 'flac' : 'mp3';
+          const cookie = savedCookie;
+          const deadline = Date.now() + 4000;
           const data = await apiPostFormJson('https://music.163.com/api/song/enhance/player/url/v1', {
             ids: '[' + id + ']',
             level,
             encodeType,
-          });
+          }, cookie);
           let item = data && Array.isArray(data.data) ? data.data[0] : null;
+          const allowed = (payload, entry) => (payload?.code == null || Number(payload.code) === 200)
+            && (entry?.code == null || Number(entry.code) === 200)
+            && (entry?.id == null || String(entry.id) === id);
+          if (!allowed(data, item)) {
+            return { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐未授权当前曲目播放' };
+          }
           let rawUrl = item && item.url ? String(item.url) : '';
-          // 官方接口在部分风控/版本场景下仅普通表单返回空或试听，使用同账号 EAPI 再请求一次。
-          if (!rawUrl || (item && item.freeTrialInfo)) {
+          // 同账号请求返回低档整曲时仍保留原流，只在剩余预算内核对一次目标档。
+          const rank = (entry) => AUDIO_LEVELS.findIndex((tier) => tier.id === audioLevel(entry));
+          const trial = item && isTrialAudio(item, song);
+          const remaining = deadline - Date.now();
+          const lower = rawUrl && !trial && hasLogin(cookie) && rank(item) < rank({ level });
+          if (!rawUrl || trial || (lower && remaining >= 400)) {
             try {
               const eapi = await postEapi('/api/song/enhance/player/url/v1', {
                 ids: '[' + id + ']',
                 level,
                 encodeType,
                 header: JSON.stringify({ os: 'pc', appver: '', osver: '', deviceId: 'pyncm!' }),
-              }, savedCookie, 'https://interface3.music.163.com');
+              }, cookie, 'https://interface3.music.163.com', lower ? remaining : undefined);
               const eItem = eapi && eapi.data && Array.isArray(eapi.data.data) ? eapi.data.data[0] : null;
-              if (eItem && eItem.url && (!rawUrl || (!eItem.freeTrialInfo
-                && (Boolean(item.freeTrialInfo) || Number(eItem.br || 0) > Number(item.br || 0))))) {
+              if (eItem?.url && allowed(eapi.data, eItem) && (!rawUrl || (!isTrialAudio(eItem, song) && (trial || rank(eItem) > rank(item))))) {
                 item = eItem;
                 rawUrl = String(eItem.url);
               }
@@ -973,10 +1007,9 @@ function activate(coda) {
               : { unavailable: true, reason: 'copyright_restricted', message: '网易云音乐该曲目暂无版权或不可播放' };
           }
           const br = Number(item.br || 128000) || 128000;
-          const actualLevel = item.level || (String(item.type).toLowerCase() === 'flac' || br >= 700000
-            ? 'lossless' : br >= 300000 ? 'exhigh' : br >= 192000 ? 'higher' : 'standard');
+          const actualLevel = audioLevel(item);
           const returnedMs = Number(item.time || 0) || 0;
-          const isTrial = Boolean(item.freeTrialInfo) || (returnedMs > 0 && returnedMs <= 65000 && song.durationMs > 90000);
+          const isTrial = isTrialAudio(item, song);
           return {
             url: normalizeUrl(rawUrl),
             quality: actualLevel,
@@ -1068,6 +1101,42 @@ function activate(coda) {
         getAlbumDetail,
       },
       'coda.comments@1': {
+        async postComment(input) {
+          const trackId = typeof input?.trackId === 'string' ? input.trackId.trim() : '';
+          const content = typeof input?.content === 'string' ? input.content.trim() : '';
+          const reply = typeof input?.replyToCommentId === 'string' ? input.replyToCommentId.trim() : '';
+          const validId = (id) => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9]\d*$/.test(id);
+          if (!validId(trackId) || !content || [...content].length > 2000
+            || (input.replyToCommentId !== undefined && (!validId(reply) || reply.length > 256))) {
+            return { ok: false, code: 'invalid_comment', error: '评论参数无效' };
+          }
+          const login = { ok: false, code: 'login_required', error: '请先登录后再发表评论' };
+          const changed = { ok: false, code: 'account_changed', error: '账号已变化，请刷新评论' };
+          const failed = { ok: false, code: 'comment_failed', error: '未确认发表结果，请刷新评论' };
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          if (!hasLogin(cookie)) return login;
+          const fields = { threadId: 'R_SO_4_' + trackId, content };
+          if (reply) fields.commentId = reply;
+          try {
+            const path = reply ? '/api/resource/comments/reply' : '/api/resource/comments/add';
+            const { data } = await postEapi(path, fields, cookie, undefined, 8000);
+            if (version !== sessionVersion) return changed;
+            if ([301, 401].includes(Number(data?.code))) return login;
+            const item = data?.comment;
+            if (String(data?.code) !== '200' || !validId(item?.commentId)
+              || typeof item.content !== 'string' || !item.content.trim()
+              || (item.threadId && item.threadId !== fields.threadId)) return failed;
+            return {
+              id: String(item.commentId), content: item.content.trim(),
+              time: Number(item.time) || Date.now(), likedCount: Number(item.likedCount) || 0,
+              user: { nickname: String(item.user?.nickname || '听友'), avatarUrl: normalizeUrl(item.user?.avatarUrl) },
+            };
+          } catch (error) {
+            if (version !== sessionVersion) return changed;
+            return error?.status === 401 ? login : failed;
+          }
+        },
         async getComments(song, sort, offset, limit) {
           const id = song && song.id ? String(song.id) : '';
           if (!id) return { items: [], total: 0, hasMore: false };
@@ -1121,6 +1190,7 @@ function activate(coda) {
           if (code === 802) return { status: 'scanned', nickname, message: '已扫码，请在手机上点击确认' };
           if (code === 803) {
             delete qrSessions[key];
+            sessionVersion++;
             savedCookie = merged;
             clearLibraryCache();
             return { status: 'confirmed', nickname, message: '登录成功', credentials: { cookie: merged } };
@@ -1163,17 +1233,21 @@ function activate(coda) {
           const pwdMd5 = String(coda.crypto.md5(pwd, 'hex')).toLowerCase();
           return executeCellphoneLogin({ phone: clean, countrycode: ct, password: pwdMd5, rememberLogin: true });
         },
+        validate(creds) { return hasLogin(creds?.cookie || ''); },
         restoreSession(creds) {
-          savedCookie = String((creds && creds.cookie) || '').trim();
+          sessionVersion++;
+          const cookie = String(creds?.cookie || '').trim();
+          savedCookie = hasLogin(cookie) ? cookie : '';
           clearLibraryCache();
+          return hasLogin();
         },
         async getProfile(creds) {
           return (await fetchProfileAndMembership(creds)).profile;
         },
         async getMembership(creds) {
-          return (await fetchProfileAndMembership(creds)).membership;
+          return (await fetchProfileAndMembership(creds, true)).membership;
         },
-        logout() { savedCookie = ''; clearLibraryCache(); },
+        logout() { sessionVersion++; savedCookie = ''; clearLibraryCache(); },
       },
       'library@1': {
         async getUserPlaylists() {

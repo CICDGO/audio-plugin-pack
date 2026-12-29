@@ -48,6 +48,11 @@ const coda = {
     async fetch(url, opts = {}) {
       calls.push({ url, opts });
       if (url.startsWith('https://mobi.kuwo.cn/mobi.s?')) {
+        if (mobiMode === 'denied') return response(403, {});
+        if (mobiMode === 'downgrade') {
+          mobiMode = 'mp3';
+          return response(200, 'format=mp3\nbitrate=128\nurl=https://media.invalid/basic', true);
+        }
         if (mobiMode === 'empty') return response(200, '', true);
         if (mobiMode === 'flac') {
           return response(200, 'format=flac\nbitrate=2000\nurl=http://kw-er.kuwo.cn/a.flac\nsig=1\nrid=228908', true);
@@ -131,7 +136,19 @@ assert.equal(fallback.quality, 'standard');
 assert.equal(fallback.url, 'https://kw-bj.kuwo.cn/a128.mp3');
 
 caps['auth@1'].restoreSession({ cookie: 'userid=12345; kw_token=token-abc' });
+assert.equal(await caps['auth@1'].validate({ cookie: 'userid=12345' }), false);
+assert.equal(caps['auth@1'].getMembership(), null);
+mobiMode = 'downgrade';
+const start = calls.length;
+assert.equal((await playback.getAudioSource(song, 'lossless')).quality, 'exhigh');
+assert.equal(calls.length - start, 2);
+assert.equal(calls[start].opts.headers.Cookie, 'userid=12345; kw_token=token-abc');
+assert.equal(new URL(calls[start].url).searchParams.get('q'),
+  encryptQuery('user=12345&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format=flac&br=2000kflac&rid=228908'));
 assert.equal(await caps['auth@1'].validate({ cookie: 'userid=12345; kw_token=token-abc' }), true);
+mobiMode = 'denied';
+assert.equal((await playback.getAudioSource(song, 'lossless')).reason, 'vip_required');
+assert.equal(calls.length - start, 3);
 const playlists = await caps['library@1'].getUserPlaylists();
 assert.equal(playlists.length, 1);
 assert.equal(playlists[0].name, '我喜欢');

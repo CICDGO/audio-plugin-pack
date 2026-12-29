@@ -5,7 +5,7 @@
     "zh-Hans": "咪咕音乐",
     "en": "Migu Music"
   },
-  "version": "1.1.1",
+  "version": "1.1.3",
   "author": "Community Contributors",
   "description": "咪咕尖叫热榜、精选歌单、全网搜索、歌手/专辑/歌单详情、SQ/HQ/PQ 取流、官方加密响应解码、listenSong 兜底与同步歌词",
   "brandColor": "#E11D48",
@@ -54,7 +54,7 @@
         "supportsQualitySwitch": true,
         "qualities": [
           { "id": "lossless", "label": "无损音质", "detail": "SQ FLAC（登录 VIP）", "badge": "FLAC", "bitrateKbps": 999, "requiresVip": true, "selectable": true },
-          { "id": "exhigh", "label": "极高音质", "detail": "HQ 320 kbps（登录可用）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
+          { "id": "exhigh", "label": "极高音质", "detail": "HQ 320 kbps（以平台授权为准）", "badge": "320k", "bitrateKbps": 320, "requiresVip": true, "selectable": true },
           { "id": "standard", "label": "标准音质", "detail": "PQ 128 kbps", "badge": "128k", "bitrateKbps": 128, "requiresVip": false, "selectable": true }
         ],
         "playback": { "strictSourceOnly": true, "mayReturnTrial": true, "formats": ["flac", "mp3"] },
