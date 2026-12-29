@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798557779659,
+  "updatedAt": 1798559619287,
   "plugins": [
     {
       "id": "itunes",
@@ -376,7 +376,7 @@
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
       "brandColor": "#0088FF",
@@ -476,8 +476,8 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "25ceaf3cbb193a0bb116e475d88425dbeb7c0fb454a574dc3c3d5b65157de981",
-      "sizeBytes": 36676
+      "sha256": "ba1aaf84a86211373d155bc143c16c1d518111c293b37896bf78c79cb196252c",
+      "sizeBytes": 37434
     },
     {
       "id": "migu",

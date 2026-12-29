@@ -587,8 +587,21 @@ function activate(coda) {
       .filter((name) => name && name !== '未知歌手' && name !== 'unknown');
   }
 
+  // 队列或收藏快照可能只有标准 hash。仅在平台已证明同一录音时补认缺失的档位，
+  // 不覆盖曲库已给出的专用 hash，也不把其他音效档当作普通无损。
+  function missingVariantHash(song, hash, tier, info) {
+    if (![song.id, hash].every((h) => typeof h === 'string' && /^[a-f0-9]{32}$/i.test(h) && !/^0+$/.test(h))) return '';
+    const ext = String(info.extName || info.extname || '').toLowerCase();
+    const rate = Number(info.bitRate ?? info.bitrate);
+    if (!Number.isFinite(rate) || rate < 0) return '';
+    if (info.bitRate != null && info.bitrate != null && normalizeBitrate(info.bitRate) !== normalizeBitrate(info.bitrate)) return '';
+    if (tier === '320' && !song.data?.hqHash && ext === 'mp3' && normalizeBitrate(rate) === 320000) return hash;
+    if (tier === 'flac' && !song.data?.sqHash && ext === 'flac' && (rate === 0 || normalizeBitrate(rate) > 320000)) return hash;
+    return '';
+  }
+
   // 必须先核对曲目再比较音质。关联商品不一定是同一录音，不能仅因其码率高就选中。
-  function checkRecording(song, rows, related) {
+  function checkRecording(song, rows, related, variantHash) {
     const hashes = [song.id, song.data?.hqHash, song.data?.sqHash].filter(Boolean)
       .map((h) => String(h).trim().toLowerCase());
     const mixId = recordingIds(song.data || {})[0] || recordingIds(song)[0];
@@ -607,7 +620,8 @@ function activate(coda) {
     for (const row of rows) {
       for (const raw of [row.hash, row.filehash, row.fileHash, row.FileHash, row.file_hash]) {
         if (!raw) continue;
-        if (!hashes.includes(String(raw).trim().toLowerCase())) return null;
+        const hash = String(raw).trim().toLowerCase();
+        if (variantHash ? hash !== variantHash.toLowerCase() : !hashes.includes(hash)) return null;
         identified = true;
       }
       for (const id of recordingIds(row)) {
@@ -644,14 +658,18 @@ function activate(coda) {
     return related && !identified ? null : { durationMs, short };
   }
 
-  function parseV5AudioResponse(data, song) {
+  function parseV5AudioResponse(data, song, requestedHash, tier) {
     if (unsuccessful(data)) return null;
     const url = pickFirstHttpUrl(data.url) || pickFirstHttpUrl(data.backupUrl) || pickFirstHttpUrl(data.backup_url);
     if (!url) return null;
     const rawBr = Number(data.bitRate || data.bitrate || 0) || 0;
     const ext = String(data.extName || data.extname || '').toLowerCase();
     const br = rawBr > 0 ? normalizeBitrate(rawBr) : (ext === 'flac' ? 0 : 128000);
-    const match = checkRecording(song, [data], false);
+    // V5 请求基础 hash 时返回所授档位的 hash，std_hash 才是原曲标准文件。
+    const base = String(song.id).toLowerCase();
+    const variant = requestedHash === base && String(data.std_hash || '').toLowerCase() === base
+      ? missingVariantHash(song, data.hash, tier, data) : '';
+    const match = checkRecording(song, [data], false, variant);
     if (!match) return null;
     const { durationMs, short } = match;
     const isTrial = markedTrial(data) || isKugouTrialUrl(url) || short;
@@ -670,16 +688,25 @@ function activate(coda) {
     let trialCandidate = null;
     const nodes = [];
     // 地址与权限可能分布在同一条记录及其 info，不能先把裸地址当成完整曲目。
-    function addNode(entry, parentTrial, includeRelated) {
+    function addNode(entry, parentTrial, includeRelated, parentAudioId) {
       if (!entry || typeof entry !== 'object' || rowUnsuccessful(entry)) return;
       const details = entry.info && typeof entry.info === 'object' ? entry.info : {};
       if (rowUnsuccessful(details)) return;
       const trial = parentTrial || rowTrial(entry, song) || rowTrial(details, song);
-      const match = checkRecording(song, [entry, details], !includeRelated || payload.data.length > 1);
+      // V6 关联文件通常不带 std_hash。仅可信父项与子项的非零录音 ID 一致时补认。
+      const audioId = numericId(entry.album_audio_id);
+      const requestedTier = quality === 'exhigh' ? '320' : quality === 'lossless' ? 'flac' : '';
+      const variant = parentAudioId && parentAudioId === audioId && entry.quality === requestedTier
+        && Number(details.tracker_status) === 1 && pickFirstHttpUrl(details.tracker_url)
+        ? missingVariantHash(song, entry.hash, entry.quality, details) : '';
+      const rows = [entry, details];
+      if (variant && entry.name) rows.push({ fileName: entry.name });
+      const match = checkRecording(song, rows, !includeRelated || payload.data.length > 1, variant);
       if (match) nodes.push({ data: Object.assign({}, entry, details), trial, match });
       // 父容器可能没有自己的录音标识。拒绝和试听向下生效，子项的身份独立核对。
       if (includeRelated && Array.isArray(entry.relate_goods)) {
-        for (const row of entry.relate_goods) addNode(row, trial, false);
+        const baseMatch = match && String(entry.hash || '').toLowerCase() === String(song.id).toLowerCase();
+        for (const row of entry.relate_goods) addNode(row, trial, false, baseMatch ? audioId : '');
       }
     }
     const payloadTrial = rowTrial(payload, song);
@@ -750,7 +777,7 @@ function activate(coda) {
       timeout: timeoutMs || 3000,
     });
     const data = await readPlaybackReply(res);
-    return { hit: data && parseV5AudioResponse(data, song), authRejected: !data };
+    return { hit: data && parseV5AudioResponse(data, song, hash.toLowerCase(), kgQuality), authRejected: !data };
   }
 
   async function fetchPrivUrlV6(song, hash, auth, vipInfo, quality, timeoutMs) {
