@@ -112,6 +112,18 @@ async function qqmusic({ auth, playback, coda }) {
     await expectFirst();
   }
   trackInfo = correctDetail;
+  // 各码率字段独立核验。占位值不能掩盖低码率，两个高码率互相矛盾时也不能升级。
+  for (const rates of [
+    { bitrate: '0', bitRate: 128000 }, { bitrate: 0, bitRate: 128000 }, { bitrate: '0', bitRate: '0', br: '320' },
+    { bitrate: 960000, bitRate: 128000, br: '960' }, { bitrate: 960000, bitRate: '960', br: 880000 },
+  ]) {
+    second = { req_0: vkey('F000REAL.flac', { ...good, ...rates }) };
+    await expectFirst();
+  }
+  for (const rates of [{ bitrate: '0', bitRate: '960', br: 960000 }, { bitrate: -1, bitRate: '', br: 960000 }]) {
+    second = { req_0: vkey('F000REAL.flac', { ...good, ...rates }) };
+    assert.equal((await playback.getAudioSource(original, 'lossless')).quality, 'lossless');
+  }
   for (const mismatch of [{ songmid: 'OTHER' }, { songmid: undefined }, { songid: 8 },
     { mediaMid: 'OTHER' }, { filename: 'F000OTHER.flac' }, { format: 'mp3' }, { bitrate: 128000 }, { bitRate: 128000 }]) {
     second = { req_0: vkey('F000REAL.flac', { ...good, ...mismatch }) };
@@ -126,14 +138,15 @@ async function qqmusic({ auth, playback, coda }) {
   assert.equal(unknown.quality, 'standard');
   assert.equal(unknown.bitrate, undefined);
   second = { req_3: vkey('C400REAL.m4a', { ...good, format: 'm4a', bitrate: 96000 }) };
-  for (const metadata of [{}, { format: 'm4a', bitrate: 320000 }]) {
+  for (const metadata of [{}, { format: 'm4a', bitrate: 320000 }, { bitrate: 320000, br: '128' }]) {
     first = { req_0: vkey('generic.mp3', metadata) };
     const unverified = await playback.getAudioSource(original, 'lossless');
     assert.match(unverified.url, /generic\.mp3$/);
     assert.equal(unverified.bitrate, undefined);
   }
   // 普通文件名也可携带准确的格式与码率。次轮能验证身份的 96k 文件仍是降档。
-  for (const metadata of [{ format: 'mp3', bitrate: 320000 }, { format: 'MP3', br: '320' }]) {
+  for (const metadata of [{ format: 'mp3', bitrate: 320000 }, { format: 'MP3', br: '320' },
+    { format: 'mp3', bitrate: '0', bitRate: 320000, br: '320' }]) {
     first = { req_0: vkey('ordinary.mp3', metadata) };
     second = { req_3: vkey('C400REAL.m4a', { ...good, format: 'm4a', bitrate: 96000 }) };
     calls.length = 0;

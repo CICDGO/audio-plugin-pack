@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798557222807,
+  "updatedAt": 1798557779659,
   "plugins": [
     {
       "id": "itunes",
@@ -263,7 +263,7 @@
       "sourceId": "qqmusic",
       "name": "QQ 音乐",
       "shortName": "QQ音乐",
-      "version": "1.1.13",
+      "version": "1.1.14",
       "author": "Community Contributors",
       "description": "流行热榜、单曲/歌手/专辑/歌单搜索、歌手与专辑详情、官方登录态 VIP 音频解析、同步歌词、听友热评与登录后发表评论，支持本机 QQ 快捷、QQ / 微信扫码与歌单同步",
       "brandColor": "#22C55E",
@@ -368,15 +368,15 @@
       },
       "iconUrl": "icons/qqmusic.png",
       "url": "packages/qqmusic.codaplugin",
-      "sha256": "7a8fd9db56f9b18ee73268d0531e24788170b08831d95fed5d972c626827d223",
-      "sizeBytes": 45416
+      "sha256": "093fab2f4207c4bb4383a7cf42e09313b629ab01087599884c482c8c7c70269d",
+      "sizeBytes": 45533
     },
     {
       "id": "kugou",
       "sourceId": "kugou",
       "name": "酷狗音乐",
       "shortName": "酷狗",
-      "version": "1.2.4",
+      "version": "1.2.5",
       "author": "Community Contributors",
       "description": "酷狗 TOP500 榜单、精选歌单、全网检索、歌手/专辑/歌单详情、多档 VIP 取流、trackercdn 官方回退、同步歌词与个人歌单同步",
       "brandColor": "#0088FF",
@@ -476,8 +476,8 @@
       },
       "iconUrl": "icons/kugou.png",
       "url": "packages/kugou.codaplugin",
-      "sha256": "61336b3f7786eead5a50111f3dccc0a1fa0eceaf96cc43021f1e2fb1c0384384",
-      "sizeBytes": 36434
+      "sha256": "25ceaf3cbb193a0bb116e475d88425dbeb7c0fb454a574dc3c3d5b65157de981",
+      "sizeBytes": 36676
     },
     {
       "id": "migu",

@@ -514,15 +514,25 @@ function activate(coda) {
   }
 
   function qqFileProfile(file, info) {
+    // 各别名可能混用 kbps 和 bps。跳过占位值，任意两项有效码率冲突时不认定档位。
+    let bitrate;
+    for (const value of [info.bitrate, info.bitRate, info.br]) {
+      const raw = Number(value);
+      if (!Number.isFinite(raw) || raw <= 0) continue;
+      const bps = raw > 5000 ? raw : raw * 1000;
+      if (bitrate !== undefined && bitrate !== bps) return undefined;
+      bitrate = bps;
+    }
     const profiles = Object.values(QQ_AUDIO_PROFILES);
     const named = profiles.find((p) => file.startsWith(p.prefix) && file.endsWith(p.ext));
-    if (named) return named;
+    if (named) {
+      if (bitrate !== undefined && (named.quality === 'lossless' ? bitrate <= 320000 : bitrate < named.bitrate)) return undefined;
+      return named;
+    }
     // 普通文件名不表示低档。仅使用返回格式及实际码率，不按请求所在的批次位置推断。
     const ext = file.match(/\.[a-z0-9]+$/i)?.[0].toLowerCase();
     const format = String(info.format || '').trim().toLowerCase();
     if (format && ext && '.' + format !== ext) return undefined;
-    const raw = Number(info.bitrate || info.bitRate || info.br);
-    const bitrate = raw > 5000 ? raw : raw * 1000;
     return profiles.find((p) => p.quality !== 'lossless' && p.ext === (ext || '.' + format) && p.bitrate === bitrate);
   }
 
@@ -572,10 +582,7 @@ function activate(coda) {
         if (!actual || file !== actual.prefix + mediaMid + actual.ext
           || !matchingIds(file, [info.filename, info.fileName])) continue;
         const format = String(info.format || '').toLowerCase();
-        const br = Number(info.bitrate || info.bitRate || info.br);
-        const kbps = br > 5000 ? br / 1000 : br;
-        if ((format && '.' + format !== actual.ext)
-          || (kbps > 0 && (actual.quality === 'lossless' ? kbps <= 320 : kbps * 1000 < actual.bitrate))) continue;
+        if (format && '.' + format !== actual.ext) continue;
       }
       const item = {
         url: buildStreamUrl(rd, purl),

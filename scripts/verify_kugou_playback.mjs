@@ -221,6 +221,37 @@ routes.set('/v6/priv_url', multi({ is_free_part: 1, relate_goods: container.rela
 const restricted = await playback.getAudioSource(identifiedSong, 'lossless');
 assert.equal(restricted.url, candidate.url);
 assert.equal(restricted.isTrial, true);
+
+// 搜索返回项原样传给播放接口。标题、歌手、录音 ID 和时长相同时，仍须保留独立版本。
+const sea = { filename: '甲 - 星海', hash: 'BASE', sqhash: 'SQ', album_audio_id: 7, singerid: 10, duration: 270 };
+routes.set('/api/v3/search/song', reply({ data: { info: [{ ...sea, version: 'Live' }, sea] } }));
+const [liveTrack, studioTrack] = (await caps['search@1'].searchSongs('星海', 2)).items;
+routes.set('/api/v3/search/song', reply({ data: { info: [] } }));
+routes.set('/song_search_v2', reply({ data: { lists: [{
+  FileName: sea.filename, FileHash: sea.hash, SQFileHash: sea.sqhash, MixSongID: 7, SingerId: 10, duration: 270, Version: '现场版',
+}] } }));
+const [webLive] = (await caps['search@1'].searchSongs('星海', 1)).items;
+for (const [selected, returnedVersion, matches] of [
+  [liveTrack, 'Live', true], [webLive, 'Live', true], [studioTrack, 'Live', false],
+  [liveTrack, '原版', false], [studioTrack, '原版', true],
+]) {
+  assert.equal(selected.title, '星海');
+  const sq = { ...candidate, album_audio_id: 7, singerid: 10, filename: sea.filename, version: returnedVersion };
+  routes.set('/v5/url', reply(sq));
+  routes.set('/v6/priv_url', reply({ data: [] }));
+  calls.length = 0;
+  const directHit = await playback.getAudioSource(selected, 'lossless');
+  assert.equal(calls[0].pathname, '/v5/url');
+  routes.set('/v5/url', reply({ ...valid, filename: sea.filename, duration: 270 }));
+  routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [{ info: sq }] }] }));
+  calls.length = 0;
+  const relatedHit = await playback.getAudioSource(selected, 'lossless');
+  assert.ok(calls.some(c => c.pathname === '/v6/priv_url'));
+  assert.deepEqual([directHit.url, relatedHit.url], matches ? [sq.url, sq.url] : [undefined, valid.url]);
+  assert.deepEqual([directHit.quality, relatedHit.quality], matches ? ['lossless', 'lossless'] : [undefined, 'standard']);
+}
+assert.equal(liveTrack.data.version, 'Live');
+assert.equal(webLive.data.version, '现场版');
 auth.logout();
 // 验证非整页对齐 offset（如首屏 24/36 后接 limit 30/50）不漏专辑/漏歌曲也不提前终止。
 const catalog = caps['catalog@1'];

@@ -224,6 +224,11 @@ function kugouDurations(row) {
   }).filter(Boolean);
 }
 
+function kugouVersions(row) {
+  return [row.version, row.Version, row.versionName, row.version_name]
+    .map((value) => typeof value === 'string' ? value.trim() : '').filter(Boolean);
+}
+
 function parseKugouRow(item) {
   if (!item) return null;
   const hash = String(item.hash || item.filehash || item.FileHash || '').trim();
@@ -246,6 +251,9 @@ function parseKugouRow(item) {
   const hqHash = String(item['320hash'] || item.hqhash || item.HQFileHash || '').trim();
   const sqHash = String(item.sqhash || item.flac_hash || item.SQFileHash || '').trim();
   const extraData = {};
+  // 两种搜索接口均可能只在独立字段标记现场版，保留给播放校验，不拼接到标题。
+  const version = kugouVersions(item)[0];
+  if (version) extraData.version = version;
   if (albumAudioId) extraData.albumAudioId = albumAudioId;
   if (fileId) extraData.fileId = fileId;
   if (hqHash && hqHash.toLowerCase() !== hash.toLowerCase()) extraData.hqHash = hqHash;
@@ -592,6 +600,7 @@ function activate(coda) {
     const expected = [song.title, song.version, song.data?.version, ...artists].join(' ').toLowerCase();
     const variants = /伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|instrumental|karaoke|\bpiano\b|\bcover\b|\binst\b/gi;
     const live = /\blive\b|现场/i;
+    const expectedLive = live.test(expected);
     let identified = false;
     let durationMs = 0;
     let short = false;
@@ -619,9 +628,11 @@ function activate(coda) {
       const names = [row.songname, row.songName, row.SongName, row.song_name, row.title, fileTitle];
       const singers = [row.singername, row.singerName, row.SingerName, row.singer_name, row.author_name,
         row.artist, row.artistName, row.artist_name, row.artists, row.singer, row.singerinfo, split > 0 && file.slice(0, split)];
-      const metadata = [file, ...names, ...singers, row.version, row.Version, row.versionName,
-        row.version_name, row.remark].filter(Boolean).join(' ');
-      if (live.test(metadata) && !live.test(expected)) return null;
+      const versions = kugouVersions(row);
+      const metadata = [file, ...names, ...singers, ...versions, row.remark].filter(Boolean).join(' ');
+      if (live.test(metadata) && !expectedLive) return null;
+      // 版本缺失不代表原版，但明确的录音室版不能替代所选现场版。
+      if (expectedLive && versions.some((v) => !live.test(v) && /原版|录音室|\b(?:original|studio)\b/i.test(v))) return null;
       if ((metadata.match(variants) || []).some((v) => !expected.includes(v.toLowerCase()))) return null;
       if (title && names.some((name) => name && songText(name) !== title)) return null;
       for (const singer of singers) {
