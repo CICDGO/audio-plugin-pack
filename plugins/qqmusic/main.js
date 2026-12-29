@@ -513,8 +513,17 @@ function activate(coda) {
     }
   }
 
-  function qqFileProfile(file) {
-    return Object.values(QQ_AUDIO_PROFILES).find((p) => file.startsWith(p.prefix) && file.endsWith(p.ext));
+  function qqFileProfile(file, info) {
+    const profiles = Object.values(QQ_AUDIO_PROFILES);
+    const named = profiles.find((p) => file.startsWith(p.prefix) && file.endsWith(p.ext));
+    if (named) return named;
+    // 普通文件名不表示低档。仅使用返回格式及实际码率，不按请求所在的批次位置推断。
+    const ext = file.match(/\.[a-z0-9]+$/i)?.[0].toLowerCase();
+    const format = String(info.format || '').trim().toLowerCase();
+    if (format && ext && '.' + format !== ext) return undefined;
+    const raw = Number(info.bitrate || info.bitRate || info.br);
+    const bitrate = raw > 5000 ? raw : raw * 1000;
+    return profiles.find((p) => p.quality !== 'lossless' && p.ext === (ext || '.' + format) && p.bitrate === bitrate);
   }
 
   async function requestUrlGetVkeyBatch(mid, mediaMid, profiles, auth, guid, cookie, timeout, replacement) {
@@ -554,7 +563,7 @@ function activate(coda) {
       const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
       // 批次中的高档请求也可能返回标准文件，不能把低码率结果标成所请求的高档。
       const file = purl.split(/[?#]/)[0].split('/').pop();
-      const actual = qqFileProfile(file);
+      const actual = qqFileProfile(file, info);
       if (!matchingIds(mid, [info.songmid, info.song_mid, info.songMid], Boolean(replacement))) continue;
       if (replacement && !matchingIds(replacement.songId, [info.songid, info.songId, info.song_id])) continue;
       if (!matchingIds(mediaMid, [info.media_mid, info.mediaMid, info.strMediaMid])) continue;
@@ -563,7 +572,7 @@ function activate(coda) {
         if (!actual || file !== actual.prefix + mediaMid + actual.ext
           || !matchingIds(file, [info.filename, info.fileName])) continue;
         const format = String(info.format || '').toLowerCase();
-        const br = Number(info.bitrate || info.br);
+        const br = Number(info.bitrate || info.bitRate || info.br);
         const kbps = br > 5000 ? br / 1000 : br;
         if ((format && '.' + format !== actual.ext)
           || (kbps > 0 && (actual.quality === 'lossless' ? kbps <= 320 : kbps * 1000 < actual.bitrate))) continue;
@@ -1537,7 +1546,7 @@ function activate(coda) {
                 if (version !== sessionVersion) return changed;
                 received = true;
                 encrypted = encrypted || second.encrypted;
-                if (second.full && (!fullFallback || second.full.bitrate > (fullFallback.bitrate || 0))) return second.full;
+                if (second.full && (!fullFallback || (fullFallback.bitrate > 0 && second.full.bitrate > fullFallback.bitrate))) return second.full;
                 if (second.trial && !trialFallback) trialFallback = second.trial;
               } catch (_e) {}
             }
@@ -1564,7 +1573,7 @@ function activate(coda) {
             } else if (purl && Number(info.result || 0) === 0) {
               const isTrial = /^RS02/i.test(purl.split('/').pop() || purl);
               const file = purl.split('?')[0].split('/').pop();
-              const actual = qqFileProfile(file);
+              const actual = qqFileProfile(file, info);
               const legacy = {
                 url: buildStreamUrl(rd, purl),
                 quality: actual?.quality || 'standard',

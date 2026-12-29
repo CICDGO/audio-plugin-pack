@@ -113,7 +113,7 @@ async function qqmusic({ auth, playback, coda }) {
   }
   trackInfo = correctDetail;
   for (const mismatch of [{ songmid: 'OTHER' }, { songmid: undefined }, { songid: 8 },
-    { mediaMid: 'OTHER' }, { filename: 'F000OTHER.flac' }, { format: 'mp3' }, { bitrate: 128000 }]) {
+    { mediaMid: 'OTHER' }, { filename: 'F000OTHER.flac' }, { format: 'mp3' }, { bitrate: 128000 }, { bitRate: 128000 }]) {
     second = { req_0: vkey('F000REAL.flac', { ...good, ...mismatch }) };
     await expectFirst();
   }
@@ -125,6 +125,29 @@ async function qqmusic({ auth, playback, coda }) {
   const unknown = await playback.getAudioSource({ id: 'BASE', data: { mediaMid: 'MID' } }, 'lossless');
   assert.equal(unknown.quality, 'standard');
   assert.equal(unknown.bitrate, undefined);
+  second = { req_3: vkey('C400REAL.m4a', { ...good, format: 'm4a', bitrate: 96000 }) };
+  for (const metadata of [{}, { format: 'm4a', bitrate: 320000 }]) {
+    first = { req_0: vkey('generic.mp3', metadata) };
+    const unverified = await playback.getAudioSource(original, 'lossless');
+    assert.match(unverified.url, /generic\.mp3$/);
+    assert.equal(unverified.bitrate, undefined);
+  }
+  // 普通文件名也可携带准确的格式与码率。次轮能验证身份的 96k 文件仍是降档。
+  for (const metadata of [{ format: 'mp3', bitrate: 320000 }, { format: 'MP3', br: '320' }]) {
+    first = { req_0: vkey('ordinary.mp3', metadata) };
+    second = { req_3: vkey('C400REAL.m4a', { ...good, format: 'm4a', bitrate: 96000 }) };
+    calls.length = 0;
+    const preserved = await playback.getAudioSource(original, 'lossless');
+    assert.equal(calls.length, 3);
+    assert.match(preserved.url, /ordinary\.mp3$/);
+    assert.equal(preserved.quality, 'exhigh');
+    assert.equal(preserved.bitrate, 320000);
+    calls.length = 0;
+    assert.equal((await playback.getAudioSource(original, 'exhigh')).quality, 'exhigh');
+    assert.equal(calls.length, 1);
+    second = { req_0: vkey('F000REAL.flac', good) };
+    assert.equal((await playback.getAudioSource(original, 'lossless')).quality, 'lossless');
+  }
   first = { req_1: vkey('M800BASE.mp3') };
   second = { req_0: vkey('F000REAL.mflac', { ekey: 'protected' }), req_2: vkey('M500REAL.mp3') };
   assert.equal((await playback.getAudioSource(song, 'lossless')).quality, 'exhigh');

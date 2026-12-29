@@ -173,6 +173,54 @@ routes.set('/v6/priv_url', reply({ data: [{ relate_goods: [
 assert.equal((await playback.getAudioSource(original, 'lossless')).url, candidate.url);
 routes.set('/v5/url', reply({ ...candidate, songname: '测试 (钢琴版)', singername: '甲' }));
 assert.equal((await playback.getAudioSource({ ...original, title: '测试 (钢琴版)' }, 'lossless')).url, candidate.url);
+
+// 一条响应内的录音 ID 必须相互一致，首个匹配字段不能掩盖后续冲突。
+const identifiedSong = { ...original, artistId: '123', data: { ...original.data, albumAudioId } };
+const direct = { ...candidate, hash: undefined, songname: '测试', singername: '甲', album_audio_id: albumAudioId };
+const conflict = { MixSongID: '9007199254740997' };
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const mismatch of [conflict, { mixsongid: '655' }, { audio_id: 655 }, { singerid: 456 }, { artistId: '456' },
+  { singerinfo: [{ id: 456, name: '甲' }] }, { version: 'Live' }, { version: '现场版' }]) {
+  routes.set('/v5/url', reply({ ...direct, ...mismatch }));
+  const result = await playback.getAudioSource(identifiedSong, 'lossless');
+  assert.equal(result.unavailable, true, 'V5 必须拦截 ' + JSON.stringify(mismatch));
+  assert.equal(result.url, undefined);
+}
+routes.set('/v5/url', reply({ ...direct, ...conflict }));
+assert.equal((await playback.getAudioSource(original, 'lossless')).unavailable, true);
+routes.set('/v5/url', reply({ ...direct, MixSongID: albumAudioId, singerid: '123', audio_id: '0' }));
+assert.equal((await playback.getAudioSource(identifiedSong, 'lossless')).url, candidate.url);
+routes.set('/v5/url', reply({ ...direct, version: 'Live' }));
+assert.equal((await playback.getAudioSource({ ...identifiedSong, version: 'Live' }, 'lossless')).url, candidate.url);
+
+routes.set('/v5/url', reply(valid));
+for (const entry of [{ info: { ...direct, ...conflict } }, { ...conflict, info: direct },
+  { relate_goods: [{ ...direct, ...conflict }] }, { info: { ...direct, singer_id: 456 } }, { info: { ...direct, version: 'LIVE' } }]) {
+  routes.set('/v6/priv_url', reply({ data: [entry] }));
+  const result = await playback.getAudioSource(identifiedSong, 'lossless');
+  assert.equal(result.url, valid.url, 'V6 冲突不应覆盖标准整曲');
+  assert.equal(result.quality, 'standard');
+}
+
+// 多顶层项中无标识父容器不能直接播放，SQ 子项仍须独立核验，且不能越过父级权限。
+const container = { info: direct, relate_goods: [{ info: candidate }] };
+const multi = (parent) => reply({ data: [{ hash: 'OTHER', info: wrong }, parent] });
+routes.set('/v6/priv_url', multi({ ...container, info: { ...candidate, hash: undefined, url: wrong.url } }));
+const sqHit = await playback.getAudioSource(identifiedSong, 'lossless');
+assert.equal(sqHit.url, candidate.url);
+assert.equal(sqHit.quality, 'lossless');
+assert.equal(sqHit.isTrial, false);
+for (const parent of [{ _errno: 8 }, { status: -1 }, { info: { error_code: 8 } }, { free_part: 1 },
+  { info: { tracker_type: 'part' } }, { info: { duration: 60 } }, { url: 'https://example.test/yp/p_0_60/demo.mp3' },
+  { relate_goods: [{ info: direct, ...conflict }] }]) {
+  routes.set('/v6/priv_url', multi({ relate_goods: container.relate_goods, ...parent }));
+  assert.equal((await playback.getAudioSource(identifiedSong, 'lossless')).url, valid.url, JSON.stringify(parent));
+}
+routes.set('/v5/url', reply({ status: 1 }));
+routes.set('/v6/priv_url', multi({ is_free_part: 1, relate_goods: container.relate_goods }));
+const restricted = await playback.getAudioSource(identifiedSong, 'lossless');
+assert.equal(restricted.url, candidate.url);
+assert.equal(restricted.isTrial, true);
 auth.logout();
 // 验证非整页对齐 offset（如首屏 24/36 后接 limit 30/50）不漏专辑/漏歌曲也不提前终止。
 const catalog = caps['catalog@1'];
