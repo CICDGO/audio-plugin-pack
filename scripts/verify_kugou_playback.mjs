@@ -252,6 +252,222 @@ for (const [selected, returnedVersion, matches] of [
 }
 assert.equal(liveTrack.data.version, 'Live');
 assert.equal(webLive.data.version, '现场版');
+
+// 桌面队列可只剩标准 hash。以下按实测响应的字段和单位构造，不使用真实标识或播放地址。
+const queued = { id: 'A'.repeat(32), sourceId: 'kugou', title: '星海', artists: '甲', durationMs: 230000, data: null };
+const base = { ...standard, hash: queued.id, duration: 230 };
+const hq = 'b'.repeat(32), sq = 'c'.repeat(32);
+const v5 = { status: 1, std_hash: queued.id.toLowerCase(), hash: sq, fileName: '星海', timeLength: 230,
+  bitRate: 0, extName: 'flac', url: [lossless.url] };
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const [quality, response] of [['exhigh', { ...v5, hash: hq, bitRate: 320000, extName: 'mp3' }], ['lossless', v5]]) {
+  routes.set('/v5/url', reply(response));
+  calls.length = 0;
+  const hit = await playback.getAudioSource(queued, quality);
+  assert.equal(hit.quality, quality);
+  assert.equal(hit.isTrial, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].searchParams.get('hash'), queued.id.toLowerCase());
+}
+for (const mismatch of [{ std_hash: undefined }, { std_hash: hq }, { timeLength: 120 },
+  { fileName: '星海 (伴奏)' }, { version: 'Live' }, { fileHash: hq }, { bitRate: 128000 }]) {
+  routes.set('/v5/url', reply({ ...v5, ...mismatch }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, undefined);
+}
+routes.set('/v5/url', reply(v5));
+assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: 'd'.repeat(32) } }, 'lossless')).url, undefined);
+
+const parent = { hash: queued.id, status: 1, _errno: 0, album_audio_id: '7', privilege: 10, quality: '128' };
+const child = { ...parent, name: '甲 - 星海', hash: sq, quality: 'flac',
+  info: { bitrate: 848, extname: 'flac', duration: 230955, tracker_status: 1, tracker_url: [lossless.url] } };
+const v6 = (row, container = parent) => reply({ status: 1, error_code: 0, data: [{ ...container, relate_goods: [row] }] });
+routes.set('/v5/url', reply(base));
+routes.set('/v6/priv_url', v6(child));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).quality, 'lossless');
+routes.set('/v6/priv_url', v6({ ...child, hash: hq, quality: '320', info: { ...child.info, bitrate: 320, extname: 'mp3' } }));
+assert.equal((await playback.getAudioSource(queued, 'exhigh')).quality, 'exhigh');
+for (const response of [
+  v6(child, { ...parent, hash: hq }), v6(child, { ...parent, album_audio_id: '0' }), v6(child, { ...parent, free_part: 1 }),
+  v6({ ...child, album_audio_id: 8 }), v6({ ...child, name: '乙 - 星海' }), v6({ ...child, quality: 'high' }),
+  v6({ ...child, info: { ...child.info, tracker_url: [], en_tracker_url: [lossless.url] } }),
+  v6({ ...child, info: { ...child.info, tracker_status: 0 } }), v6({ ...child, info: { ...child.info, duration: 120000 } }),
+]) {
+  routes.set('/v6/priv_url', response);
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+}
+routes.set('/v6/priv_url', v6(child));
+assert.equal((await playback.getAudioSource(queued, 'exhigh')).url, base.url);
+assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: 'd'.repeat(32) } }, 'lossless')).url, base.url);
+
+// V5 已确认标准整曲的录音 ID。V6 即便父子内部一致也必须匹配，顺序不得影响选曲。
+const group = (id, url) => ({ ...parent, album_audio_id: id, name: '甲 - 星海',
+  relate_goods: [{ ...child, album_audio_id: id, info: { ...child.info, tracker_url: [url] } }] });
+const seven = group('7', wrong.url);
+const eight = group(8, lossless.url);
+routes.set('/v5/url', reply({ ...base, std_hash: queued.id, album_audio_id: '8' }));
+for (const [data, expected] of [[[seven], base.url], [[seven, eight], lossless.url], [[eight, seven], lossless.url]]) {
+  routes.set('/v6/priv_url', reply({ status: 1, data }));
+  calls.length = 0;
+  const hit = await playback.getAudioSource(queued, 'lossless');
+  assert.equal(hit.url, expected);
+  assert.equal(hit.quality, expected === base.url ? 'standard' : 'lossless');
+  const request = calls.find(c => c.pathname === '/v6/priv_url');
+  assert.equal(JSON.parse(request.options.body).resource.album_audio_id, '8');
+}
+assert.equal(queued.data, null);
+// V5 仅给 std_hash 时也能确认录音。即使子项 hash 已知，也不可忽略父容器与该录音冲突。
+routes.set('/v5/url', reply({ ...base, hash: undefined, std_hash: queued.id, album_audio_id: '8' }));
+routes.set('/v6/priv_url', reply({ data: [seven] }));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+routes.set('/v6/priv_url', v6({ ...child, album_audio_id: undefined }));
+assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: sq } }, 'lossless')).url, base.url);
+routes.set('/v6/priv_url', v6({ info: child.info }, { ...parent, album_audio_id: '8' }));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url, '父级 ID 不能单独证明子项身份');
+routes.set('/v5/url', reply(base));
+routes.set('/v6/priv_url', reply({ data: [seven] }));
+assert.equal((await playback.getAudioSource(queued, 'lossless')).url, wrong.url, '录音 ID 不跨调用缓存');
+
+// 字符串或数值零都只是占位。归一化后各字段必须指向同一码率。
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const rates of [{ bitRate: '0', bitrate: 128000 }, { bitRate: 0, bitrate: 128000 }, { bitRate: '0', br: 128 },
+  { bitRate: 848000, bitrate: 848, br: '128' }, { bitRate: 848, bitrate: 900000 }]) {
+  routes.set('/v5/url', reply({ ...v5, ...rates }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, undefined, JSON.stringify(rates));
+}
+for (const [rates, expected] of [[{ bitRate: '0', bitrate: 0 }, 0], [{ bitRate: '0', bitrate: 848, br: '848000' }, 848000]]) {
+  routes.set('/v5/url', reply({ ...v5, ...rates }));
+  const hit = await playback.getAudioSource(queued, 'lossless');
+  assert.equal(hit.quality, 'lossless');
+  assert.equal(hit.bitrate, expected);
+}
+routes.set('/v5/url', reply({ ...v5, bitRate: '0', br: 128000 }));
+assert.equal((await playback.getAudioSource({ ...queued, data: { sqHash: sq } }, 'lossless')).quality, 'standard');
+routes.set('/v5/url', reply(base));
+for (const bad of [{ br: 128 }, { bitrate: 128000 }, { info: { ...child.info, bitRate: '0', br: '128' } }]) {
+  routes.set('/v6/priv_url', v6({ ...child, ...bad }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+}
+
+const english = { ...queued, title: 'Starlight' };
+routes.set('/v6/priv_url', reply({ data: [] }));
+for (const fileName of ['Moonlight Sonata', 'Starlight (Remix)', 'Moonlight.mp3', 'Starlight (Live)']) {
+  routes.set('/v5/url', reply({ ...v5, fileName }));
+  assert.equal((await playback.getAudioSource(english, 'lossless')).url, undefined, fileName);
+}
+for (const fileName of ['Starlight', sq + '.flac', 'Q1dCNEZmZ0Z3cVl0T3k5UQ==.flac']) {
+  routes.set('/v5/url', reply({ ...v5, fileName }));
+  assert.equal((await playback.getAudioSource(english, 'lossless')).url, lossless.url, fileName);
+}
+routes.set('/v5/url', reply(base));
+const unnamed = { ...child, name: undefined };
+const liveQueue = { ...queued, data: { version: 'Live', sqHash: sq } };
+for (const [track, containerName] of [[queued, '甲 - 异曲'], [queued, '甲 - 星海 (Live)'],
+  [{ ...queued, data: { sqHash: sq } }, '甲 - 星海 (Live)'], [liveQueue, '甲 - 星海 (原版)']]) {
+  routes.set('/v6/priv_url', v6(unnamed, { ...parent, name: containerName }));
+  assert.equal((await playback.getAudioSource(track, 'lossless')).url, base.url, containerName);
+}
+routes.set('/v6/priv_url', v6(unnamed, { ...parent, name: '甲 - 星海 (Live)' }));
+assert.equal((await playback.getAudioSource(liveQueue, 'lossless')).url, lossless.url);
+
+// 同一版本可能标在所选曲名、候选曲名或独立字段中。三条路径都不提供标准音质后备。
+async function versionPaths(track, title, version, recordingId = '7') {
+  const identity = { album_audio_id: recordingId, singerid: 10, std_hash: queued.id };
+  routes.set('/v5/url', reply({ ...v5, ...identity, fileName: title, version }));
+  routes.set('/v6/priv_url', reply({ data: [] }));
+  const direct = await playback.getAudioSource(track, 'lossless');
+  routes.set('/v5/url', reply({ status: 1 }));
+  // 版本字段与名称分处 entry / info 时也应合并核验。
+  routes.set('/v6/priv_url', v6({ ...child, ...identity, name: title, info: { ...child.info, version } }));
+  const named = await playback.getAudioSource(track, 'lossless');
+  routes.set('/v6/priv_url', v6({ ...unnamed, ...identity, version, info: { ...child.info, fileName: title } }));
+  const detailed = await playback.getAudioSource(track, 'lossless');
+  return [direct, named, detailed].map(hit => hit.url ? hit.quality : 'blocked');
+}
+const accepted = ['lossless', 'lossless', 'lossless'];
+const rejected = ['blocked', 'blocked', 'blocked'];
+for (const version of ['Live', 'Remix']) {
+  const suffix = 'Starlight (' + version + ')';
+  const other = version === 'Live' ? 'Remix' : 'Live';
+  const searchRow = { hash: queued.id, sqhash: sq, album_audio_id: '7', singerid: 10, duration: 230 };
+  routes.set('/api/v3/search/song', reply({ data: { info: [
+    { ...searchRow, filename: '甲 - ' + suffix }, { ...searchRow, filename: '甲 - Starlight', version },
+  ] } }));
+  const [fromSuffix, fromField] = (await caps['search@1'].searchSongs('Starlight', 2)).items;
+  for (const track of [{ ...english, title: suffix }, fromSuffix]) {
+    assert.deepEqual(await versionPaths(track, 'Starlight', version), accepted, suffix);
+    assert.deepEqual(await versionPaths(track, 'Moonlight', version), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', other), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', 'Original'), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', undefined), rejected);
+    assert.deepEqual(await versionPaths(track, suffix, other), rejected);
+  }
+  for (const track of [{ ...english, version }, fromField]) {
+    assert.deepEqual(await versionPaths(track, suffix, undefined), accepted);
+    assert.deepEqual(await versionPaths(track, 'Moonlight (' + version + ')', undefined), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight (' + other + ')', undefined), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', '原版'), rejected);
+  }
+  assert.deepEqual(await versionPaths(fromSuffix, 'Starlight', version, '8'), rejected);
+  assert.deepEqual(await versionPaths(english, 'Starlight', version), rejected);
+  // 父容器也可能仅给基础标题。子项的明确版本只用于核对该子项，不得让父项自身变成可播整曲。
+  const bareParent = { ...parent, name: '甲 - Starlight' };
+  const suffixQueue = { ...english, title: suffix };
+  routes.set('/v6/priv_url', v6({ ...child, name: 'Starlight', version }, bareParent));
+  assert.equal((await playback.getAudioSource(suffixQueue, 'lossless')).url, lossless.url);
+  routes.set('/v6/priv_url', v6({ ...child, name: 'Starlight', version }, { ...bareParent, version: other }));
+  assert.equal((await playback.getAudioSource(suffixQueue, 'lossless')).url, undefined);
+  // 子项没有独立 hash 与版本，只有与搜索记录相同的录音 ID，不能忽略父项的冲突。
+  const byId = { ...child, hash: undefined, name: 'Starlight' };
+  for (const meta of [{ version: other }, { info: { version: 'Original' } }]) {
+    routes.set('/v6/priv_url', v6(byId, { ...parent, ...meta }));
+    assert.equal((await playback.getAudioSource(fromField, 'lossless')).url, undefined);
+  }
+  routes.set('/v6/priv_url', v6(byId, { ...parent, version }));
+  assert.equal((await playback.getAudioSource(fromSuffix, 'lossless')).url, lossless.url);
+
+  // 子项的裸名不能遮住父项标题后缀。ID 相同并不表示 Live 和 Remix 可以互换。
+  for (const location of ['name', 'info.name']) {
+    const container = (label, row) => {
+      const name = '甲 - Starlight (' + label + ')';
+      return { ...parent, ...(location === 'name' ? { name } : { info: { name } }), relate_goods: [row] };
+    };
+    const invalid = container(other, { ...byId, info: { ...byId.info, tracker_url: [wrong.url] } });
+    const correct = container(version, byId);
+    for (const fallback of [false, true]) {
+      routes.set('/v5/url', reply(fallback ? base : { status: 1 }));
+      routes.set('/v6/priv_url', reply({ data: [invalid] }));
+      const hit = await playback.getAudioSource(fromField, 'lossless');
+      assert.equal(hit.url, fallback ? base.url : undefined, version + ' / ' + location + ' / fallback=' + fallback);
+      if (fallback) {
+        assert.equal(hit.quality, 'standard');
+        assert.equal(hit.isTrial, false);
+      } else assert.equal(hit.unavailable, true);
+    }
+    routes.set('/v5/url', reply({ status: 1 }));
+    for (const data of [[correct], [container(version, { ...byId, name: undefined })], [invalid, correct]]) {
+      routes.set('/v6/priv_url', reply({ data }));
+      const hit = await playback.getAudioSource(fromField, 'lossless');
+      assert.equal(hit.url, lossless.url);
+      assert.equal(hit.quality, 'lossless');
+      assert.equal(hit.isTrial, false);
+    }
+    // 父项独立版本与标题后缀不可相互遮蔽。
+    routes.set('/v6/priv_url', reply({ data: [{ ...invalid, version }] }));
+    assert.equal((await playback.getAudioSource(fromField, 'lossless')).url, undefined);
+    routes.set('/v6/priv_url', reply({ data: [{ ...correct, version: other }] }));
+    assert.equal((await playback.getAudioSource(fromField, 'lossless')).url, undefined);
+  }
+}
+
+routes.set('/v5/url', reply(base));
+for (const bad of [{ std_hash: hq }, { info: { ...child.info, std_hash: hq } }, { name: 'Moonlight Sonata' }]) {
+  const invalid = { ...child, ...bad, info: { ...child.info, ...bad.info, tracker_url: [wrong.url] } };
+  routes.set('/v6/priv_url', v6(invalid));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, base.url);
+  const good = { ...child, info: { ...child.info, std_hash: queued.id.toLowerCase() } };
+  routes.set('/v6/priv_url', reply({ data: [{ ...parent, relate_goods: [invalid, good] }] }));
+  assert.equal((await playback.getAudioSource(queued, 'lossless')).url, lossless.url);
+}
 auth.logout();
 // 验证非整页对齐 offset（如首屏 24/36 后接 limit 30/50）不漏专辑/漏歌曲也不提前终止。
 const catalog = caps['catalog@1'];

@@ -198,6 +198,15 @@ async function qqmusic({ auth, playback, coda }) {
     assert.equal(await auth.getMembership(), null);
     assert.equal(await auth.getProfile(), null);
   }
+  // 旧客户端可能保留扫码登录的中间态，没有 QQ 音乐播放授权，不能据此判断是否为免费账号。
+  assert.equal(auth.restoreSession({ cookie: 'superuin=123; pt_login_sig=fixture; qrsig=fixture' }), false);
+  assert.equal(await auth.getMembership(), null);
+  assert.equal(await auth.getProfile(), null);
+  status = 200;
+  first = { req_0: vkey('', { result: 104003 }), req_1: vkey('', { result: 104003 }) };
+  for (const quality of ['exhigh', 'lossless']) {
+    assert.equal((await playback.getAudioSource({ ...song, data: { mediaMid: 'MID' } }, quality)).reason, 'login_required');
+  }
 }
 
 async function netease({ auth, playback, coda }) {
