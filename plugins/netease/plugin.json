@@ -5,9 +5,9 @@
     "zh-Hans": "网易云音乐",
     "en": "NetEase Cloud Music"
   },
-  "version": "1.0.8",
+  "version": "1.0.9",
   "author": "Community Contributors",
-  "description": "热歌推荐、聚合搜歌、六档音质与官方 EAPI 取流兜底、双语歌词、听友热评；支持扫码、验证码与密码登录同步歌单",
+  "description": "热歌推荐、聚合搜歌、六档音质与官方 EAPI 取流兜底、双语歌词、听友热评、登录后发表评论与回复，支持扫码、验证码与密码登录同步歌单",
   "brandColor": "#E60026",
   "order": 10,
   "overseas": false,

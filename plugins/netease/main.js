@@ -225,6 +225,7 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let sessionVersion = 0;
   const playlistIndexCache = new Map();
   let likedPlaylistMeta = null;
   function clearLibraryCache() {
@@ -295,9 +296,12 @@ function activate(coda) {
         Cookie: mergeCookies(baseCk, sessionCookie || ''),
       },
       form: { params },
+      ...(apiPath.startsWith('/api/resource/comments/') ? { redirect: 'manual' } : {}),
       timeout: timeout || 10000,
     });
-    if (res.ok === false) throw new Error('网易云音乐 EAPI 请求失败');
+    if (res.ok === false || res.status >= 300) {
+      throw Object.assign(new Error('网易云音乐 EAPI 请求失败'), { status: res.status });
+    }
     const setCookies = collectSetCookies(res);
     const txt = await res.text();
     let data = null;
@@ -906,6 +910,7 @@ function activate(coda) {
     }
     const finalCookie = mergeCookies(setCookies, (data && data.cookie) || '');
     if (!finalCookie.trim()) throw new Error('网易云未返回有效登录凭据，请改用扫码登录');
+    sessionVersion++;
     savedCookie = finalCookie;
     clearLibraryCache();
     return {
@@ -1096,6 +1101,42 @@ function activate(coda) {
         getAlbumDetail,
       },
       'coda.comments@1': {
+        async postComment(input) {
+          const trackId = typeof input?.trackId === 'string' ? input.trackId.trim() : '';
+          const content = typeof input?.content === 'string' ? input.content.trim() : '';
+          const reply = typeof input?.replyToCommentId === 'string' ? input.replyToCommentId.trim() : '';
+          const validId = (id) => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9]\d*$/.test(id);
+          if (!validId(trackId) || !content || [...content].length > 2000
+            || (input.replyToCommentId !== undefined && (!validId(reply) || reply.length > 256))) {
+            return { ok: false, code: 'invalid_comment', error: '评论参数无效' };
+          }
+          const login = { ok: false, code: 'login_required', error: '请先登录后再发表评论' };
+          const changed = { ok: false, code: 'account_changed', error: '账号已变化，请刷新评论' };
+          const failed = { ok: false, code: 'comment_failed', error: '未确认发表结果，请刷新评论' };
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          if (!hasLogin(cookie)) return login;
+          const fields = { threadId: 'R_SO_4_' + trackId, content };
+          if (reply) fields.commentId = reply;
+          try {
+            const path = reply ? '/api/resource/comments/reply' : '/api/resource/comments/add';
+            const { data } = await postEapi(path, fields, cookie, undefined, 8000);
+            if (version !== sessionVersion) return changed;
+            if ([301, 401].includes(Number(data?.code))) return login;
+            const item = data?.comment;
+            if (String(data?.code) !== '200' || !validId(item?.commentId)
+              || typeof item.content !== 'string' || !item.content.trim()
+              || (item.threadId && item.threadId !== fields.threadId)) return failed;
+            return {
+              id: String(item.commentId), content: item.content.trim(),
+              time: Number(item.time) || Date.now(), likedCount: Number(item.likedCount) || 0,
+              user: { nickname: String(item.user?.nickname || '听友'), avatarUrl: normalizeUrl(item.user?.avatarUrl) },
+            };
+          } catch (error) {
+            if (version !== sessionVersion) return changed;
+            return error?.status === 401 ? login : failed;
+          }
+        },
         async getComments(song, sort, offset, limit) {
           const id = song && song.id ? String(song.id) : '';
           if (!id) return { items: [], total: 0, hasMore: false };
@@ -1149,6 +1190,7 @@ function activate(coda) {
           if (code === 802) return { status: 'scanned', nickname, message: '已扫码，请在手机上点击确认' };
           if (code === 803) {
             delete qrSessions[key];
+            sessionVersion++;
             savedCookie = merged;
             clearLibraryCache();
             return { status: 'confirmed', nickname, message: '登录成功', credentials: { cookie: merged } };
@@ -1193,6 +1235,7 @@ function activate(coda) {
         },
         validate(creds) { return hasLogin(creds?.cookie || ''); },
         restoreSession(creds) {
+          sessionVersion++;
           const cookie = String(creds?.cookie || '').trim();
           savedCookie = hasLogin(cookie) ? cookie : '';
           clearLibraryCache();
@@ -1204,7 +1247,7 @@ function activate(coda) {
         async getMembership(creds) {
           return (await fetchProfileAndMembership(creds, true)).membership;
         },
-        logout() { savedCookie = ''; clearLibraryCache(); },
+        logout() { sessionVersion++; savedCookie = ''; clearLibraryCache(); },
       },
       'library@1': {
         async getUserPlaylists() {

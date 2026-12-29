@@ -107,6 +107,7 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let sessionVersion = 0;
 
   async function ensureGuestCookie() {
     if (savedCookie) return savedCookie;
@@ -341,8 +342,63 @@ function activate(coda) {
         },
       },
       'coda.comments@1': {
+        async postComment(input) {
+          const trackId = typeof input?.trackId === 'string' ? input.trackId.trim() : '';
+          const content = typeof input?.content === 'string' ? input.content.trim() : '';
+          const reply = typeof input?.replyToCommentId === 'string' ? input.replyToCommentId.trim() : '';
+          const validId = (id) => (typeof id === 'string' || Number.isSafeInteger(id)) && /^[1-9]\d*$/.test(id);
+          if (!/^BV[A-Za-z0-9]+(?:#[1-9]\d*)?$/.test(trackId) || !content || [...content].length > 1000
+            || (input.replyToCommentId !== undefined && (!validId(reply) || reply.length > 256))) {
+            return { ok: false, code: 'invalid_comment', error: '评论参数无效' };
+          }
+          const login = { ok: false, code: 'login_required', error: '请先登录后再发表评论' };
+          const changed = { ok: false, code: 'account_changed', error: '账号已变化，请刷新评论' };
+          const failed = { ok: false, code: 'comment_failed', error: '未确认发表结果，请刷新评论' };
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          const csrf = getCookieVal(cookie, 'bili_jct');
+          if (!getCookieVal(cookie, 'SESSDATA') || !csrf) return login;
+          try {
+            const bvid = trackId.split('#')[0];
+            const headers = { 'User-Agent': UA, Referer: BILI_REFERER, Origin: 'https://www.bilibili.com', Cookie: cookie };
+            const view = await coda.net.fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid),
+              { cookies: false, headers, redirect: 'manual', timeout: 3000 });
+            if (view.status === 401) return login;
+            if (!isHttpOk(view)) return failed;
+            const metadata = await view.json();
+            if (version !== sessionVersion) return changed;
+            if (Number(metadata?.code) === -101) return login;
+            const aid = metadata?.data?.aid;
+            if (String(metadata?.code) !== '0' || !validId(aid) || metadata.data.bvid !== bvid) return failed;
+            const form = { type: '1', oid: String(aid), message: content, plat: '1', csrf };
+            // 评论列表只暴露根评论，直接回复时 root 与 parent 指向同一条。
+            if (reply) { form.root = reply; form.parent = reply; }
+            const res = await coda.net.fetch('https://api.bilibili.com/x/v2/reply/add', {
+              method: 'POST', cookies: false, headers, form, redirect: 'manual', timeout: 6000,
+            });
+            if (version !== sessionVersion) return changed;
+            if (res.status === 401) return login;
+            if (!isHttpOk(res)) return failed;
+            const body = await res.json();
+            if (version !== sessionVersion) return changed;
+            if ([-101, -111, 401].includes(Number(body?.code))) return login;
+            const item = body?.data?.reply;
+            const id = item?.rpid_str || item?.rpid;
+            const text = item?.content?.message;
+            if (String(body?.code) !== '0' || body.data?.need_captcha || !validId(id)
+              || typeof text !== 'string' || !text.trim() || (item.oid && String(item.oid) !== form.oid)
+              || (body.data.rpid_str && body.data.rpid_str !== String(id))) return failed;
+            const uid = getCookieVal(cookie, 'DedeUserID');
+            if (uid && item.mid && uid !== String(item.mid)) return failed;
+            return {
+              id: String(id), content: text.trim(), time: Number(item.ctime) * 1000 || Date.now(),
+              likedCount: Number(item.like) || 0,
+              user: { nickname: String(item.member?.uname || 'B站听友'), avatarUrl: normalizeUrl(item.member?.avatar) },
+            };
+          } catch (_e) { return version === sessionVersion ? failed : changed; }
+        },
         async getComments(song, sort, offset, limit) {
-          const bvid = song && song.id ? String(song.id).trim() : '';
+          const bvid = song && song.id ? String(song.id).trim().split('#')[0] : '';
           if (!bvid) return { items: [], total: 0, hasMore: false };
           let aid = Number((song.data && song.data.aid) || 0) || 0;
           if (aid <= 0) {
@@ -362,7 +418,7 @@ function activate(coda) {
             const m = r.member || {};
             const ctime = Number(r.ctime || 0) || 0;
             return {
-              id: String(r.rpid || ''),
+              id: String(r.rpid_str || r.rpid || ''),
               content,
               likedCount: Number(r.like || 0) || 0,
               time: ctime * 1000,
@@ -478,6 +534,7 @@ function activate(coda) {
               const pairs = q.split('&').filter((seg) => allow[seg.split('=')[0]]);
               if (pairs.length > 0) finalCookie = pairs.join('; ');
             }
+            sessionVersion++;
             savedCookie = finalCookie;
             return { status: 'confirmed', message: 'B 站登录成功', credentials: { cookie: finalCookie } };
           }
@@ -488,13 +545,14 @@ function activate(coda) {
         cancelQr() {},
         validate(creds) { return Boolean(getCookieVal(creds?.cookie, 'SESSDATA')); },
         restoreSession(creds) {
+          sessionVersion++;
           const cookie = String(creds?.cookie || '').trim();
           savedCookie = getCookieVal(cookie, 'SESSDATA') ? cookie : '';
           return Boolean(savedCookie);
         },
         async getProfile(creds) { return (await fetchProfileAndMembership(creds)).profile; },
         async getMembership(creds) { return (await fetchProfileAndMembership(creds, true)).membership; },
-        logout() { savedCookie = ''; },
+        logout() { sessionVersion++; savedCookie = ''; },
       },
       'library@1': {
         async getUserPlaylists() {

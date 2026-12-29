@@ -361,8 +361,8 @@ async function verifyMiguVipPlayback(loadPlugin) {
     assert.equal(res.url, 'https://freetyst.nf.migu.cn/full_hq.mp3');
     assert.equal(res.quality, 'exhigh');
     assert.equal(res.isTrial, false);
-    const membership = caps['auth@1'].getMembership();
-    assert.equal(membership.isVip, true);
+    // 本地标记和单曲播放许可不能证明全局会员权益。
+    assert.equal(caps['auth@1'].getMembership(), null);
   }
 
   // 2. 游客模式：直接请求 PQ 并准确识别试听片段

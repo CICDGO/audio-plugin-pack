@@ -115,13 +115,15 @@ function parseMiguSong(raw) {
 
 function activate(coda) {
   let savedCookie = '';
+  let sessionVersion = 0;
+  let sessionExpired = false;
 
-  function baseHeaders(extra) {
+  function baseHeaders(extra, cookie = savedCookie) {
     const headers = Object.assign({
       'User-Agent': UA,
       Referer: 'https://music.migu.cn/',
     }, extra || {});
-    if (savedCookie && !headers.Cookie) headers.Cookie = savedCookie;
+    if (cookie && !headers.Cookie) headers.Cookie = cookie;
     return headers;
   }
 
@@ -130,10 +132,10 @@ function activate(coda) {
     const res = await coda.net.fetch(url, {
       method: o.method || 'GET',
       cookies: false,
-      headers: baseHeaders(o.headers),
+      headers: baseHeaders(o.headers, o.cookie),
       timeout: o.timeout || 8000,
     });
-    if (res.ok === false) {
+    if (res.ok === false || res.status >= 400) {
       const error = new Error('咪咕请求失败');
       error.status = res.status;
       throw error;
@@ -176,12 +178,19 @@ function activate(coda) {
     return [HQ, PQ];
   }
 
-  async function fetchSongResource(copyrightId) {
+  function isExpired(payload) {
+    return [payload?.code, payload?.data?.code, payload?.data?.cannotCode].some(
+      (code) => ['401', 'LOGIN_REQUIRED', 'TOKEN_EXPIRED', 'SESSION_EXPIRED'].includes(String(code).toUpperCase())
+    );
+  }
+
+  async function fetchSongResource(copyrightId, cookie) {
     const data = await fetchJson(
       'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId='
         + encodeURIComponent(copyrightId) + '&resourceType=2',
-      { timeout: 6000 }
+      { timeout: 6000, cookie }
     );
+    if (isExpired(data)) throw Object.assign(new Error('咪咕会话已失效'), { status: 401 });
     return (data && Array.isArray(data.resource) && data.resource[0]) || null;
   }
 
@@ -517,23 +526,38 @@ function activate(coda) {
           ];
         },
         async getAudioSource(song, quality) {
+          const cookie = savedCookie;
+          const version = sessionVersion;
+          const changed = { unavailable: true, reason: 'login_required', message: '咪咕账号已变化，请重新播放' };
+          const expire = () => {
+            if (version !== sessionVersion) return changed;
+            if (cookie) {
+              savedCookie = '';
+              sessionVersion++;
+              sessionExpired = true;
+            }
+            return { unavailable: true, reason: 'login_required', message: '咪咕登录已失效，请重新登录' };
+          };
           const copyrightId = String((song && ((song.data && song.data.copyrightId) || song.id)) || '').trim();
           if (!copyrightId) return { unavailable: true, reason: 'unavailable', message: '咪咕音乐缺少有效的曲目版权 ID' };
           let contentId = String((song && song.data && song.data.contentId) || '').trim();
           if (!contentId) {
             try {
-              const info = await fetchSongResource(copyrightId);
+              const info = await fetchSongResource(copyrightId, cookie);
               if (info && info.contentId) contentId = String(info.contentId).trim();
-            } catch (_e) {}
+            } catch (error) {
+              if (error?.status === 401) return expire();
+            }
+            if (version !== sessionVersion) return changed;
           }
           if (!contentId) return { unavailable: true, reason: 'copyright_restricted', message: '咪咕音乐未能获取该曲目的可播放资源 ID' };
 
-          const isLoggedIn = hasAuthSession();
-          const candidates = selectToneCandidates(quality, isLoggedIn && membershipHint(savedCookie) !== false);
+          const isLoggedIn = hasAuthSession(cookie);
+          const candidates = selectToneCandidates(quality, isLoggedIn && membershipHint(cookie) !== false);
           const extraHeaders = { channel: MIGU_CHANNEL };
           if (isLoggedIn) {
-            const aversionid = getCookieVal(savedCookie, 'aversionid');
-            const token = getCookieVal(savedCookie, 'migu_music_token') || getCookieVal(savedCookie, 'token');
+            const aversionid = getCookieVal(cookie, 'aversionid');
+            const token = getCookieVal(cookie, 'migu_music_token') || getCookieVal(cookie, 'token');
             if (aversionid) extraHeaders.aversionid = aversionid;
             if (token) extraHeaders.token = token;
           }
@@ -553,7 +577,9 @@ function activate(coda) {
                 + '&resourceType=' + encodeURIComponent(c.resourceType)
                 + '&toneFlag=' + encodeURIComponent(c.toneFlag)
                 + '&netType=00&scene=';
-              const payload = await fetchJson(url, { headers: extraHeaders, timeout: fullFallback ? remaining : 8000 });
+              const payload = await fetchJson(url, { cookie, headers: extraHeaders, timeout: fullFallback ? remaining : 8000 });
+              if (version !== sessionVersion) return changed;
+              if (isExpired(payload)) return expire();
               const d = payload && payload.data;
               const denied = d?.cannotCode && Number(d.cannotCode) !== 0;
               if (denied) lastCannotCode = String(d.cannotCode);
@@ -582,8 +608,10 @@ function activate(coda) {
                 fullFallback = hit;
               }
             } catch (error) {
-              if (error.status === 401 || error.status === 403) {
-                return { unavailable: true, reason: error.status === 401 ? 'login_required' : 'vip_required', message: '咪咕音乐拒绝了当前播放授权' };
+              if (version !== sessionVersion) return changed;
+              if (error?.status === 401) return expire();
+              if (error?.status === 403) {
+                return { unavailable: true, reason: 'vip_required', message: '咪咕音乐拒绝了当前播放授权' };
               }
             }
           }
@@ -609,6 +637,7 @@ function activate(coda) {
                 headers: { 'User-Agent': UA, Referer: 'https://music.migu.cn/' },
                 timeout: 4500,
               });
+              if (version !== sessionVersion) return changed;
               if (probe && probe.status >= 200 && probe.status < 400) {
                 return {
                   url: fallbackUrl,
@@ -620,6 +649,7 @@ function activate(coda) {
               }
             } catch (_e) {}
           }
+          if (version !== sessionVersion) return changed;
           return { unavailable: true, reason: 'copyright_restricted', message: '咪咕音乐该曲目暂不可播放或受版权保护' };
         },
       },
@@ -672,13 +702,15 @@ function activate(coda) {
         webLoginUrl: 'https://music.migu.cn/',
         validate(creds) { return hasAuthSession(creds?.cookie || ''); },
         restoreSession(creds) {
+          sessionVersion++;
+          sessionExpired = false;
           const cookie = String(creds?.cookie || '').trim();
           savedCookie = hasAuthSession(cookie) ? cookie : '';
           return Boolean(savedCookie);
         },
         getProfile(creds) {
           const ck = String(creds?.cookie ?? savedCookie).trim();
-          if (!hasAuthSession(ck)) return null;
+          if (sessionExpired || !hasAuthSession(ck)) return null;
           const uid = accountId(ck);
           let nick = '';
           try { nick = decodeURIComponent(getCookieVal(ck, 'migu_music_nickname') || ''); } catch (_e) {}
@@ -686,16 +718,15 @@ function activate(coda) {
           try { avatar = decodeURIComponent(getCookieVal(ck, 'migu_music_avatar') || ''); } catch (_e) {}
           return {
             id: uid || 'migu-user',
-            isVip: membershipHint(ck),
             nickname: nick || (uid ? '咪咕听友 ' + uid : '咪咕听友'),
             avatarUrl: avatar.startsWith('http') ? avatar : '',
           };
         },
-        getMembership(creds) {
-          const ck = String(creds?.cookie ?? savedCookie).trim();
-          return membershipHint(ck) ? { isVip: true, label: '咪咕会员' } : null;
-        },
+        // 本地等级和单曲播放成功均不能证明账号拥有全局会员权益。
+        getMembership() { return null; },
         logout() {
+          sessionVersion++;
+          sessionExpired = false;
           savedCookie = '';
         },
       },
