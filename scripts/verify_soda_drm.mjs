@@ -84,7 +84,8 @@ async function testPlugin() {
   const auth = runtime.caps['auth@1'];
   const song = { id: '123456789', durationMs: 180000 };
   const qualities = await playback.getTrackQualities(song);
-  assert.equal(qualities.defaultQuality, 'original');
+  assert.equal(qualities.defaultQuality, 'higher');
+  assert.equal(qualities.qualities[0].selectable, false);
   assert.equal(qualities.qualities[0].id, 'original');
   assert.equal(qualities.qualities[0].requiresVip, true);
   assert.equal(qualities.qualities[1].id, 'higher');
@@ -94,6 +95,7 @@ async function testPlugin() {
   assert.equal(runtime.fetchCalls, 0);
 
   auth.restoreSession({ cookie: 'sid=test-cookie; iid=123' });
+  assert.equal((await playback.getTrackQualities(song)).defaultQuality, 'original');
   const vip = await playback.getAudioSource(song, 'original');
   assert.equal(vip.isTrial, false);
   assert.equal(vip.quality, 'original');

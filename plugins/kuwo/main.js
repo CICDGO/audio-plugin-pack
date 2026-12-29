@@ -212,6 +212,11 @@ function activate(coda) {
   let savedCookie = '';
   const libraryCache = { key: '', value: null, at: 0 };
 
+  function sessionUser(cookie) {
+    const uid = getCookieVal(cookie, 'userid') || getCookieVal(cookie, 'uid');
+    return /^[1-9]\d*$/.test(uid) && getCookieVal(cookie, 'kw_token') ? uid : '';
+  }
+
   async function getJson(url, timeout, extraHeaders) {
     const headers = Object.assign({ 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' }, extraHeaders || {});
     if (savedCookie) headers.Cookie = savedCookie;
@@ -270,7 +275,8 @@ function activate(coda) {
     const req = quality === 'lossless'
       ? { format: 'flac', br: '2000kflac' }
       : (quality === 'exhigh' ? { format: 'mp3', br: '320kmp3' } : { format: 'mp3', br: '128kmp3' });
-    const query = 'user=0&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format='
+    const query = 'user=' + (sessionUser(savedCookie) || '0')
+      + '&corp=kuwo&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&p2p=1&type=convert_url2&sig=0&format='
       + req.format + '&br=' + req.br + '&rid=' + encodeURIComponent(id);
     const headers = { 'User-Agent': 'okhttp/3.10.0', Referer: 'https://www.kuwo.cn/' };
     if (savedCookie) headers.Cookie = savedCookie;
@@ -279,7 +285,11 @@ function activate(coda) {
       headers,
       timeout: timeout || 9000,
     });
-    if (!res.ok) throw new Error('酷我移动取流接口 HTTP ' + res.status);
+    if (!res.ok) {
+      const error = new Error('酷我移动取流接口 HTTP ' + res.status);
+      error.status = res.status;
+      throw error;
+    }
     return parseMobiReply(await res.text());
   }
 
@@ -549,15 +559,26 @@ function activate(coda) {
             ? ['lossless', 'exhigh', 'standard']
             : (requested === 'standard' ? ['standard'] : ['exhigh', 'standard']);
           let lastError = null;
+          let fullFallback = null;
+          const deadline = Date.now() + 4000;
           for (let i = 0; i < order.length; i++) {
             const tier = order[i];
+            const remaining = deadline - Date.now();
+            if (fullFallback && (remaining < 400 || tier === 'standard')) break;
             try {
-              const hit = await fetchMobiAudio(id, tier, 9000);
-              if (hit && hit.url) return hit;
+              const hit = await fetchMobiAudio(id, tier, fullFallback ? remaining : 9000);
+              if (!hit?.url) continue;
+              // 无损请求直接回落 128k 时，继续核对同一会话的 320k 档。
+              if (!fullFallback || hit.bitrate > fullFallback.bitrate) fullFallback = hit;
+              if (hit.quality === tier || fullFallback.quality !== 'standard') break;
             } catch (error) {
+              if (error.status === 401 || error.status === 403) {
+                return { unavailable: true, reason: error.status === 401 ? 'login_required' : 'vip_required', message: '酷我音乐拒绝了当前播放授权' };
+              }
               lastError = error;
             }
           }
+          if (fullFallback) return fullFallback;
           // 旧版公开接口作为兜底；被曲目授权拒绝时仍由上方 mobi 接口给出更准确结果。
           const wantHigh = requested === 'exhigh' || requested === 'lossless' || requested === 'hires' || requested === 'jymaster';
           const brParam = wantHigh ? '&br=320kmp3' : '&br=128kmp3';
@@ -721,15 +742,16 @@ function activate(coda) {
         webLoginTitle: '酷我音乐',
         webLoginHint: '请登录酷我音乐后导入网页会话 Cookie（包含 userid 与 kw_token），请勿输入账号密码。',
         webLoginTokenLabel: '酷我音乐 Cookie',
-        async validate(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          return Boolean(getCookieVal(ck, 'userid') || getCookieVal(ck, 'uid'));
+        validate(creds) { return Boolean(sessionUser(creds?.cookie)); },
+        restoreSession(creds) {
+          const cookie = String(creds?.cookie || '').trim();
+          savedCookie = sessionUser(cookie) ? cookie : '';
+          return Boolean(savedCookie);
         },
-        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
         getProfile(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          if (!ck) return null;
-          const uid = getCookieVal(ck, 'userid') || getCookieVal(ck, 'uid') || '';
+          const ck = String(creds?.cookie ?? savedCookie).trim();
+          const uid = sessionUser(ck);
+          if (!uid) return null;
           let nick = getCookieVal(ck, 'uname') || getCookieVal(ck, 'nickname') || '';
           try { nick = decodeURIComponent(nick); } catch (_e) {}
           return { id: uid, nickname: nick || (uid ? '酷我用户 ' + uid : '酷我听友') };

@@ -6,7 +6,7 @@
   "description": "通用音乐平台扩展分发后端组件与全能力 .codaplugin 插件包构建器（零外部依赖）",
   "scripts": {
     "build": "node scripts/build_plugins.mjs",
-    "verify": "node scripts/verify_plugins.mjs && node scripts/verify_apple_drm.mjs && node scripts/verify_apple_store_v142.mjs && node scripts/verify_soda_drm.mjs && node scripts/verify_kuwo_upgrade.mjs && node scripts/verify_bilibili_upgrade.mjs && node scripts/verify_migu_upgrade.mjs && node scripts/verify_netease_upgrade.mjs && node scripts/verify_kugou_upgrade.mjs && node scripts/verify_audius.mjs && node scripts/verify_ccmixter.mjs",
+    "verify": "node scripts/verify_plugins.mjs && node scripts/verify_apple_drm.mjs && node scripts/verify_apple_store_v142.mjs && node scripts/verify_soda_drm.mjs && node scripts/verify_kuwo_upgrade.mjs && node scripts/verify_bilibili_upgrade.mjs && node scripts/verify_migu_upgrade.mjs && node scripts/verify_netease_upgrade.mjs && node scripts/verify_kugou_upgrade.mjs && node scripts/verify_kugou_playback.mjs && node scripts/verify_audius.mjs && node scripts/verify_ccmixter.mjs",
     "verify:apple-drm": "node scripts/verify_apple_drm.mjs",
     "verify:apple-store-v142": "node scripts/verify_apple_store_v142.mjs",
     "verify:soda-drm": "node scripts/verify_soda_drm.mjs",

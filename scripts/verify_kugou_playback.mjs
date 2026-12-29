@@ -55,7 +55,7 @@ assert.equal(album.tracks[0].album.id, albumId);
 // 临时错误和缺失数据不能把下一次会员查询短路为非会员。
 for (const failure of [reply({}, 503), reply({ status: 0 }), reply({ data: {} })]) {
   routes.set('/v1/get_union_vip', failure);
-  assert.equal(await auth.getMembership(), null);
+  await assert.rejects(auth.getMembership(), /会员状态暂时无法确认/);
 }
 routes.set('/v1/get_union_vip', reply({ data: { busi_vip: [
   { is_vip: 0, vip_type: 6, vip_token: 'expired' },
@@ -94,6 +94,7 @@ routes.set('/v5/url', reply({ status: 1 }));
 assert.equal((await playback.getAudioSource(song, 'standard')).url, standard.url);
 
 routes.set('/app/i/getSongInfo.php', reply({ status: 1 }));
+routes.set('/i/v2/', reply({ status: 1 }));
 for (const entry of [
   { ...standard, info: { is_free_part: 1 } },
   { is_free_part: 1, info: { ...standard, is_free_part: 0 } },
@@ -105,7 +106,7 @@ for (const entry of [
 }
 routes.set('/v6/priv_url', reply({ data: [] }));
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'vip_required');
-for (const path of ['/v5/url', '/v6/priv_url', '/app/i/getSongInfo.php']) routes.set(path, reply(standard, 503));
+for (const path of ['/v5/url', '/v6/priv_url', '/app/i/getSongInfo.php', '/i/v2/']) routes.set(path, reply(standard, 503));
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'network_error');
 
 // 公开响应不能覆盖明确的会话拒绝，也不能收到已被拒绝的凭据。
@@ -120,7 +121,7 @@ for (const denial of [reply({ error_code: 20018, ...standard }), reply(standard,
   assert.equal(calls[1].options.headers.Cookie, undefined);
 }
 auth.restoreSession({ cookie: 'userid=0; token=offline' });
-assert.equal(auth.getProfile(), null);
+assert.equal(await auth.getProfile(), null);
 assert.equal((await playback.getAudioSource(song, 'standard')).reason, 'login_required');
 assert.equal(calls.at(-1).options.headers.Cookie, undefined);
 assert.deepEqual(Array.from(await playback.getTrackQualities(), (item) => item.selectable), [false, false, true]);

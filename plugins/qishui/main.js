@@ -255,7 +255,8 @@ function activate(coda) {
               badge: 'VIP',
               requiresVip: true,
               available: true,
-              selectable: true,
+              selectable: Boolean(savedCookie),
+              reason: savedCookie ? undefined : '需登录汽水音乐会员账号',
             });
           }
           qualities.push(
@@ -264,7 +265,7 @@ function activate(coda) {
           );
           return {
             qualities,
-            defaultQuality: DRM_SERVICE_ORIGIN && /^[1-9]\d{0,19}$/.test(id) ? 'original' : 'higher',
+            defaultQuality: qualities[0].selectable ? qualities[0].id : 'higher',
             supportsQualitySwitch: qualities.length > 1,
           };
         },

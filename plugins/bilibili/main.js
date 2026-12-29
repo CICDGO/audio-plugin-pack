@@ -125,22 +125,31 @@ function activate(coda) {
     const ck = cookieOverride !== undefined ? cookieOverride : savedCookie;
     if (ck) headers.Cookie = ck;
     const res = await coda.net.fetch(url, { cookies: false, headers, timeout: timeout || 9000 });
+    if (res.ok === false) throw new Error('哔哩哔哩请求失败');
     return { data: await res.json(), setCookies: collectSetCookies(res) };
   }
 
-  async function fetchProfileAndMembership(creds) {
-    const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-    if (!ck) return { profile: null, membership: null };
+  async function fetchProfileAndMembership(creds, strict = false) {
+    const ck = String(creds?.cookie ?? savedCookie).trim();
+    if (!getCookieVal(ck, 'SESSDATA')) return { profile: null, membership: null };
     try {
       const { data } = await apiGet('https://api.bilibili.com/x/web-interface/nav', ck, 8000);
       const nav = data && data.data;
-      if (!nav || nav.isLogin !== true) return { profile: null, membership: null };
+      if (!nav || Number(data.code || 0) !== 0) throw new Error('账号资料不可用');
+      if (nav.isLogin !== true) return { profile: null, membership: null };
+      // 已过期账号可能仍有标签，会员有效性只看官方状态字段。
+      const status = nav.vip?.status ?? nav.vipStatus ?? nav.vip_status ?? nav.vip?.isVip;
+      const isVip = status == null ? undefined : Number(status) === 1;
+      if (strict && isVip == null) throw new Error('缺少会员状态');
       const vipLabel = nav.vip && nav.vip.label && nav.vip.label.text ? String(nav.vip.label.text).trim() : '';
       return {
-        profile: { id: String(nav.mid || 0), nickname: String(nav.uname || 'B站听友'), avatarUrl: normalizeUrl(nav.face || '') },
-        membership: vipLabel ? { isVip: true, label: vipLabel } : null,
+        profile: { id: String(nav.mid || 0), isVip, nickname: String(nav.uname || 'B站听友'), avatarUrl: normalizeUrl(nav.face || '') },
+        membership: isVip ? { isVip: true, label: vipLabel || '大会员' } : null,
       };
-    } catch (_e) { return { profile: null, membership: null }; }
+    } catch (_e) {
+      if (strict) throw new Error('哔哩哔哩会员状态暂时无法确认');
+      return { profile: null, membership: null };
+    }
   }
 
   async function searchSongs(keyword, limit) {
@@ -387,7 +396,7 @@ function activate(coda) {
           }
           if (cid <= 0) return { unavailable: true, reason: 'unavailable', message: '未能获取该投稿的分 P 音频信息' };
           const { data } = await apiGet('https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(bvid) + '&cid=' + cid + '&fnval=16&fourk=1', undefined, 10000);
-          const dash = (data && data.data && data.data.dash) || {};
+          const dash = Number(data?.code || 0) === 0 ? data?.data?.dash || {} : {};
           const toArray = (value) => (Array.isArray(value) ? value : (value && typeof value === 'object' ? [value] : []))
             .filter((item) => item && (item.baseUrl || item.base_url || item.backupUrl || item.backup_url));
           const withUrls = (item) => {
@@ -443,7 +452,7 @@ function activate(coda) {
             bitrate: bw,
             backupUrls: selected.urls.slice(1),
             headers: { Referer: BILI_REFERER, 'User-Agent': UA },
-            isTrial: false,
+            isTrial: Number(data.data.is_preview ?? data.data.isPreview) === 1,
             resolvedBy: '哔哩哔哩音乐',
           };
         },
@@ -477,9 +486,14 @@ function activate(coda) {
           return { status: 'waiting', message: '等待手机 B 站扫码' };
         },
         cancelQr() {},
-        restoreSession(creds) { savedCookie = String((creds && creds.cookie) || '').trim(); },
+        validate(creds) { return Boolean(getCookieVal(creds?.cookie, 'SESSDATA')); },
+        restoreSession(creds) {
+          const cookie = String(creds?.cookie || '').trim();
+          savedCookie = getCookieVal(cookie, 'SESSDATA') ? cookie : '';
+          return Boolean(savedCookie);
+        },
         async getProfile(creds) { return (await fetchProfileAndMembership(creds)).profile; },
-        async getMembership(creds) { return (await fetchProfileAndMembership(creds)).membership; },
+        async getMembership(creds) { return (await fetchProfileAndMembership(creds, true)).membership; },
         logout() { savedCookie = ''; },
       },
       'library@1': {

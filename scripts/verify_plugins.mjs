@@ -14,6 +14,7 @@ import { verifyLibrarySummary } from './verify_library_summary.mjs';
 import { verifyNeteaseLibrary } from './verify_netease_library.mjs';
 import { verifyPlaybackSessions } from './verify_playback_sessions.mjs';
 import { verifyVipPlayback } from './verify_vip_playback.mjs';
+import { verifyQualityEntitlements } from './verify_quality_entitlements.mjs';
 import { verifyPopularityAndLikes } from './verify_popularity_and_likes.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -616,6 +617,9 @@ async function main() {
     }
 
     const caps = srcDef.capabilities;
+    if (id !== 'itunes') {
+      await verifyQualityEntitlements(id, loadPluginInSandbox(pluginDir, manifest));
+    }
     if (id === 'qqmusic') await verifySearchFallback((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
     if (id === 'migu') await verifyMiguSearch((clock) => loadPluginInSandbox(pluginDir, manifest, clock));
     if (id === 'kugou' || id === 'qqmusic' || id === 'migu') {

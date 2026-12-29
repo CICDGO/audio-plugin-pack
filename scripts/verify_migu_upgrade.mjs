@@ -70,10 +70,12 @@ function makeRuntime(fetchImpl) {
   let fallbackProbed = false;
   const caps = makeRuntime(async (rawUrl, opts = {}) => {
     if (rawUrl.includes('listen-url/v2.4')) {
-      return { ok: true, status: 200, json: async () => ({ code: '000000', data: { cannotCode: '440022' } }) };
+      return { ok: true, status: 200, json: async () => ({ code: '000000', data: {} }) };
     }
     if (rawUrl.startsWith('https://app.pd.nf.migu.cn/')) {
       fallbackProbed = true;
+      assert.equal(new URL(rawUrl).searchParams.has('userId'), false);
+      assert.equal(opts.headers.Cookie, undefined);
       assert.equal(opts.method, 'HEAD');
       assert.equal(opts.redirect, 'manual');
       return { ok: false, status: 302, headers: new Headers() };

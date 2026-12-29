@@ -259,6 +259,7 @@ function summarizeGroups(playlists) {
 
 function activate(coda) {
   let savedCookie = '';
+  let incompleteSession = false;
   let likedCollectionMeta = null;
   const collectionListIdMap = new Map();
   let vipCache = null;
@@ -346,16 +347,14 @@ function activate(coda) {
     const raw = ck !== undefined ? String(ck || '') : savedCookie;
     const userid = getCookieVal(raw, 'userid');
     const kugooId = getCookieVal(raw, 'KugooID');
-    const rawUid = userid && userid !== '0' ? userid : kugooId;
-    const uid = rawUid === '0' ? '' : rawUid;
+    const uid = numericId(userid, kugooId);
     const token = getCookieVal(raw, 'token') || getCookieVal(raw, 't');
     const mid = getCookieVal(raw, 'KUGOU_API_MID') || getCookieVal(raw, 'kg_mid') || getCookieVal(raw, 'mid') || makeDeviceMid(uid);
     const cookieDfid = getCookieVal(raw, 'dfid') || getCookieVal(raw, 'kg_dfid');
     const dfid = cookieDfid || '-';
     const vipToken = getCookieVal(raw, 'vip_token');
-    const vipType = Number(getCookieVal(raw, 'vip_type') || 0) || 0;
     const appScope = getCookieVal(raw, 'coda_kg_appid');
-    return { uid, token, mid, dfid, vipToken, vipType, appScope };
+    return { uid, token, mid, dfid, vipToken, appScope };
   }
 
   function responseError(payload) {
@@ -407,15 +406,29 @@ function activate(coda) {
     }, extra || {});
   }
 
+  // 仅使用本次官方响应判断权益，明确的停用标记优先于等级和历史 Cookie。
+  function vipStatus(row) {
+    const flag = row.is_vip ?? row.isVip;
+    if (flag != null) return [true, false, 1, 0, '1', '0'].includes(flag) ? Number(flag) === 1 : null;
+    const tier = row.vip_type ?? row.vipType;
+    return /^\d+$/.test(tier) ? Number(tier) > 0 : null;
+  }
+
+  function cachedVip(auth) {
+    if (vipCache && vipCache.key === auth.uid + ':' + auth.token && Date.now() < vipCache.expires) {
+      return vipCache.info;
+    }
+    return null;
+  }
+
   // 查询已登录用户的官方会员状态与 vip_token（供 /v6/priv_url 与会员徽章使用，按会话缓存 10 分钟）。
   async function fetchVipInfo(ck, resolvedAuth, timeoutMs) {
     const auth = resolvedAuth || getAuthPair(ck);
     if (!auth.uid || !auth.token) return { isVip: false, vipType: 0, vipToken: '' };
     const cacheKey = auth.uid + ':' + auth.token;
-    if (vipCache && vipCache.key === cacheKey && Date.now() < vipCache.expires) {
-      return vipCache.info;
-    }
-    const fallback = { isVip: auth.vipType > 0, vipType: auth.vipType, vipToken: auth.vipToken };
+    const cached = cachedVip(auth);
+    if (cached) return cached;
+    const unknown = { isVip: null, vipType: 0, vipToken: '' };
     try {
       const clienttime = String(Math.floor(Date.now() / 1000));
       const q = buildSignedQuery({
@@ -438,25 +451,27 @@ function activate(coda) {
       if (!payload) {
         return { isVip: false, vipType: 0, vipToken: '', authRejected: true };
       }
-      if (unsuccessful(payload)) return { isVip: false, vipType: 0, vipToken: '' };
+      if (unsuccessful(payload)) return unknown;
       const d = payload.data || {};
-      const busiList = Array.isArray(d.busi_vip) ? d.busi_vip.filter(Boolean) : [];
-      const activeBusi = busiList.find((x) => Number(x.is_vip) === 1)
-        || busiList.find((x) => x.is_vip == null && Number(x.vip_type) > 0)
-        || busiList[0] || {};
-      const reported = d.is_vip != null ? d.is_vip : activeBusi.is_vip;
-      if (reported == null && d.vip_type == null && activeBusi.vip_type == null) {
-        return { isVip: false, vipType: 0, vipToken: '' };
-      }
-      const tier = Number(d.vip_type || activeBusi.vip_type || 0) || 0;
-      const isVip = reported != null ? Number(reported) === 1 : tier > 0;
-      const vipType = isVip ? tier : 0;
-      const vipToken = isVip ? String(d.vip_token || activeBusi.vip_token || activeBusi.token || auth.vipToken).trim() : '';
+      const account = numericId(d.userid, d.userId);
+      if (account && account !== auth.uid) return unknown;
+      const rows = d.busi_vip ?? d.busiVip;
+      const list = Array.isArray(rows) ? rows.filter(Boolean) : [];
+      const active = list.find((row) => Number(row.is_vip ?? row.isVip) === 1)
+        || list.find((row) => vipStatus(row) === true);
+      const business = active || list.find((row) => vipStatus(row) === false);
+      const isVip = (d.is_vip ?? d.isVip) != null ? vipStatus(d)
+        : business ? vipStatus(business) : vipStatus(d);
+      if (isVip == null) return unknown;
+      const level = active || {};
+      const vipType = isVip ? Number(d.vip_type || d.vipType || level.vip_type || level.vipType) || 0 : 0;
+      const vipToken = isVip ? String(d.vip_token || d.vipToken || level.vip_token || level.vipToken
+        || level.token || auth.vipToken).trim() : '';
       const info = { isVip, vipType, vipToken };
-      vipCache = { key: cacheKey, info, expires: Date.now() + 600000 };
+      if (ck === savedCookie) vipCache = { key: cacheKey, info, expires: Date.now() + 600000 };
       return info;
     } catch (_e) {
-      return { isVip: false, vipType: 0, vipToken: '' };
+      return unknown;
     }
   }
 
@@ -468,7 +483,7 @@ function activate(coda) {
 
   function qualityLabelFrom(br, extName, hasBitrate) {
     const ext = String(extName || '').toLowerCase();
-    if (br >= 700000 || (!hasBitrate && ext === 'flac')) return 'lossless';
+    if (br >= 700000 || (ext === 'flac' && (!hasBitrate || br > 320000))) return 'lossless';
     if (br >= 300000) return 'exhigh';
     if (br >= 192000) return 'higher';
     return 'standard';
@@ -645,7 +660,7 @@ function activate(coda) {
     const bodyObj = {
       area_code: '1',
       behavior: 'play',
-      qualities: ['128', '320', 'flac', 'high', 'super'],
+      qualities: tokenStr && vipInfo?.isVip !== false ? ['128', '320', 'flac', 'high', 'super'] : ['128'],
       resource: {
         album_audio_id: albumAudioId,
         collect_list_id: '3',
@@ -1230,9 +1245,11 @@ function activate(coda) {
         async getTrackQualities() {
           const auth = getAuthPair();
           const loggedIn = Boolean(auth.uid && auth.token);
+          const selectable = loggedIn && cachedVip(auth)?.isVip !== false;
+          const reason = selectable ? undefined : loggedIn ? '当前账号未开通会员' : '需登录酷狗账号';
           return [
-            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable: loggedIn, reason: loggedIn ? undefined : '需登录酷狗会员' },
-            { id: 'exhigh', label: '极高音质', detail: '320 kbps（登录可用）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable: loggedIn, reason: loggedIn ? undefined : '需登录酷狗账号' },
+            { id: 'lossless', label: '无损音质', detail: 'FLAC 16bit（登录 VIP）', badge: 'FLAC', bitrateKbps: 999, requiresVip: true, available: true, selectable, reason },
+            { id: 'exhigh', label: '极高音质', detail: '320 kbps（以平台授权为准）', badge: '320k', bitrateKbps: 320, requiresVip: true, available: true, selectable, reason },
             { id: 'standard', label: '标准音质', detail: '128 kbps', badge: '128k', bitrateKbps: 128, requiresVip: false, available: true, selectable: true },
           ];
         },
@@ -1242,13 +1259,13 @@ function activate(coda) {
           const cookie = savedCookie;
           const auth = getAuthPair(cookie);
           const hasAuth = Boolean(auth.uid && auth.token);
-          const requested = String(quality || '').toLowerCase();
+          const requested = hasAuth && cachedVip(auth)?.isVip !== false ? String(quality || '').toLowerCase() : 'standard';
           const deadlineMs = Date.now() + 4000;
           const remainingMs = () => deadlineMs - Date.now();
           const callTimeout = (cap) => Math.max(400, Math.min(cap, remainingMs()));
           let fullFallback = null;
           let trialFallback = null;
-          let authRejected = Boolean(cookie && !hasAuth);
+          let authRejected = incompleteSession && !hasAuth;
           let received = false;
           // 在已有授权结果中优先找用户选择的档位，保留更高码率回退且避免无损已命中仍继续超预算请求。
           function match(hit) {
@@ -1264,7 +1281,7 @@ function activate(coda) {
             return null;
           }
           if (hasAuth) {
-            const plan = buildAudioCandidatePlan(song, quality);
+            const plan = buildAudioCandidatePlan(song, requested);
             for (let i = 0; i < plan.length; i++) {
               if (remainingMs() < 600) break;
               try {
@@ -1277,24 +1294,25 @@ function activate(coda) {
               } catch (_e) {}
             }
             if (!authRejected && remainingMs() >= 600) {
-              try {
-                const vipInfo = await fetchVipInfo(cookie, auth, callTimeout(1800));
-                if (vipInfo && vipInfo.authRejected) {
-                  authRejected = true;
-                } else {
-                  const privHashes = [plan[0].hash];
-                  if (hash.toLowerCase() !== plan[0].hash) privHashes.push(hash.toLowerCase());
-                  for (let j = 0; j < privHashes.length; j++) {
-                    if (remainingMs() < 600) break;
-                    const resV6 = await fetchPrivUrlV6(song, privHashes[j], auth, vipInfo, requested, callTimeout(2800));
+              const vipInfo = await fetchVipInfo(cookie, auth, callTimeout(1800));
+              if (vipInfo.authRejected) {
+                authRejected = true;
+              } else {
+                // 专用 hash 可能仅返回低档，保留整曲候选并给基础 hash 留出查询时间。
+                const base = hash.toLowerCase();
+                const privHashes = plan[0].hash !== base && vipInfo.isVip !== false ? [plan[0].hash, base] : [base];
+                for (const candidate of privHashes) {
+                  if (remainingMs() < 600) break;
+                  const budget = candidate === base ? 2800 : Math.floor(remainingMs() / 2);
+                  try {
+                    const resV6 = await fetchPrivUrlV6(song, candidate, auth, vipInfo, requested, callTimeout(budget));
                     received = true;
                     if (resV6.authRejected) { authRejected = true; break; }
                     const hit = match(resV6.hit);
                     if (hit) return hit;
-                    if (fullFallback) break;
-                  }
+                  } catch (_e) {}
                 }
-              } catch (_e) {}
+              }
             }
           }
           if (fullFallback && !authRejected) return fullFallback;
@@ -1320,7 +1338,7 @@ function activate(coda) {
           }
           // 官方 trackercdn v2 兜底：不依赖登录态，适合公开曲目或 V5/V6 网关临时失败。
           if (!authRejected && remainingMs() >= 500) {
-            const plan = buildAudioCandidatePlan(song, quality);
+            const plan = buildAudioCandidatePlan(song, 'standard');
             for (let i = 0; i < plan.length; i++) {
               if (remainingMs() < 500) break;
               const candidate = plan[i];
@@ -1541,31 +1559,45 @@ function activate(coda) {
           clearLibraryCache();
           return { ok: true, nickname: nick || '酷狗听友', avatarUrl: pic || null, credentials: { cookie } };
         },
+        validate(creds) {
+          const auth = getAuthPair(String(creds?.cookie || ''));
+          return Boolean(auth.uid && auth.token);
+        },
         restoreSession(creds) {
           smsSession = null;
-          savedCookie = String((creds && creds.cookie) || '').trim();
+          const cookie = String(creds?.cookie || '').trim();
+          const auth = getAuthPair(cookie);
+          savedCookie = auth.uid && auth.token ? cookie : '';
+          incompleteSession = Boolean(cookie && !savedCookie);
           vipCache = null;
           clearLibraryCache();
+          return Boolean(savedCookie);
         },
-        getProfile(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
-          const { uid, token } = getAuthPair(ck);
+        async getProfile(creds) {
+          const ck = String(creds?.cookie ?? savedCookie).trim();
+          const auth = getAuthPair(ck);
+          const { uid, token } = auth;
           if (!uid || !token) return null;
+          const info = await fetchVipInfo(ck, auth);
+          if (info.authRejected) return null;
           let nick = '';
           try { nick = decodeURIComponent(getCookieVal(ck, 'coda_kg_nick')); } catch (_e) {}
           let av = '';
           try { av = decodeURIComponent(getCookieVal(ck, 'coda_kg_avatar')); } catch (_e) {}
-          return { id: uid, userId: uid, nickname: nick || (uid ? '酷狗用户 ' + uid : '酷狗听友'), avatarUrl: av.startsWith('http') ? av : '' };
+          return { id: uid, userId: uid, isVip: info.isVip ?? undefined, nickname: nick || '酷狗用户 ' + uid, avatarUrl: av.startsWith('http') ? av : '' };
         },
         async getMembership(creds) {
-          const ck = String((creds && creds.cookie) || savedCookie || '').trim();
+          const ck = String(creds?.cookie ?? savedCookie).trim();
           if (!ck) return null;
           const info = await fetchVipInfo(ck);
+          // Bridge 会将成功返回的 null 记为已查询。临时错误允许同会话重试。
+          if (info.isVip == null) throw new Error('酷狗会员状态暂时无法确认');
           if (!info.isVip) return null;
           return { isVip: true, label: info.vipType >= 6 ? '酷狗 SVIP' : '酷狗 VIP' };
         },
         logout() {
           smsSession = null;
+          incompleteSession = false;
           savedCookie = '';
           vipCache = null;
           clearLibraryCache();
