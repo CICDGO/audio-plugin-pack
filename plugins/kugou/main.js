@@ -622,6 +622,26 @@ function activate(coda) {
     return { titles, artists };
   }
 
+  // 同一录音的版本可能位于标题末尾或独立字段。只识别明确的版本标记，保留其它括号内容。
+  function recordingTitles(names, versions) {
+    function kind(value) {
+      const label = String(value).trim();
+      if (/^(?:live(?:\s+version|版)?|现场版?)$/i.test(label)) return 'live';
+      if (/^(?:remix(?:\s+version|版)?|混音版?)$/i.test(label)) return 'remix';
+      if (/^(?:original|studio)(?:\s+version)?$|^(?:原版|录音室版?)$/i.test(label)) return 'original';
+      return '';
+    }
+    const kinds = new Set(versions.map(kind).filter(Boolean));
+    const titles = names.filter(Boolean).map((name) => {
+      const raw = String(name).trim();
+      const suffix = raw.match(/[(（]([^()（）]+)[)）]$/);
+      const version = suffix && kind(suffix[1]);
+      if (version) kinds.add(version);
+      return { full: songText(raw), base: songText(version ? raw.slice(0, suffix.index) : raw) };
+    });
+    return { titles, version: [...kinds][0], conflict: kinds.size > 1 };
+  }
+
   // 队列或收藏快照可能只有标准 hash。仅在平台已证明同一录音时补认缺失的档位，
   // 不覆盖曲库已给出的专用 hash，也不把其他音效档当作普通无损。
   function missingVariantHash(song, hash, tier, profile) {
@@ -640,12 +660,16 @@ function activate(coda) {
     const artistId = singerIds(song)[0] || singerIds(song.data || {})[0];
     let seenMixId = mixId;
     const target = Number(song.durationMs) || 0;
-    const title = songText(song.title);
+    const selectedVersions = [...kugouVersions(song), ...kugouVersions(song.data || {})];
+    const selected = recordingTitles([song.title], selectedVersions);
+    if (selected.conflict) return null;
+    const title = selected.titles[0];
+    const candidateNames = [], candidateVersions = [];
     const artists = artistNames(song.artists || song.artist || song.artistName);
-    const expected = [song.title, song.version, song.data?.version, ...artists].join(' ').toLowerCase();
-    const variants = /伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|混音|instrumental|karaoke|\bremix\b|\bpiano\b|\bcover\b|\binst\b/gi;
+    const expected = [song.title, ...selectedVersions, ...artists].join(' ').toLowerCase();
+    const variants = /伴奏|伴唱|纯音乐|纯乐|钢琴|翻奏|翻弹|翻唱|片段|节选|消音|instrumental|karaoke|\bpiano\b|\bcover\b|\binst\b/gi;
     const live = /\blive\b|现场/i;
-    const expectedLive = live.test(expected);
+    const remix = /\bremix\b|混音/i;
     let identified = false;
     let durationMs = 0;
     let short = false;
@@ -678,22 +702,26 @@ function activate(coda) {
       const singers = [row.singername, row.singerName, row.SingerName, row.singer_name, row.author_name,
         row.artist, row.artistName, row.artist_name, row.artists, row.singer, row.singerinfo, ...file.artists];
       const versions = kugouVersions(row);
+      candidateNames.push(...names);
+      candidateVersions.push(...versions);
       const metadata = [...names, ...singers, ...versions, row.remark].filter(Boolean).join(' ');
-      if (live.test(metadata) && !expectedLive) return null;
-      // 版本缺失不代表原版，但明确的录音室版不能替代所选现场版。
-      if (expectedLive && versions.some((v) => !live.test(v) && /原版|录音室|\b(?:original|studio)\b/i.test(v))) return null;
+      if (live.test(metadata) && !live.test(expected)) return null;
+      if (remix.test(metadata) && !remix.test(expected)) return null;
+      if ((live.test(expected) || remix.test(expected)) && versions.some((v) =>
+        !live.test(v) && !remix.test(v) && /原版|录音室|\b(?:original|studio)\b/i.test(v))) return null;
       if ((metadata.match(variants) || []).some((v) => !expected.includes(v.toLowerCase()))) return null;
-      for (const name of names) {
-        if (!title || !name || songText(name) === title) continue;
-        // 搜索的独立版本标记在播放响应中可能改为曲名后缀。
-        if (expectedLive && songText(String(name).replace(/[(（]\s*(?:live|现场版?)\s*[)）]$/i, '')) === title) continue;
-        return null;
-      }
       for (const singer of singers) {
         if (!singer || !artists.length) continue;
         const actual = artistNames(singer);
         if (actual.length && !actual.includes(artists[0])) return null;
       }
+    }
+    // V6 名称和版本可以分别出现在条目与 info。双方都确认同一版本才允许比较基础标题。
+    const candidate = recordingTitles(candidateNames, candidateVersions);
+    if (candidate.conflict || (candidate.version && candidate.version !== (selected.version || 'original'))) return null;
+    for (const name of candidate.titles) {
+      if (!title || name.full === title.full) continue;
+      if (!selected.version || candidate.version !== selected.version || name.base !== title.base) return null;
     }
     return related && !identified ? null : { durationMs, short, recordingId: identified ? seenMixId : '' };
   }
@@ -750,16 +778,28 @@ function activate(coda) {
         const confirmed = recordingIds(song.data)[0] || recordingIds(song)[0] || audioId;
         if (confirmed && parentRows.some((r) => recordingIds(r).some((id) => id !== confirmed))) return;
         const ownName = rows.some((r) => fileNames(r).titles.length || r.songname || r.songName || r.SongName || r.song_name || r.title);
+        const ownVersion = rows.some((r) => kugouVersions(r).length);
         for (const r of parentRows) {
           rows.push({ name: ownName ? undefined : r.name, std_hash: r.std_hash });
+          if (!ownVersion) {
+            for (const version of kugouVersions(r)) rows.push({ version });
+          }
         }
       }
       const match = checkRecording(song, rows, !includeRelated || payload.data.length > 1, variant);
       if (match && profile) nodes.push({ data: Object.assign({}, entry, details), trial, match, profile });
       // 父容器可能没有自己的录音标识。拒绝和试听向下生效，子项的身份独立核对。
       if (includeRelated && Array.isArray(entry.relate_goods)) {
-        const baseMatch = match && String(entry.hash || '').toLowerCase() === String(song.id).toLowerCase();
-        for (const row of entry.relate_goods) addNode(row, trial, false, baseMatch ? audioId : '', rows);
+        const base = String(entry.hash || '').toLowerCase() === String(song.id).toLowerCase();
+        for (const row of entry.relate_goods) {
+          // 父项可能只有裸名，子项才标明版本。仅对该关联重验父项，不改变父项或其他子项的可播性。
+          let linked = base && match;
+          if (base && !match && audioId && row && numericId(row.album_audio_id) === audioId) {
+            const versions = [...kugouVersions(row), ...kugouVersions(row.info || {})];
+            if (versions.length) linked = checkRecording(song, [...rows, ...versions.map(version => ({ version }))], true);
+          }
+          addNode(row, trial, false, linked ? audioId : '', rows);
+        }
       }
     }
     const payloadTrial = rowTrial(payload, song);

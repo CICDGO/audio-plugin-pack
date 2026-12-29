@@ -368,6 +368,65 @@ for (const [track, containerName] of [[queued, '甲 - 异曲'], [queued, '甲 - 
 }
 routes.set('/v6/priv_url', v6(unnamed, { ...parent, name: '甲 - 星海 (Live)' }));
 assert.equal((await playback.getAudioSource(liveQueue, 'lossless')).url, lossless.url);
+
+// 同一版本可能标在所选曲名、候选曲名或独立字段中。三条路径都不提供标准音质后备。
+async function versionPaths(track, title, version, recordingId = '7') {
+  const identity = { album_audio_id: recordingId, singerid: 10, std_hash: queued.id };
+  routes.set('/v5/url', reply({ ...v5, ...identity, fileName: title, version }));
+  routes.set('/v6/priv_url', reply({ data: [] }));
+  const direct = await playback.getAudioSource(track, 'lossless');
+  routes.set('/v5/url', reply({ status: 1 }));
+  // 版本字段与名称分处 entry / info 时也应合并核验。
+  routes.set('/v6/priv_url', v6({ ...child, ...identity, name: title, info: { ...child.info, version } }));
+  const named = await playback.getAudioSource(track, 'lossless');
+  routes.set('/v6/priv_url', v6({ ...unnamed, ...identity, version, info: { ...child.info, fileName: title } }));
+  const detailed = await playback.getAudioSource(track, 'lossless');
+  return [direct, named, detailed].map(hit => hit.url ? hit.quality : 'blocked');
+}
+const accepted = ['lossless', 'lossless', 'lossless'];
+const rejected = ['blocked', 'blocked', 'blocked'];
+for (const version of ['Live', 'Remix']) {
+  const suffix = 'Starlight (' + version + ')';
+  const other = version === 'Live' ? 'Remix' : 'Live';
+  const searchRow = { hash: queued.id, sqhash: sq, album_audio_id: '7', singerid: 10, duration: 230 };
+  routes.set('/api/v3/search/song', reply({ data: { info: [
+    { ...searchRow, filename: '甲 - ' + suffix }, { ...searchRow, filename: '甲 - Starlight', version },
+  ] } }));
+  const [fromSuffix, fromField] = (await caps['search@1'].searchSongs('Starlight', 2)).items;
+  for (const track of [{ ...english, title: suffix }, fromSuffix]) {
+    assert.deepEqual(await versionPaths(track, 'Starlight', version), accepted, suffix);
+    assert.deepEqual(await versionPaths(track, 'Moonlight', version), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', other), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', 'Original'), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', undefined), rejected);
+    assert.deepEqual(await versionPaths(track, suffix, other), rejected);
+  }
+  for (const track of [{ ...english, version }, fromField]) {
+    assert.deepEqual(await versionPaths(track, suffix, undefined), accepted);
+    assert.deepEqual(await versionPaths(track, 'Moonlight (' + version + ')', undefined), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight (' + other + ')', undefined), rejected);
+    assert.deepEqual(await versionPaths(track, 'Starlight', '原版'), rejected);
+  }
+  assert.deepEqual(await versionPaths(fromSuffix, 'Starlight', version, '8'), rejected);
+  assert.deepEqual(await versionPaths(english, 'Starlight', version), rejected);
+  // 父容器也可能仅给基础标题。子项的明确版本只用于核对该子项，不得让父项自身变成可播整曲。
+  const bareParent = { ...parent, name: '甲 - Starlight' };
+  const suffixQueue = { ...english, title: suffix };
+  routes.set('/v6/priv_url', v6({ ...child, name: 'Starlight', version }, bareParent));
+  assert.equal((await playback.getAudioSource(suffixQueue, 'lossless')).url, lossless.url);
+  routes.set('/v6/priv_url', v6({ ...child, name: 'Starlight', version }, { ...bareParent, version: other }));
+  assert.equal((await playback.getAudioSource(suffixQueue, 'lossless')).url, undefined);
+  // 子项没有独立 hash 与版本，只有与搜索记录相同的录音 ID，不能忽略父项的冲突。
+  const byId = { ...child, hash: undefined, name: 'Starlight' };
+  for (const meta of [{ version: other }, { info: { version: 'Original' } }]) {
+    routes.set('/v6/priv_url', v6(byId, { ...parent, ...meta }));
+    assert.equal((await playback.getAudioSource(fromField, 'lossless')).url, undefined);
+  }
+  routes.set('/v6/priv_url', v6(byId, { ...parent, version }));
+  assert.equal((await playback.getAudioSource(fromSuffix, 'lossless')).url, lossless.url);
+}
+
+routes.set('/v5/url', reply(base));
 for (const bad of [{ std_hash: hq }, { info: { ...child.info, std_hash: hq } }, { name: 'Moonlight Sonata' }]) {
   const invalid = { ...child, ...bad, info: { ...child.info, ...bad.info, tracker_url: [wrong.url] } };
   routes.set('/v6/priv_url', v6(invalid));
