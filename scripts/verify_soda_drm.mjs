@@ -127,6 +127,22 @@ async function testPlugin() {
     Array.from((await disabledRuntime.caps['playback.audio@1'].getTrackQualities(song)).qualities, (item) => item.id),
     ['higher', 'standard'],
   );
+  // 公开直链拉取遇网络异常或 HTTP 4xx/5xx 返回结构化 network_error，不抛未捕获异常也不误报 copyright_restricted。
+  const netErrRuntime = loadQishui(disabled[0].data, async () => { throw new Error('ECONNRESET'); });
+  const netErrRes = await netErrRuntime.caps['playback.audio@1'].getAudioSource(song, 'higher');
+  assert.equal(netErrRes.unavailable, true);
+  assert.equal(netErrRes.reason, 'network_error');
+  const http503Runtime = loadQishui(disabled[0].data, async () => response(503, { error: 'service_unavailable' }));
+  const http503Res = await http503Runtime.caps['playback.audio@1'].getAudioSource(song, 'higher');
+  assert.equal(http503Res.unavailable, true);
+  assert.equal(http503Res.reason, 'network_error');
+  const vod502Runtime = loadQishui(disabled[0].data, async (url) => {
+    if (url.includes('seo_track')) return response(200, { track_player: { url_player_info: 'https://vod.example/p.json' } });
+    return response(502, { error: 'bad_gateway' });
+  });
+  const vod502Res = await vod502Runtime.caps['playback.audio@1'].getAudioSource(song, 'higher');
+  assert.equal(vod502Res.unavailable, true);
+  assert.equal(vod502Res.reason, 'network_error');
 }
 
 async function testHub() {

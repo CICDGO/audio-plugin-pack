@@ -501,5 +501,347 @@ const sp2 = await catalog.getArtistSongs({ id: '99', name: 'S' }, sp1.nextOffset
 assert.equal(sp2.items.length, 20);
 assert.equal(sp2.nextOffset, 70);
 assert.equal(sp2.hasMore, false);
+
+// === v1.2.7 系统性回归：128/320 Live 省略、影视插曲括号、脏文件名二次核验、错误分层、passive higher ===
+auth.restoreSession(credentials);
+routes.set('/v1/get_union_vip', reply({ data: { is_vip: 1, vip_type: 6, vip_token: 'svip-token' } }));
+await auth.getMembership();
+routes.set('/app/i/getSongInfo.php', reply({ status: 0, privilege: 10 }));
+routes.set('/i/v2/', reply({ status: 0 }));
+
+// 1. Live 曲目在 128/320 档位上游文件名省略 (Live) 时，双哈希 + 时长一致应放行，绝不误报 VIP；但冲突版本/异时长/缺 std_hash 仍拦截。
+{
+  const baseH = '1'.repeat(32), hqH = '2'.repeat(32), sqH = '3'.repeat(32);
+  const liveFull = {
+    id: baseH, sourceId: 'kugou', title: 'Melody (Live)', artists: ['陶喆'], durationMs: 304000,
+    data: { hqHash: hqH, sqHash: sqH, albumAudioId: '63802410' },
+  };
+  const liveQueue = { id: baseH, sourceId: 'kugou', title: 'Melody (Live)', artists: ['陶喆'], durationMs: 304000, data: null };
+  routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
+    hash: baseH, name: '陶喆 - Melody (Live)', album_audio_id: 63802410, quality: '128',
+    info: { bitrate: 128, extname: 'mp3', duration: 304613, tracker_status: 1, tracker_url: [] },
+    relate_goods: [{ hash: hqH, name: '陶喆 - Melody (Live)', album_audio_id: 63802410, quality: '320',
+      info: { bitrate: 320, extname: 'mp3', duration: 304613, tracker_status: 1, tracker_url: [] } }],
+  }] }));
+  for (const track of [liveFull, liveQueue]) {
+    routes.set('/v5/url', (sp) => {
+      const q = sp.get('quality');
+      return reply({
+        status: 1, std_hash: baseH, hash: q === '320' ? hqH : baseH, fileName: 'Melody',
+        extName: 'mp3', bitRate: q === '320' ? 320000 : 128000, timeLength: 304,
+        url: ['https://media.invalid/melody-' + q + '.mp3'],
+      });
+    });
+    const r320 = await playback.getAudioSource(track, 'exhigh');
+    assert.equal(r320.quality, 'exhigh');
+    assert.equal(r320.qualityLabel, '极高音质');
+    assert.equal(r320.isTrial, false);
+    const r128 = await playback.getAudioSource(track, 'standard');
+    assert.equal(r128.quality, 'standard');
+    assert.equal(r128.qualityLabel, '标准音质');
+    assert.equal(r128.isTrial, false);
+  }
+  // 反向/冲突守卫：显式原版、异时长、缺 std_hash、或目标非 Live 却返回 Live 仍必须拒绝，且不误报 vip_required。
+  for (const bad of [
+    { version: 'Original' }, { version: 'Remix' }, { timeLength: 180 }, { std_hash: '' },
+  ]) {
+    routes.set('/v5/url', reply({
+      status: 1, std_hash: baseH, hash: hqH, fileName: 'Melody', extName: 'mp3', bitRate: 320000,
+      timeLength: 304, url: ['https://media.invalid/bad.mp3'], ...bad,
+    }));
+    const blockedLive = await playback.getAudioSource(liveFull, 'exhigh');
+    assert.equal(blockedLive.unavailable, true, JSON.stringify(bad));
+    assert.notEqual(blockedLive.reason, 'vip_required');
+  }
+  const studioTrack = { ...liveFull, title: 'Melody' };
+  routes.set('/v5/url', reply({
+    status: 1, std_hash: baseH, hash: hqH, fileName: 'Melody (Live)', extName: 'mp3', bitRate: 320000,
+    timeLength: 304, url: ['https://media.invalid/studio-got-live.mp3'],
+  }));
+  assert.equal((await playback.getAudioSource(studioTrack, 'exhigh')).unavailable, true);
+}
+
+// 2. 受控标题归一化：允许剥离无害影视插曲/片尾曲括注，但严禁放行 伴奏 / Live / DJ / 日本版 等真异版词。
+{
+  const baseH = '4'.repeat(32), hqH = '5'.repeat(32), sqH = '6'.repeat(32);
+  const ostTrack = {
+    id: baseH, sourceId: 'kugou', title: 'Kiss Goodbye', artists: ['王力宏'], durationMs: 262000,
+    data: { hqHash: hqH, sqHash: sqH, albumAudioId: '67154477' },
+  };
+  routes.set('/v6/priv_url', reply({ status: 1, data: [] }));
+  for (const okName of [
+    '王力宏 - Kiss Goodbye (《我叫金三顺》电视剧插曲)',
+    '王力宏 - Kiss Goodbye【《我叫金三顺》电视剧片尾曲】',
+    '王力宏 - Kiss Goodbye (电影《测试》主题曲)',
+    '王力宏 - Kiss Goodbye (Original Soundtrack)',
+    '王力宏 - Kiss Goodbye (Original Motion Picture Soundtrack)',
+    '王力宏 - Kiss Goodbye (From "The Greatest Showman")',
+  ]) {
+    routes.set('/v5/url', reply({
+      status: 1, std_hash: baseH, hash: sqH, fileName: okName, extName: 'flac',
+      bitRate: 853000, timeLength: 261, url: ['https://media.invalid/kiss.flac'],
+    }));
+    const flacHit = await playback.getAudioSource(ostTrack, 'lossless');
+    assert.equal(flacHit.quality, 'lossless', okName);
+    assert.equal(flacHit.qualityLabel, '无损音质');
+  }
+  for (const badName of [
+    '王力宏 - Kiss Goodbye (《我叫金三顺》电视剧插曲 伴奏)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 Live)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 Live2024)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 2024Live)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 Livehouse)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 Remix2024)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 DJ2024)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 Sped Up)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 Slowed)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 8D)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 吉他版)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 弦乐版)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 加速版)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 铃声)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 串烧)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》插曲 韩语版)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》电视剧插曲 影视版)',
+    '王力宏 - Kiss Goodbye (《我叫金三顺》电视剧插曲 特别演绎)',
+    '王力宏 - Kiss Goodbye (Original Version)',
+    '王力宏 - Kiss Goodbye (DJ版)',
+    '王力宏 - Kiss Goodbye (日本版)',
+    '王力宏 - Kiss Goodbye (Live2024)',
+    '王力宏 - Kiss Goodbye (2024Live)',
+    '王力宏 - Kiss Goodbye (Livehouse)',
+    '王力宏 - Kiss Goodbye (Remix2024)',
+    '王力宏 - Kiss Goodbye (DJ2024)',
+    '王力宏 - Kiss Goodbye (Sped Up)',
+    '王力宏 - Kiss Goodbye (Slowed)',
+    '王力宏 - Kiss Goodbye (8D)',
+  ]) {
+    routes.set('/v5/url', reply({
+      status: 1, std_hash: baseH, hash: sqH, fileName: badName, extName: 'flac',
+      bitRate: 853000, timeLength: 261, url: ['https://media.invalid/kiss-bad.flac'],
+    }));
+    const badHit = await playback.getAudioSource(ostTrack, 'lossless');
+    assert.equal(badHit.unavailable, true, badName);
+    assert.notEqual(badHit.reason, 'vip_required');
+  }
+  // 正常英文词（如 Alive / Deliver）不得被误判为 live 异版。
+  const aliveTrack = {
+    id: baseH, sourceId: 'kugou', title: 'Stay Alive', artists: ['甲'], durationMs: 220000,
+    data: { sqHash: sqH },
+  };
+  routes.set('/v5/url', reply({
+    status: 1, std_hash: baseH, hash: sqH, fileName: '甲 - Stay Alive (Original Soundtrack)',
+    extName: 'flac', bitRate: 900000, timeLength: 220, url: ['https://media.invalid/alive.flac'],
+  }));
+  assert.equal((await playback.getAudioSource(aliveTrack, 'lossless')).quality, 'lossless');
+}
+
+// 3. 明显脏文件名（True）按档位缓存 + recordingId 强核验：
+//    flac 与 320 同时返回脏文件名时，V6 仅佐证 320 仍可晋升 320；两者均佐证优先晋升 flac；录音 ID 冲突必须拦截。
+{
+  const baseH = '7'.repeat(32), hqH = '8'.repeat(32), sqH = '9'.repeat(32);
+  const fullSong = {
+    id: baseH, sourceId: 'kugou', title: '苦瓜', artists: ['陈奕迅'], durationMs: 277000,
+    data: { hqHash: hqH, sqHash: sqH, albumAudioId: '32057437' },
+  };
+  const queueSong = { id: baseH, sourceId: 'kugou', title: '苦瓜', artists: ['陈奕迅'], durationMs: 277000, data: null };
+  routes.set('/v5/url', (sp) => {
+    const q = sp.get('quality');
+    if (q === 'flac') {
+      return reply({
+        status: 1, std_hash: baseH, hash: sqH, fileName: 'True', extName: 'flac',
+        bitRate: 900000, timeLength: 277, url: ['https://media.invalid/kugua-flac.flac'],
+      });
+    }
+    if (q === '320') {
+      return reply({
+        status: 1, std_hash: baseH, hash: hqH, fileName: 'True', extName: 'mp3',
+        bitRate: 320000, timeLength: 277, url: ['https://media.invalid/kugua-320.mp3'],
+      });
+    }
+    return reply({
+      status: 1, std_hash: baseH, hash: baseH, fileName: '苦瓜', extName: 'mp3',
+      bitRate: 128000, timeLength: 277, url: ['https://media.invalid/kugua-128.mp3'],
+    });
+  });
+  routes.set('/v6/priv_url', reply({ status: 1, data: [] }));
+  // FULL 模式已知 hqHash：直接通过双哈希 + 时长放行 320。
+  const full320 = await playback.getAudioSource(fullSong, 'exhigh');
+  assert.equal(full320.quality, 'exhigh');
+  assert.equal(full320.url, 'https://media.invalid/kugua-320.mp3');
+  // QUEUE 模式 V6 未佐证：绝不盲目放行脏文件名，安全回退到已确认的 128k。
+  const queueFallback = await playback.getAudioSource(queueSong, 'exhigh');
+  assert.equal(queueFallback.quality, 'standard');
+  assert.equal(queueFallback.url, 'https://media.invalid/kugua-128.mp3');
+  // QUEUE 模式请求 lossless：flac 与 320 均返回脏文件名，V6 仅佐证 320 时按档位晋升 320（不因 flac 先占槽而丢失）。
+  routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
+    hash: baseH, name: '陈奕迅 - 苦瓜', album_audio_id: 32057437, quality: '128',
+    info: { bitrate: 128, extname: 'mp3', duration: 277864, tracker_status: 1, tracker_url: [] },
+    relate_goods: [{
+      hash: hqH, name: '陈奕迅 - 苦瓜', album_audio_id: 32057437, quality: '320',
+      info: { bitrate: 320, extname: 'mp3', duration: 277864, tracker_status: 1, tracker_url: [] },
+    }],
+  }] }));
+  const queueCorroborated320 = await playback.getAudioSource(queueSong, 'lossless');
+  assert.equal(queueCorroborated320.quality, 'exhigh');
+  assert.equal(queueCorroborated320.url, 'https://media.invalid/kugua-320.mp3');
+  // V6 同时佐证 flac 与 320 时，由高到低优先晋升 flac。
+  routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
+    hash: baseH, name: '陈奕迅 - 苦瓜', album_audio_id: 32057437, quality: '128',
+    info: { bitrate: 128, extname: 'mp3', duration: 277864, tracker_status: 1, tracker_url: [] },
+    relate_goods: [
+      { hash: hqH, name: '陈奕迅 - 苦瓜', album_audio_id: 32057437, quality: '320',
+        info: { bitrate: 320, extname: 'mp3', duration: 277864, tracker_status: 1, tracker_url: [] } },
+      { hash: sqH, name: '陈奕迅 - 苦瓜', album_audio_id: 32057437, quality: 'flac',
+        info: { bitrate: 900, extname: 'flac', duration: 277864, tracker_status: 1, tracker_url: [] } },
+    ],
+  }] }));
+  const queueCorroboratedFlac = await playback.getAudioSource(queueSong, 'lossless');
+  assert.equal(queueCorroboratedFlac.quality, 'lossless');
+  assert.equal(queueCorroboratedFlac.url, 'https://media.invalid/kugua-flac.flac');
+  assert.equal(queueSong.data, null);
+  // 录音 ID 冲突拦截：V5 脏候选带 album_audio_id=999 与 V6 佐证 recordingId=32057437 冲突，禁止晋升。
+  routes.set('/v5/url', (sp) => {
+    const q = sp.get('quality');
+    if (q === '320') {
+      return reply({
+        status: 1, std_hash: baseH, hash: hqH, album_audio_id: 999, fileName: 'True', extName: 'mp3',
+        bitRate: 320000, timeLength: 277, url: ['https://media.invalid/conflict-320.mp3'],
+      });
+    }
+    return reply({
+      status: 1, std_hash: baseH, hash: baseH, fileName: '苦瓜', extName: 'mp3',
+      bitRate: 128000, timeLength: 277, url: ['https://media.invalid/kugua-128.mp3'],
+    });
+  });
+  const conflictRes = await playback.getAudioSource(queueSong, 'exhigh');
+  assert.equal(conflictRes.quality, 'standard');
+  assert.equal(conflictRes.url, 'https://media.invalid/kugua-128.mp3');
+}
+
+// 3b. 队列别名 std_hash（如王力宏《花田错》data:null 请求 320k/128k/FLAC 时 V5 重定向至同录音别名 std_hash）：
+//     曲名/时长一致且经 V6 relate_goods 同录音 recordingId + 哈希强核验后放行；异曲/异时长/异录音/未授权严拒。
+{
+  const origH = 'c'.repeat(32), alias128 = 'd'.repeat(32), alias320 = 'e'.repeat(32), aliasFlac = 'f'.repeat(32);
+  const htQueue = { id: origH, sourceId: 'kugou', title: '花田错', artists: ['王力宏'], durationMs: 238000, data: null };
+  routes.set('/v5/url', (sp) => {
+    const q = sp.get('quality');
+    if (q === 'flac') {
+      return reply({
+        status: 1, std_hash: alias128, hash: aliasFlac, fileName: '王力宏 - 花田错', extName: 'flac',
+        bitRate: 920000, timeLength: 238, url: ['https://media.invalid/htc-flac.flac'],
+      });
+    }
+    if (q === '320') {
+      return reply({
+        status: 1, std_hash: alias128, hash: alias320, fileName: '王力宏 - 花田错', extName: 'mp3',
+        bitRate: 320000, timeLength: 238, url: ['https://media.invalid/htc-320.mp3'],
+      });
+    }
+    return reply({
+      status: 1, std_hash: alias128, hash: alias128, fileName: '王力宏 - 花田错', extName: 'mp3',
+      bitRate: 128000, timeLength: 238, url: ['https://media.invalid/htc-128.mp3'],
+    });
+  });
+  // V6 未佐证时，绝不放行任意别名 std_hash。
+  routes.set('/v6/priv_url', reply({ status: 1, data: [] }));
+  assert.equal((await playback.getAudioSource(htQueue, 'exhigh')).unavailable, true);
+  assert.equal((await playback.getAudioSource(htQueue, 'standard')).unavailable, true);
+  // V6 relate_goods 列出同录音 128/320/flac 哈希且 tracker_status=1 -> 全部档位精准通过二次核验。
+  routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
+    hash: origH, name: '王力宏 - 花田错', album_audio_id: 551122, quality: '128',
+    info: { bitrate: 128, extname: 'mp3', duration: 238400, tracker_status: 1, tracker_url: [] },
+    relate_goods: [
+      { hash: alias128, name: '王力宏 - 花田错', album_audio_id: 551122, quality: '128',
+        info: { bitrate: 128, extname: 'mp3', duration: 238400, tracker_status: 1, tracker_url: [], std_hash: alias128 } },
+      { hash: alias320, name: '王力宏 - 花田错', album_audio_id: 551122, quality: '320',
+        info: { bitrate: 320, extname: 'mp3', duration: 238400, tracker_status: 1, tracker_url: [] } },
+      { hash: aliasFlac, name: '王力宏 - 花田错', album_audio_id: 551122, quality: 'flac',
+        info: { bitrate: 920, extname: 'flac', duration: 238400, tracker_status: 1, tracker_url: [] } },
+    ],
+  }] }));
+  const htcFlac = await playback.getAudioSource(htQueue, 'lossless');
+  assert.equal(htcFlac.quality, 'lossless');
+  assert.equal(htcFlac.url, 'https://media.invalid/htc-flac.flac');
+  const htc320 = await playback.getAudioSource(htQueue, 'exhigh');
+  assert.equal(htc320.quality, 'exhigh');
+  assert.equal(htc320.url, 'https://media.invalid/htc-320.mp3');
+  const htc128 = await playback.getAudioSource(htQueue, 'standard');
+  assert.equal(htc128.quality, 'standard');
+  assert.equal(htc128.url, 'https://media.invalid/htc-128.mp3');
+  assert.equal(htQueue.data, null);
+  // 别名通道严格负例：错曲名、异时长、异录音 ID、脏文件名均必须拒绝。
+  for (const bad of [
+    { fileName: '王力宏 - 唯一' },
+    { timeLength: 140 },
+    { album_audio_id: 999999 },
+    { fileName: 'True' },
+    { fileName: '王力宏 - 花田错 (Live)' },
+  ]) {
+    routes.set('/v5/url', reply({
+      status: 1, std_hash: alias128, hash: alias320, fileName: '王力宏 - 花田错', extName: 'mp3',
+      bitRate: 320000, timeLength: 238, url: ['https://media.invalid/htc-bad.mp3'], ...bad,
+    }));
+    assert.equal((await playback.getAudioSource(htQueue, 'exhigh')).unavailable, true, JSON.stringify(bad));
+  }
+}
+
+// 4. 错误原因分层：限流 / 上游 5xx / 校验未命中 / V6 授权但暂无地址 绝不误报 vip_required；
+//    非会员且 V6 返回 tracker_status:0（即便含 url）或非候选音效档不得压制真实 vip_required。
+{
+  const baseH = 'a'.repeat(32);
+  const track = { id: baseH, sourceId: 'kugou', title: '分层测试', artists: ['甲'], durationMs: 200000 };
+  routes.set('/app/i/getSongInfo.php', reply({ status: 0, privilege: 10 }));
+  routes.set('/i/v2/', reply({ status: 0 }));
+  // 限流 -> rate_limited
+  routes.set('/v5/url', reply({ error_code: 20035 }, 200));
+  routes.set('/v6/priv_url', reply({ status: 1, data: [] }));
+  assert.equal((await playback.getAudioSource(track, 'standard')).reason, 'rate_limited');
+  // V5/V6 均 503 但 H5 返回 privilege:10 -> network_error（不可误报 vip_required）
+  routes.set('/v5/url', reply({}, 503));
+  routes.set('/v6/priv_url', reply({}, 503));
+  assert.equal((await playback.getAudioSource(track, 'standard')).reason, 'network_error');
+  // V6 已授权（tracker_status=1）但暂无地址 -> unavailable（不可误报 vip_required）
+  routes.set('/v5/url', reply({ status: 1 }));
+  routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
+    hash: baseH, name: '甲 - 分层测试', album_audio_id: 99, quality: '128',
+    info: { bitrate: 128, extname: 'mp3', duration: 200000, tracker_status: 1, tracker_url: [] },
+  }] }));
+  assert.equal((await playback.getAudioSource(track, 'standard')).reason, 'unavailable');
+  // 游客模式 + V6 返回 tracker_status:0 且含 URL / 非候选 quality:'high' -> 不得置 verificationRejected，准确报 vip_required。
+  auth.logout();
+  routes.set('/v6/priv_url', reply({ status: 1, error_code: 0, data: [{
+    hash: baseH, name: '甲 - 分层测试', album_audio_id: 99, quality: '128',
+    info: { bitrate: 128, extname: 'mp3', duration: 200000, tracker_status: 0, tracker_url: ['https://media.invalid/unauth.mp3'] },
+    relate_goods: [
+      { hash: '1'.repeat(32), name: '甲 - 分层测试', album_audio_id: 99, quality: '320',
+        info: { bitrate: 320, extname: 'mp3', duration: 200000, tracker_status: 0, tracker_url: ['https://media.invalid/vip320.mp3'] } },
+      { hash: '2'.repeat(32), name: '甲 - 分层测试', album_audio_id: 99, quality: 'high',
+        info: { bitrate: 1500, extname: 'flac', duration: 200000, tracker_status: 1, tracker_url: ['https://media.invalid/viper.flac'] } },
+    ],
+  }] }));
+  assert.equal((await playback.getAudioSource({ ...track, fee: 1 }, 'standard')).reason, 'vip_required');
+  routes.set('/v6/priv_url', reply({ status: 1, data: [] }));
+  assert.equal((await playback.getAudioSource(track, 'standard')).reason, 'vip_required');
+}
+
+// 5. 被动返回的 higher（192-299 kbps）补齐 qualityLabel「较高音质」，且不向可切换目录虚构 higher。
+{
+  auth.restoreSession(credentials);
+  const baseH = 'b'.repeat(32);
+  const track = { id: baseH, sourceId: 'kugou', title: '较高测试', artists: ['甲'], durationMs: 200000 };
+  assert.deepEqual(Array.from(await playback.getTrackQualities(), (q) => q.id), ['lossless', 'exhigh', 'standard']);
+  routes.set('/v5/url', reply({
+    status: 1, std_hash: baseH, hash: baseH, fileName: '较高测试', extName: 'mp3',
+    bitRate: 256000, timeLength: 200, url: ['https://media.invalid/higher-256.mp3'],
+  }));
+  routes.set('/v6/priv_url', reply({ status: 1, data: [] }));
+  const higherHit = await playback.getAudioSource(track, 'standard');
+  assert.equal(higherHit.quality, 'higher');
+  assert.equal(higherHit.qualityLabel, '较高音质');
+  assert.equal(higherHit.bitrate, 256000);
+}
+
+auth.logout();
 assert.deepEqual(unexpected, []);
-console.log('酷狗曲目标识、会员状态、授权播放及非对齐分页离线验证通过');
+console.log('酷狗曲目标识、会员状态、授权播放、系统性校验与错误分层及非对齐分页离线验证通过');

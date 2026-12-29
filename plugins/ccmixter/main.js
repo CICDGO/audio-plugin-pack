@@ -97,7 +97,21 @@ function activate(coda) {
           return [{ id: 'standard', label: 'CC 原始音频', detail: 'ccMixter 原始 MP3/OGG 流', badge: 'MP3', requiresVip: false, available: true, selectable: true }];
         },
         async getAudioSource(song) {
-          const url = String((song && song.data && song.data.url) || '').trim();
+          let url = String((song && song.data && song.data.url) || '').trim();
+          if (!/^https:\/\/ccmixter\.org\//i.test(url)) {
+            const id = String((song && song.id) || '').trim();
+            if (/^\d+$/.test(id)) {
+              try {
+                const xml = await query({ ids: id }, 8000);
+                const tracks = parseXspfTracks(xml);
+                const matched = tracks.find((t) => String(t.id).trim() === id)
+                  || (tracks.length === 1 && !/^\d+$/.test(String(tracks[0].id || '').trim()) ? tracks[0] : null);
+                url = String((matched && matched.data && matched.data.url) || '').trim();
+              } catch (_e) {
+                return { unavailable: true, reason: 'network_error', message: 'ccMixter 播放服务暂时无法连接，请稍后重试' };
+              }
+            }
+          }
           if (!/^https:\/\/ccmixter\.org\//i.test(url)) {
             return { unavailable: true, reason: 'unavailable', message: 'ccMixter 缺少可用的官方音频地址' };
           }

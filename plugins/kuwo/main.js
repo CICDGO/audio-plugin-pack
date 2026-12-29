@@ -232,7 +232,7 @@ function activate(coda) {
       if (elapsed >= 1200 || cookie || !url.startsWith('https://search.kuwo.cn/')) throw error;
       res = await coda.net.fetch(url, { cookies: false, headers, timeout: budget - elapsed });
     }
-    if (res.status >= 400) throw new Error('上游请求失败 HTTP ' + res.status);
+    if (res.status >= 400) throw Object.assign(new Error('上游请求失败 HTTP ' + res.status), { status: res.status });
     return parseLooseJson(await res.text());
   }
 
@@ -564,6 +564,8 @@ function activate(coda) {
             : (requested === 'standard' ? ['standard'] : ['exhigh', 'standard']);
           let lastError = null;
           let fullFallback = null;
+          let received = false;
+          let rateLimited = false;
           const deadline = Date.now() + 4000;
           for (let i = 0; i < order.length; i++) {
             const tier = order[i];
@@ -572,6 +574,7 @@ function activate(coda) {
             try {
               const hit = await fetchMobiAudio(id, tier, fullFallback ? remaining : 9000, cookie);
               if (version !== sessionVersion) return changed;
+              received = true;
               if (!hit?.url) continue;
               // 无损请求直接回落 128k 时，继续核对同一会话的 320k 档。
               if (!fullFallback || hit.bitrate > fullFallback.bitrate) fullFallback = hit;
@@ -581,6 +584,7 @@ function activate(coda) {
               if (error.status === 401 || error.status === 403) {
                 return { unavailable: true, reason: error.status === 401 ? 'login_required' : 'vip_required', message: '酷我音乐拒绝了当前播放授权' };
               }
+              if (error.status === 429) rateLimited = true;
               lastError = error;
             }
           }
@@ -592,10 +596,14 @@ function activate(coda) {
             const base = 'https://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=' + encodeURIComponent(id) + '&format=mp3';
             let data = await getJson(base + brParam, 8000, undefined, cookie);
             if (version !== sessionVersion) return changed;
+            if (data && typeof data === 'object') received = true;
+            else if (!lastError) lastError = new Error('酷我备用接口返回非 JSON 响应');
             let url = String((data && data.url) || '');
             if (!url.startsWith('http') && wantHigh) {
               data = await getJson(base, 8000, undefined, cookie);
               if (version !== sessionVersion) return changed;
+              if (data && typeof data === 'object') received = true;
+              else if (!lastError) lastError = new Error('酷我备用接口返回非 JSON 响应');
               url = String((data && data.url) || '');
             }
             if (url.startsWith('http')) {
@@ -609,11 +617,18 @@ function activate(coda) {
               };
             }
           } catch (error) {
+            if (error && error.status === 429) rateLimited = true;
             lastError = error;
           }
           if (version !== sessionVersion) return changed;
           if (cookie && /refuse|denied|权限|会员/i.test(String(lastError && lastError.message || ''))) {
             return { unavailable: true, reason: 'login_required', message: '酷我音乐未接受当前播放授权，请重新登录' };
+          }
+          if (rateLimited) {
+            return { unavailable: true, reason: 'rate_limited', message: '酷我音乐播放接口请求过于频繁，请稍后重试' };
+          }
+          if (!received && lastError) {
+            return { unavailable: true, reason: 'network_error', message: '酷我音乐播放服务暂时无法连接，请稍后重试' };
           }
           return { unavailable: true, reason: 'copyright_restricted', message: '酷我音乐该曲目受版权或会员限制，暂无法播放' };
         },

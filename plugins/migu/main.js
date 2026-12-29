@@ -541,16 +541,25 @@ function activate(coda) {
           const copyrightId = String((song && ((song.data && song.data.copyrightId) || song.id)) || '').trim();
           if (!copyrightId) return { unavailable: true, reason: 'unavailable', message: '咪咕音乐缺少有效的曲目版权 ID' };
           let contentId = String((song && song.data && song.data.contentId) || '').trim();
+          let resourceFetchError = false;
           if (!contentId) {
             try {
               const info = await fetchSongResource(copyrightId, cookie);
               if (info && info.contentId) contentId = String(info.contentId).trim();
             } catch (error) {
               if (error?.status === 401) return expire();
+              if (error?.status === 429) {
+                return { unavailable: true, reason: 'rate_limited', message: '咪咕音乐播放接口请求过于频繁，请稍后重试' };
+              }
+              resourceFetchError = true;
             }
             if (version !== sessionVersion) return changed;
           }
-          if (!contentId) return { unavailable: true, reason: 'copyright_restricted', message: '咪咕音乐未能获取该曲目的可播放资源 ID' };
+          if (!contentId) {
+            return resourceFetchError
+              ? { unavailable: true, reason: 'network_error', message: '咪咕音乐播放服务暂时无法连接，请稍后重试' }
+              : { unavailable: true, reason: 'copyright_restricted', message: '咪咕音乐未能获取该曲目的可播放资源 ID' };
+          }
 
           const isLoggedIn = hasAuthSession(cookie);
           const candidates = selectToneCandidates(quality, isLoggedIn && membershipHint(cookie) !== false);
@@ -564,6 +573,8 @@ function activate(coda) {
 
           let trialFallback = null;
           let fullFallback = null;
+          let received = false;
+          let rateLimited = false;
           const deadline = Date.now() + 4000;
           let lastCannotCode = '';
           for (let i = 0; i < candidates.length; i++) {
@@ -579,6 +590,11 @@ function activate(coda) {
                 + '&netType=00&scene=';
               const payload = await fetchJson(url, { cookie, headers: extraHeaders, timeout: fullFallback ? remaining : 8000 });
               if (version !== sessionVersion) return changed;
+              if (String(payload?.code || '') === '429') {
+                rateLimited = true;
+                continue;
+              }
+              received = true;
               if (isExpired(payload)) return expire();
               const d = payload && payload.data;
               const denied = d?.cannotCode && Number(d.cannotCode) !== 0;
@@ -613,6 +629,7 @@ function activate(coda) {
               if (error?.status === 403) {
                 return { unavailable: true, reason: 'vip_required', message: '咪咕音乐拒绝了当前播放授权' };
               }
+              if (error?.status === 429) rateLimited = true;
             }
           }
           if (fullFallback) return fullFallback;
@@ -638,6 +655,9 @@ function activate(coda) {
                 timeout: 4500,
               });
               if (version !== sessionVersion) return changed;
+              if (probe && probe.status === 429) {
+                rateLimited = true;
+              }
               if (probe && probe.status >= 200 && probe.status < 400) {
                 return {
                   url: fallbackUrl,
@@ -650,6 +670,12 @@ function activate(coda) {
             } catch (_e) {}
           }
           if (version !== sessionVersion) return changed;
+          if (rateLimited) {
+            return { unavailable: true, reason: 'rate_limited', message: '咪咕音乐播放接口请求过于频繁，请稍后重试' };
+          }
+          if (!received) {
+            return { unavailable: true, reason: 'network_error', message: '咪咕音乐播放服务暂时无法连接，请稍后重试' };
+          }
           return { unavailable: true, reason: 'copyright_restricted', message: '咪咕音乐该曲目暂不可播放或受版权保护' };
         },
       },

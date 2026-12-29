@@ -555,6 +555,11 @@ async function testPlugin() {
     assert.equal(armMeta.native.modules.core.targets['android-arm64-v8a'].path, 'native/android-arm64-v8a/libitunes_core.so');
     assert.equal(armMeta.nativeAddons['aarch64-linux-android'].path, 'native/android-arm64-v8a/libitunes_core.so');
     assert.deepEqual(readZipEntryFromBuf(armZip, 'native/android-arm64-v8a/libitunes_core.so'), fakeArm64Bin);
+
+    // 未传 nativeDir 再次构建时，应自动保留同版本 dist/catalog.json 中的 itunes.variants。
+    const rebuiltCatalog = buildAllPlugins('', { distDir: fakeDistDir, nativeDir: '', env: {} });
+    const rebuiltItunes = rebuiltCatalog.plugins.find((p) => p.id === 'itunes');
+    assert.deepEqual(rebuiltItunes.variants, itunesEntry.variants);
   } finally {
     rmSync(variantTmp, { recursive: true, force: true });
   }
