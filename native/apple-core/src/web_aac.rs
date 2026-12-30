@@ -56,6 +56,12 @@ const HARD_MAX_MEDIA_BYTES: usize = 160 * 1024 * 1024;
 static BUNDLED_FAIRPLAY_CERT: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/fps_certbundle.bin"));
 
+/// Expose the compiled-in FairPlay certificate bundle so Store ALAC/AAC resolves
+/// avoid a cold-start HTTPS round-trip to `s.mzstatic.com`.
+pub(crate) fn bundled_fairplay_certificate() -> &'static [u8] {
+    BUNDLED_FAIRPLAY_CERT
+}
+
 /// Structured error mapped directly to the Hub / plugin error taxonomy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebAacError {
@@ -192,6 +198,9 @@ fn make_web_agent() -> Result<Agent, WebAacError> {
         .http_status_as_error(false)
         .max_redirects(5)
         .proxy(proxy)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8)
+        .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(45)))
         .tls_config(tls)
         .build();
@@ -1048,7 +1057,134 @@ fn fetch_fairplay_content_key(
         .map_err(|_| WebAacError::new("decrypt_failed", "Apple FairPlay 许可解包失败"))
 }
 
+const MERGED_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const SUBSCRIPTION_CACHE_TTL_SECS: u64 = 300;
+
+#[derive(Debug, Clone)]
+struct CachedSubscription {
+    storefront: String,
+    fetched_at: Instant,
+}
+
+fn subscription_cache() -> &'static Mutex<HashMap<[u8; 32], CachedSubscription>> {
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], CachedSubscription>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn token_fingerprint(token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"coda-web-aac-token-v1\0");
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
+}
+
+fn get_cached_storefront(token: &str) -> Option<String> {
+    let key = token_fingerprint(token);
+    let guard = subscription_cache().lock().ok()?;
+    let entry = guard.get(&key)?;
+    if entry.fetched_at.elapsed() < Duration::from_secs(SUBSCRIPTION_CACHE_TTL_SECS) {
+        Some(entry.storefront.clone())
+    } else {
+        None
+    }
+}
+
+fn put_cached_storefront(token: &str, storefront: &str) {
+    let key = token_fingerprint(token);
+    if let Ok(mut guard) = subscription_cache().lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CachedSubscription {
+                storefront: storefront.to_string(),
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+}
+
+fn invalidate_cached_storefront(token: &str) {
+    let key = token_fingerprint(token);
+    if let Ok(mut guard) = subscription_cache().lock() {
+        guard.remove(&key);
+    }
+}
+
+/// Detect contiguous single-file BYTERANGE layout (init + all segments on the
+/// same URL) and coalesce into larger parallel range requests to eliminate
+/// dozens of per-segment HTTP round-trips.
+fn plan_contiguous_range_chunks(
+    init: Option<&str>,
+    init_byterange: Option<(u64, u64)>,
+    segments: &[HlsSegment],
+    max_bytes: usize,
+) -> Option<(String, Vec<(u64, u64)>)> {
+    let first = segments.first()?;
+    let first_range = first.byterange?;
+    if first_range.1 == 0 {
+        return None;
+    }
+    let url = first.url.as_str();
+    let (start_offset, mut expected_next) = match (init, init_byterange) {
+        (Some(init_url), Some((init_off, init_len))) => {
+            if init_url != url || init_len == 0 || init_off.checked_add(init_len)? != first_range.0 {
+                return None;
+            }
+            (init_off, init_off + init_len)
+        }
+        (None, None) => (first_range.0, first_range.0),
+        _ => return None,
+    };
+    for seg in segments {
+        let (off, len) = seg.byterange?;
+        if seg.url != url || len == 0 || off != expected_next {
+            return None;
+        }
+        expected_next = off.checked_add(len)?;
+    }
+    let total_len = expected_next.checked_sub(start_offset)?;
+    if total_len == 0 || total_len as usize > max_bytes {
+        return None;
+    }
+    let chunk_size = if total_len <= MERGED_RANGE_CHUNK_BYTES {
+        total_len
+    } else {
+        let target = total_len.div_ceil(6);
+        target.max(MERGED_RANGE_CHUNK_BYTES).min(MAX_SEGMENT_BYTES as u64)
+    };
+    let mut chunks = Vec::new();
+    let mut cursor = start_offset;
+    while cursor < expected_next {
+        let len = (expected_next - cursor).min(chunk_size);
+        chunks.push((cursor, len));
+        cursor += len;
+    }
+    Some((url.to_string(), chunks))
+}
+
 fn download_encrypted_media(
+    init: Option<&str>,
+    init_byterange: Option<(u64, u64)>,
+    segments: &[HlsSegment],
+    max_bytes: usize,
+) -> Result<Vec<u8>, WebAacError> {
+    if let Some((shared_url, chunks)) = plan_contiguous_range_chunks(init, init_byterange, segments, max_bytes) {
+        let coalesced: Vec<HlsSegment> = chunks
+            .into_iter()
+            .map(|(off, len)| HlsSegment {
+                url: shared_url.clone(),
+                byterange: Some((off, len)),
+            })
+            .collect();
+        return download_segments_parallel(None, None, &coalesced, max_bytes);
+    }
+    download_segments_parallel(init, init_byterange, segments, max_bytes)
+}
+
+fn download_segments_parallel(
     init: Option<&str>,
     init_byterange: Option<(u64, u64)>,
     segments: &[HlsSegment],
@@ -1192,6 +1328,19 @@ pub fn resolve_web_aac_to_file(
     output_path: &str,
     max_bytes: Option<usize>,
 ) -> Result<WebAacResult, WebAacError> {
+    resolve_web_aac_to_file_with_hint(track_id, media_user_token, language, output_path, max_bytes, None)
+}
+
+/// Same as [`resolve_web_aac_to_file`], with an optional pre-fetched Apple Music
+/// web developer JWT hint to eliminate cold-start HTML/JS token discovery RTTs.
+pub fn resolve_web_aac_to_file_with_hint(
+    track_id: &str,
+    media_user_token: &str,
+    language: &str,
+    output_path: &str,
+    max_bytes: Option<usize>,
+    developer_token_hint: Option<&str>,
+) -> Result<WebAacResult, WebAacError> {
     let track_id = validate_track_id(track_id)?;
     let token = validate_media_user_token(media_user_token)?;
     let language = validate_language(language);
@@ -1211,9 +1360,55 @@ pub fn resolve_web_aac_to_file(
         .unwrap_or(DEFAULT_MAX_MEDIA_BYTES)
         .clamp(MIN_MEDIA_BYTES, HARD_MAX_MEDIA_BYTES);
 
-    let mut developer_token = fetch_developer_token(false)?;
-    let storefront = check_subscription(&token, &mut developer_token, &language)?;
-    let song = fetch_webplayback(&token, &developer_token, &track_id, &language)?;
+    let hint_clean = developer_token_hint
+        .map(str::trim)
+        .filter(|t| t.len() > 80 && t.split('.').count() == 3 && !t.bytes().any(|b| b <= 0x20 || b == 0x7f));
+    let mut developer_token = match hint_clean {
+        Some(hint) => {
+            if let Ok(mut guard) = dev_token_cache().lock() {
+                if guard.is_none() {
+                    *guard = Some(CachedDevToken {
+                        token: hint.to_string(),
+                        fetched_at: Instant::now(),
+                    });
+                }
+            }
+            hint.to_string()
+        }
+        None => fetch_developer_token(false)?,
+    };
+
+    // Call webPlayback directly to avoid a redundant serial `/v1/me/account`
+    // round-trip on every track; fall back to `check_subscription` only on
+    // auth/entitlement failure so error classification stays accurate.
+    let mut storefront = get_cached_storefront(&token).unwrap_or_else(|| "US".to_string());
+    let song = match fetch_webplayback(&token, &developer_token, &track_id, &language) {
+        Ok(song) => song,
+        Err(err) if err.code == "login_required" => {
+            invalidate_cached_storefront(&token);
+            if let Ok(fresh) = fetch_developer_token(true) {
+                developer_token = fresh;
+                match fetch_webplayback(&token, &developer_token, &track_id, &language) {
+                    Ok(song) => song,
+                    Err(retry_err) => {
+                        if retry_err.code == "login_required" || retry_err.code == "vip_required" {
+                            storefront = check_subscription(&token, &mut developer_token, &language)?;
+                            put_cached_storefront(&token, &storefront);
+                        }
+                        return Err(retry_err);
+                    }
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) if err.code == "vip_required" => {
+            storefront = check_subscription(&token, &mut developer_token, &language)?;
+            put_cached_storefront(&token, &storefront);
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     let (stream_url, flavor) = pick_legacy_fairplay_asset(&song)?;
 
     let ParsedPlaylist::Media {
@@ -1229,13 +1424,25 @@ pub fn resolve_web_aac_to_file(
         ));
     };
     let key_uri = pick_fairplay_key_uri(&keys)?;
-    let content_key = fetch_fairplay_content_key(&token, &developer_token, &track_id, &key_uri)?;
-    let encrypted = download_encrypted_media(
-        init.as_deref(),
-        init_byterange,
-        &segments,
-        max_bytes,
-    )?;
+    // Run FairPlay CKC license acquisition in parallel with concurrent media
+    // download so the license round-trip is completely hidden behind media I/O.
+    let (key_res, media_res) = std::thread::scope(|scope| {
+        let key_handle = scope.spawn(|| {
+            fetch_fairplay_content_key(&token, &developer_token, &track_id, &key_uri)
+        });
+        let encrypted = download_encrypted_media(
+            init.as_deref(),
+            init_byterange,
+            &segments,
+            max_bytes,
+        );
+        let key = key_handle.join().unwrap_or_else(|_| {
+            Err(WebAacError::new("decrypt_failed", "FairPlay 许可线程异常"))
+        });
+        (key, encrypted)
+    });
+    let content_key = key_res?;
+    let encrypted = media_res?;
     let m4a_bytes = decrypt_cbc2_to_m4a(&encrypted, &content_key.key, &content_key.iv)
         .map_err(|_| WebAacError::new("decrypt_failed", "Apple Music FairPlay 音频解密失败"))?;
     if m4a_bytes.len() < 1024 {
@@ -1369,5 +1576,29 @@ mod tests {
             parse_fairplay_reply(b"{\"license\":\"not-base64!!\"}", 200).unwrap_err().code,
             "decrypt_failed"
         );
+    }
+
+    #[test]
+    fn coalesces_contiguous_web_aac_byteranges() {
+        let mut segs = Vec::new();
+        let mut off = 1024u64;
+        for _ in 0..16 {
+            segs.push(HlsSegment {
+                url: "https://audio-ssl.itunes.apple.com/a/r.mp4".to_string(),
+                byterange: Some((off, 500_000)),
+            });
+            off += 500_000;
+        }
+        let (url, chunks) = plan_contiguous_range_chunks(
+            Some("https://audio-ssl.itunes.apple.com/a/r.mp4"),
+            Some((0, 1024)),
+            &segs,
+            DEFAULT_MAX_MEDIA_BYTES,
+        )
+        .expect("contiguous segments should coalesce");
+        assert_eq!(url, "https://audio-ssl.itunes.apple.com/a/r.mp4");
+        assert!(chunks.len() <= 6, "16 segments should coalesce into <=6 large chunks: {}", chunks.len());
+        let total: u64 = chunks.iter().map(|(_, len)| *len).sum();
+        assert_eq!(total, 1024 + 16 * 500_000);
     }
 }

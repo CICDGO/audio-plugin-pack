@@ -233,16 +233,64 @@ fn make_agent() -> Result<Agent, String> {
         .max_redirects(0)
         .max_redirects_will_error(false)
         .proxy(proxy)
-        // Some local HTTP CONNECT proxies and Apple edges close an idle TLS
-        // tunnel between the SDK's multi-step requests. Keep every SDK
-        // exchange on a fresh connection rather than surfacing a stale
-        // pooled connection as "connection closed".
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
+        // Reuse recent TLS sessions across back-to-back Store requests
+        // (e.g. subDownload -> FPS license) while retrying once on a fresh
+        // connection if a local proxy or Apple edge closed an idle tunnel.
+        .max_idle_connections(8)
+        .max_idle_connections_per_host(4)
+        .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(45)))
         .tls_config(tls)
         .build();
     Ok(config.into())
+}
+
+fn make_fresh_agent() -> Result<Agent, String> {
+    let mozilla = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/certs/mozilla-ca.pem"));
+    let apple = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/certs/apple-roots.pem"));
+    let mut certs = Vec::new();
+    for bundle in [mozilla.as_slice(), apple.as_slice()] {
+        for item in parse_pem(bundle) {
+            if let Ok(PemItem::Certificate(cert)) = item {
+                certs.push(cert);
+            }
+        }
+    }
+    if certs.is_empty() {
+        return Err("no TLS root certificates could be loaded".to_string());
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::Specific(Arc::new(certs)))
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+    let (proxy, _) = configured_proxy()?;
+    let config = Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(proxy)
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(45)))
+        .tls_config(tls)
+        .build();
+    Ok(config.into())
+}
+
+fn is_stale_pooled_connection_error(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+        ),
+        _ => false,
+    }
 }
 
 /// Conservative, non-secret transport observability. Only an allow-listed
@@ -583,19 +631,37 @@ unsafe fn transport_inner(
             return Err(message);
         }
     };
-    let mut builder = ureq::http::Request::builder()
-        .method(method)
-        .uri(url);
-    for (name, value) in &headers {
-        let Some(value) = value.as_str() else {
-            continue;
-        };
-        builder = builder.header(name.as_str(), value);
-    }
-    let outbound = builder
-        .body(body)
-        .map_err(|e| format!("build Store request: {e}"))?;
-    let mut incoming = match agent.run(outbound) {
+    let build_outbound = || -> Result<ureq::http::Request<Vec<u8>>, String> {
+        let mut builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(url);
+        for (name, value) in &headers {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            builder = builder.header(name.as_str(), value);
+        }
+        builder
+            .body(body.clone())
+            .map_err(|e| format!("build Store request: {e}"))
+    };
+    let outbound = build_outbound()?;
+    let run_result = match agent.run(outbound) {
+        Ok(incoming) => Ok(incoming),
+        Err(error) if is_stale_pooled_connection_error(&error) => {
+            if let Ok(fresh_agent) = make_fresh_agent() {
+                if let Ok(retry_req) = build_outbound() {
+                    fresh_agent.run(retry_req)
+                } else {
+                    Err(error)
+                }
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    };
+    let mut incoming = match run_result {
         Ok(incoming) => {
             let status = incoming.status().as_u16();
             if trace_this {
@@ -863,7 +929,13 @@ pub struct AppleAuthClient {
     handle: *mut c_void,
 }
 
+// SAFETY: `AppleAuthClient` owns its underlying C++ client handle exclusively
+// and exposes no aliased interior pointers; callers storing it in a global
+// cache guard all access with a `Mutex`.
+unsafe impl Send for AppleAuthClient {}
+
 /// Derived Store playback identity. No field may be formatted into logs.
+#[derive(Clone)]
 pub struct StorePlaybackIdentity {
     pub guid: String,
     pub dsid: u64,
@@ -1029,6 +1101,36 @@ impl AppleAuthClient {
         parse_json_buffer(unsafe { take_buffer(buffer) }, "store headers")
     }
 
+    /// Build the NUL-terminated Store `authenticateAccount` password buffer.
+    /// When a 6-digit 2FA code is already available (such as during
+    /// `store_login_verify`), append it directly to the password so
+    /// `StoreClient::login` submits `password + code` on its very first
+    /// `authenticateAccount` POST instead of sending a bare-password
+    /// `attempt="1"` request first (which would trigger a duplicate 2FA push
+    /// on the user's trusted Apple devices).
+    pub(crate) fn build_store_login_password_bytes(
+        password: &str,
+        two_factor_code: Option<&str>,
+    ) -> Result<(Vec<u8>, bool), String> {
+        if password.as_bytes().contains(&0) {
+            return Err("Apple Account password contains a NUL character".to_string());
+        }
+        let clean_code = two_factor_code.map(str::trim).filter(|c| !c.is_empty());
+        if let Some(code_str) = clean_code {
+            if code_str.as_bytes().contains(&0) {
+                return Err("Apple two-factor code contains a NUL character".to_string());
+            }
+        }
+        let mut password_bytes =
+            Vec::with_capacity(password.len() + clean_code.map_or(0, str::len) + 1);
+        password_bytes.extend_from_slice(password.as_bytes());
+        if let Some(code_str) = clean_code {
+            password_bytes.extend_from_slice(code_str.as_bytes());
+        }
+        password_bytes.push(0);
+        Ok((password_bytes, clean_code.is_some()))
+    }
+
     /// Sign in with Apple Account credentials and persist the Store session
     /// into this client's in-memory state. Returns the SDK session info.
     pub fn login(
@@ -1038,17 +1140,10 @@ impl AppleAuthClient {
         two_factor_code: Option<&str>,
     ) -> Result<Value, String> {
         let email_c = checked_cstring(email.trim(), "Apple Account email")?;
-        if password.as_bytes().contains(&0) {
-            return Err("Apple Account password contains a NUL character".to_string());
-        }
-        let mut password_bytes = Vec::with_capacity(password.len() + 1);
-        password_bytes.extend_from_slice(password.as_bytes());
-        password_bytes.push(0);
-        let mut code = two_factor_code
-            .map(|c| c.trim().as_bytes().to_vec())
-            .unwrap_or_default();
+        let (mut password_bytes, had_code) =
+            Self::build_store_login_password_bytes(password, two_factor_code)?;
         let mut ctx = TwoFactorContext {
-            code: if code.is_empty() { None } else { Some(code.clone()) },
+            code: None,
             requested: false,
         };
         let mut session: *mut c_void = ptr::null_mut();
@@ -1070,14 +1165,12 @@ impl AppleAuthClient {
         };
         // Best-effort scrub of password/code copies on every exit path.
         password_bytes.fill(0);
-        code.fill(0);
-        if let Some(slot) = ctx.code.as_mut() {
-            slot.fill(0);
-        }
-        let had_code = ctx.code.is_some();
         let requested_code = ctx.requested;
-        if status != 0 && requested_code && !had_code {
-            return Err("two_factor_required: Apple requested a verification code".to_string());
+        if status != 0 && requested_code {
+            if !had_code {
+                return Err("two_factor_required: Apple requested a verification code".to_string());
+            }
+            return Err("login_failed: Apple rejected the verification code".to_string());
         }
         if let Err(error) = check(status, "Apple Store login") {
             // A rejected password/code is a login failure, not a missing
@@ -1250,6 +1343,19 @@ impl AppleAuthClient {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<(Value, Vec<u8>), String> {
+        self.store_request_with_snapshot(url, method, headers, body, true)
+    }
+
+    /// Issue a signed Store/Play HTTPS request, optionally skipping the costly
+    /// full-state `snapshot()` serialization when the caller does not need it.
+    pub fn store_request_with_snapshot(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        capture_snapshot: bool,
+    ) -> Result<(Value, Vec<u8>), String> {
         let session_plist = self.session_data()?;
         if session_plist.is_empty() {
             return Err("login_required: no saved Apple Store session".to_string());
@@ -1304,7 +1410,11 @@ impl AppleAuthClient {
                     let _ = self.set_session_data(&updated);
                 }
             }
-            let snapshot = self.snapshot()?;
+            let snapshot = if capture_snapshot {
+                self.snapshot()?
+            } else {
+                Vec::new()
+            };
             Ok((value, snapshot))
         })();
         unsafe { aauth_store_session_free(session) };
@@ -1406,14 +1516,17 @@ impl AppleAuthClient {
         })
     }
 
-    /// Build a Store playback sync proof (sync type 302 dispatch / 308 lease).
-    /// Returns `(playback_guid, base64_proof)`.
-    pub fn playback_proof(&self, sync_type: u32) -> Result<(String, String), String> {
+    /// Build a Store playback sync proof using an already-derived identity to
+    /// avoid repeatedly serializing the full SDK state snapshot.
+    pub fn playback_proof_with_identity(
+        &self,
+        identity: &StorePlaybackIdentity,
+        sync_type: u32,
+    ) -> Result<(String, String), String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "system clock is before the Unix epoch".to_string())?
             .as_secs();
-        let identity = self.playback_identity()?;
         let proof = crate::store_playback_proof(
             identity.dsid,
             &identity.machine_id,
@@ -1423,9 +1536,16 @@ impl AppleAuthClient {
         )
         .map_err(str::to_string)?;
         Ok((
-            identity.guid,
+            identity.guid.clone(),
             base64::engine::general_purpose::STANDARD.encode(proof),
         ))
+    }
+
+    /// Build a Store playback sync proof (sync type 302 dispatch / 308 lease).
+    /// Returns `(playback_guid, base64_proof)`.
+    pub fn playback_proof(&self, sync_type: u32) -> Result<(String, String), String> {
+        let identity = self.playback_identity()?;
+        self.playback_proof_with_identity(&identity, sync_type)
     }
 }
 
@@ -1463,5 +1583,48 @@ mod tests {
             .expect("proof");
         assert_eq!(packet.len(), 708);
         assert_eq!(&packet[..4], &[4, 2, 0, 1]);
+    }
+
+    #[test]
+    fn store_login_appends_two_factor_code_directly_to_avoid_duplicate_prompt() {
+        let (bare, had_code) =
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", None).unwrap();
+        assert!(!had_code);
+        assert_eq!(bare, b"secret-pw\0");
+
+        let (blank, had_blank) =
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", Some("   ")).unwrap();
+        assert!(!had_blank);
+        assert_eq!(blank, b"secret-pw\0");
+
+        let (combined, had_combined) =
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", Some(" 123456 "))
+                .unwrap();
+        assert!(had_combined);
+        assert_eq!(combined, b"secret-pw123456\0");
+
+        assert!(AppleAuthClient::build_store_login_password_bytes("bad\0pw", None).is_err());
+        assert!(
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", Some("12\0345")).is_err()
+        );
+
+        // When callback receives no pre-supplied code, it cancels synchronously and marks requested=true.
+        let mut ctx = TwoFactorContext {
+            code: None,
+            requested: false,
+        };
+        let mut buf = [0i8; 16];
+        let mut written = 99usize;
+        let rc = unsafe {
+            two_factor_callback(
+                &mut ctx as *mut TwoFactorContext as *mut c_void,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert!(ctx.requested);
+        assert_eq!(written, 99);
     }
 }

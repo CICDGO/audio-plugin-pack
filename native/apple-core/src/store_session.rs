@@ -10,15 +10,113 @@
 //! This module is compiled only when the optional `apple-auth` feature is on.
 //! The pure-Rust media/AAC core remains available without that feature.
 
-use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use crate::apple_auth::{AppleAuthClient, TrustedPhoneInfo, TwoFactorChannel, TwoFactorDispatch};
-use crate::store_alac::resolve_store_alac;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::apple_auth::{
+    AppleAuthClient, StorePlaybackIdentity, TrustedPhoneInfo, TwoFactorChannel, TwoFactorDispatch,
+};
+use crate::store_alac::{CachedMasterData, StoreQuality, resolve_store_track};
 use crate::store_seal::{self, OpenedSealed, active_scheme};
 
 const PROBE_TRACK_ID: &str = "6771326787";
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_EMAIL_CHARS: usize = 320;
+const HOT_SESSION_TTL: Duration = Duration::from_secs(300);
+const MASTER_CACHE_TTL: Duration = Duration::from_secs(120);
+const MAX_MASTER_CACHE_ENTRIES: usize = 16;
+
+struct HotStoreSession {
+    fingerprint: [u8; 32],
+    sealed: String,
+    key: Option<String>,
+    snapshot_hash: [u8; 32],
+    client: AppleAuthClient,
+    identity: Option<StorePlaybackIdentity>,
+    storefront: String,
+    last_used: Instant,
+}
+
+struct CachedTrackMaster {
+    data: CachedMasterData,
+    cached_at: Instant,
+}
+
+fn hot_session_slot() -> &'static Mutex<Option<HotStoreSession>> {
+    static SLOT: OnceLock<Mutex<Option<HotStoreSession>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn master_cache_slot() -> &'static Mutex<HashMap<([u8; 32], String), CachedTrackMaster>> {
+    static SLOT: OnceLock<Mutex<HashMap<([u8; 32], String), CachedTrackMaster>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_fingerprint(sealed: &str, key: Option<&str>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"coda-store-hot-session-v1\0");
+    hasher.update(sealed.trim().as_bytes());
+    hasher.update([0u8]);
+    if let Some(k) = key.map(str::trim) {
+        hasher.update(k.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+fn bytes_sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+/// Clear all in-process Store caches (hot session + master playlists).
+/// Called on logout, fresh login completion, account switch, and session expiry.
+pub fn clear_runtime_caches() {
+    if let Ok(mut guard) = hot_session_slot().lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = master_cache_slot().lock() {
+        guard.clear();
+    }
+}
+
+fn get_cached_master(fp: [u8; 32], track_id: &str) -> Option<CachedMasterData> {
+    let mut guard = master_cache_slot().lock().ok()?;
+    let key = (fp, track_id.to_string());
+    if let Some(entry) = guard.get(&key) {
+        if entry.cached_at.elapsed() < MASTER_CACHE_TTL {
+            return Some(entry.data.clone());
+        }
+    }
+    guard.remove(&key);
+    None
+}
+
+fn put_cached_master(fp: [u8; 32], track_id: &str, data: CachedMasterData) {
+    if let Ok(mut guard) = master_cache_slot().lock() {
+        guard.retain(|_, v| v.cached_at.elapsed() < MASTER_CACHE_TTL);
+        if guard.len() >= MAX_MASTER_CACHE_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            (fp, track_id.to_string()),
+            CachedTrackMaster {
+                data,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+}
 
 /// Seal the current client snapshot with `key` (non-Windows) or DPAPI
 /// (Windows). On non-Windows a missing key creates a fresh AES-256-GCM key.
@@ -191,6 +289,7 @@ pub fn login(
     };
     match client.login(email, password, code) {
         Ok(_) => {
+            clear_runtime_caches();
             let (sealed_session, session_key) = match seal_with_key(&client, reuse_key.as_deref()) {
                 Ok(value) => value,
                 Err(_) => return fixed_error("decrypt_failed", "无法安全保存 Apple Store 登录态", false),
@@ -489,6 +588,37 @@ fn attach_pending(value: &mut Value, sealed: String, key: Option<String>) {
     }
 }
 
+fn build_two_factor_begin_reply(
+    client: &AppleAuthClient,
+    email: &str,
+    password: &str,
+    key: Option<&str>,
+) -> Value {
+    // Store `authenticateAccount` (-22947) already initiated the initial 2FA
+    // challenge for this login attempt. Do NOT immediately call GrandSlam
+    // `trigger_two_factor` here, otherwise Apple sends a duplicate 2FA push.
+    // Users who did not receive the trusted-device prompt or prefer SMS can
+    // explicitly trigger GrandSlam delivery via `store_login_send_code`.
+    let meta = PendingChallengeMeta {
+        active_channel: "trusted_device".to_string(),
+        ..Default::default()
+    };
+    let (pending, session_key) = match pending_from_client(client, email, password, &meta, key) {
+        Ok((pending, session_key)) if !pending.is_empty() => (pending, session_key),
+        Ok(_) => return fixed_error("decrypt_failed", "无法保存双重认证挑战", false),
+        Err(err) => return pending_error(&err),
+    };
+    let mut value = json!({
+        "ok": true,
+        "loggedIn": false,
+        "needsTwoFactor": true,
+        "message": "Apple 要求双重认证，请输入受信任设备上收到的 6 位验证码；如未收到设备推送，可重新发送或切换手机短信验证。",
+    });
+    attach_challenge_meta(&mut value, &meta, "pending", 0);
+    attach_pending(&mut value, pending, session_key);
+    value
+}
+
 /// First step of the platform-agnostic two-step Store login: submit email and
 /// password. Returns either a signed-in sealed session or a sealed pending
 /// challenge. The challenge encloses the temporary credentials so the second
@@ -507,6 +637,7 @@ pub fn login_begin(email: &str, password: &str, key: Option<&str>) -> Value {
     };
     match client.login(email, password, None) {
         Ok(_) => {
+            clear_runtime_caches();
             let (sealed_session, session_key) = match seal_with_key(&client, key) {
                 Ok(value) => value,
                 Err(_) => return fixed_error("decrypt_failed", "无法安全保存 Apple Store 登录态", false),
@@ -521,57 +652,7 @@ pub fn login_begin(email: &str, password: &str, key: Option<&str>) -> Value {
             value
         }
         Err(error) if error.starts_with("two_factor_required") => {
-            // The legacy Android Store endpoint (-22947) does not reliably push a
-            // 2FA notification to trusted devices and exposes no SMS channel.
-            // Immediately trigger Apple's official GrandSlam 2FA delivery here on
-            // a best-effort basis so trusted Apple devices receive the 6-digit popup
-            // (or SMS-only accounts automatically dispatch SMS).
-            let mut meta = PendingChallengeMeta {
-                active_channel: "trusted_device".to_string(),
-                ..Default::default()
-            };
-            let (delivery_state, cooldown_sec, message) =
-                match client.trigger_two_factor(email, password, TwoFactorChannel::Automatic, None) {
-                    Ok(dispatch) if dispatch.sent => {
-                        meta = meta_from_dispatch(&dispatch, &meta);
-                        if dispatch.channel == "sms" {
-                            let label = dispatch
-                                .selected_phone_display
-                                .as_deref()
-                                .unwrap_or("受信任手机号");
-                            (
-                                "sent",
-                                60,
-                                format!("已向 {label} 发送 6 位短信验证码，请输入验证码完成登录。"),
-                            )
-                        } else {
-                            (
-                                "sent",
-                                60,
-                                "已向受信任的 Apple 设备发送 6 位验证码；如未收到可重新发送或切换手机短信验证。".to_string(),
-                            )
-                        }
-                    }
-                    _ => (
-                        "manual",
-                        0,
-                        "Apple 要求双重认证，请输入 6 位验证码；如未收到设备推送，可重新发送或切换手机短信验证。".to_string(),
-                    ),
-                };
-            let (pending, session_key) = match pending_from_client(&client, email, password, &meta, key) {
-                Ok((pending, session_key)) if !pending.is_empty() => (pending, session_key),
-                Ok(_) => return fixed_error("decrypt_failed", "无法保存双重认证挑战", false),
-                Err(err) => return pending_error(&err),
-            };
-            let mut value = json!({
-                "ok": true,
-                "loggedIn": false,
-                "needsTwoFactor": true,
-                "message": message,
-            });
-            attach_challenge_meta(&mut value, &meta, delivery_state, cooldown_sec);
-            attach_pending(&mut value, pending, session_key);
-            value
+            build_two_factor_begin_reply(&client, email, password, key)
         }
         Err(error) => {
             let (code, message) = classify_native_error(&error);
@@ -768,6 +849,7 @@ pub fn login_verify(pending_session: &str, two_factor: &str, key: Option<&str>) 
     let result = client.login(&credentials.email, &credentials.password, Some(clean_code));
     match result {
         Ok(_) => {
+            clear_runtime_caches();
             let (sealed_session, session_key) = match seal_with_key(&client, reuse_key.as_deref()) {
                 Ok(value) => value,
                 Err(_) => return fixed_error("decrypt_failed", "无法安全保存 Apple Store 登录态", false),
@@ -825,42 +907,180 @@ pub fn login_verify(pending_session: &str, two_factor: &str, key: Option<&str>) 
     }
 }
 
-/// Resolve Store ALAC and write the verified plaintext M4A to `output_path`.
-/// The updated sealed session is included in a successful result so the host
-/// plugin can refresh its declared `coda.secrets` slot.
+/// Resolve Store audio (`hires`, `lossless`/`alac`, or `aac-256`) and write
+/// the verified plaintext M4A to `output_path`. Reuses an in-process hot
+/// `AppleAuthClient`, derived playback identity, and short-TTL track master
+/// playlist cache while clearing all caches immediately on logout or auth error.
+pub fn resolve_audio(
+    sealed: &str,
+    key: Option<&str>,
+    track_id: &str,
+    quality: StoreQuality,
+    output_path: &str,
+) -> Result<Value, (&'static str, &'static str)> {
+    let trimmed_sealed = sealed.trim();
+    let fp = session_fingerprint(trimmed_sealed, key);
+
+    let mut guard = hot_session_slot()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let session_hit = guard
+        .as_ref()
+        .is_some_and(|s| s.fingerprint == fp && s.last_used.elapsed() < HOT_SESSION_TTL);
+    if !session_hit {
+        if guard.as_ref().is_some_and(|s| s.fingerprint != fp) {
+            // Different sealed envelope indicates a fresh login or account switch.
+            if let Ok(mut masters) = master_cache_slot().lock() {
+                masters.clear();
+            }
+        }
+        *guard = None;
+        let opened = store_seal::open_sealed(trimmed_sealed, key).map_err(|_| {
+            ("login_required", "保存的 Apple Store 登录态已失效，请重新登录")
+        })?;
+        let snap_hash = opened
+            .client
+            .snapshot()
+            .map(|mut s| {
+                let h = bytes_sha256(&s);
+                s.fill(0);
+                h
+            })
+            .unwrap_or([0u8; 32]);
+        let identity = opened.client.playback_identity().ok();
+        let storefront = storefront_of(&opened.client);
+        *guard = Some(HotStoreSession {
+            fingerprint: fp,
+            sealed: trimmed_sealed.to_string(),
+            key: opened.key,
+            snapshot_hash: snap_hash,
+            client: opened.client,
+            identity,
+            storefront,
+            last_used: Instant::now(),
+        });
+    }
+
+    let hot = guard.as_mut().expect("hot session initialized");
+    hot.last_used = Instant::now();
+    if hot.identity.is_none() {
+        hot.identity = hot.client.playback_identity().ok();
+    }
+    let cached_master = get_cached_master(fp, track_id);
+    let master_hit = cached_master.is_some();
+
+    let resolved = resolve_store_track(
+        &hot.client,
+        track_id,
+        quality,
+        output_path,
+        hot.identity.as_ref(),
+        cached_master.as_ref(),
+    );
+
+    let result = match resolved {
+        Ok(res) => res,
+        Err(error) => {
+            let (code, message) = classify_native_error(&error);
+            if code == "login_required" || code == "login_failed" {
+                *guard = None;
+                if let Ok(mut masters) = master_cache_slot().lock() {
+                    masters.clear();
+                }
+            }
+            return Err((code, message));
+        }
+    };
+
+    // Only re-seal the SDK state when the underlying snapshot bytes actually
+    // changed (e.g. rotated cookies), avoiding unnecessary DPAPI/AES encryption
+    // and host disk writes on every playback.
+    let mut session_changed = false;
+    let new_snap = hot.client.snapshot().ok();
+    let (sealed_out, key_out) = if let Some(mut snap_bytes) = new_snap {
+        let new_hash = bytes_sha256(&snap_bytes);
+        if new_hash == hot.snapshot_hash {
+            snap_bytes.fill(0);
+            (hot.sealed.clone(), hot.key.clone())
+        } else {
+            let sealed_res = store_seal::seal_raw(&snap_bytes, hot.key.as_deref());
+            snap_bytes.fill(0);
+            match sealed_res {
+                Ok((new_sealed, new_key)) => {
+                    session_changed = true;
+                    let new_fp = session_fingerprint(&new_sealed, new_key.as_deref());
+                    let old_fp = hot.fingerprint;
+                    hot.fingerprint = new_fp;
+                    hot.sealed = new_sealed.clone();
+                    hot.key = new_key.clone();
+                    hot.snapshot_hash = new_hash;
+                    if new_fp != old_fp {
+                        if let Ok(mut masters) = master_cache_slot().lock() {
+                            let moved: Vec<_> = masters
+                                .drain()
+                                .filter_map(|((k_fp, tid), v)| {
+                                    (k_fp == old_fp).then_some(((new_fp, tid), v))
+                                })
+                                .collect();
+                            for (k, v) in moved {
+                                masters.insert(k, v);
+                            }
+                        }
+                    }
+                    (new_sealed, new_key)
+                }
+                Err(_) => return Err(("decrypt_failed", "Apple Store 登录态刷新失败")),
+            }
+        }
+    } else {
+        (hot.sealed.clone(), hot.key.clone())
+    };
+
+    let active_fp = hot.fingerprint;
+    let storefront = hot.storefront.clone();
+    drop(guard);
+
+    put_cached_master(active_fp, track_id, result.master_data.clone());
+
+    let mut value = json!({
+        "ok": true,
+        "relativePath": std::path::Path::new(output_path).file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        "mimeType": "audio/mp4",
+        "ext": "m4a",
+        "quality": result.quality,
+        "actualQuality": result.actual_quality,
+        "codec": result.codec,
+        "sampleRate": result.sample_rate,
+        "bitDepth": result.bit_depth,
+        "availableQualities": result.summary.available_qualities(),
+        "hiresSampleRate": result.summary.hires_sample_rate,
+        "hiresBitDepth": result.summary.hires_bit_depth,
+        "losslessSampleRate": result.summary.lossless_sample_rate,
+        "losslessBitDepth": result.summary.lossless_bit_depth,
+        "bytes": result.bytes,
+        "title": result.title,
+        "artist": result.artist,
+        "album": result.album,
+        "storefront": storefront,
+        "sessionChanged": session_changed,
+        "cacheHit": {
+            "session": session_hit,
+            "master": master_hit,
+        },
+        "decryption": "fairplay-local-rust",
+    });
+    attach_session(&mut value, sealed_out, key_out);
+    Ok(value)
+}
+
+/// Backward-compatible entry point for standard ALAC resolves.
 pub fn resolve_alac(
     sealed: &str,
     key: Option<&str>,
     track_id: &str,
     output_path: &str,
 ) -> Result<Value, (&'static str, &'static str)> {
-    let opened = store_seal::open_sealed(sealed, key).map_err(|_| {
-        ("login_required", "保存的 Apple Store 登录态已失效，请重新登录")
-    })?;
-    let reuse_key = opened.key.clone();
-    let client = opened.client;
-    let result = resolve_store_alac(&client, track_id, output_path).map_err(|error| {
-        let (code, message) = classify_native_error(&error);
-        (code, message)
-    })?;
-    let (sealed_session, updated_key) = seal_with_key(&client, reuse_key.as_deref()).map_err(|_| {
-        ("decrypt_failed", "Apple Store 登录态刷新失败")
-    })?;
-    let mut value = json!({
-        "ok": true,
-        "relativePath": std::path::Path::new(output_path).file_name().and_then(|s| s.to_str()).unwrap_or(""),
-        "mimeType": "audio/mp4",
-        "ext": "m4a",
-        "quality": "alac",
-        "codec": "alac",
-        "bytes": result.bytes,
-        "title": result.title,
-        "artist": result.artist,
-        "album": result.album,
-        "decryption": "fairplay-local-rust",
-    });
-    attach_session(&mut value, sealed_session, updated_key);
-    Ok(value)
+    resolve_audio(sealed, key, track_id, StoreQuality::Lossless, output_path)
 }
 
 pub fn seal_existing_snapshot(raw_snapshot: &[u8], key: Option<&str>) -> Result<(String, Option<String>), String> {
@@ -1550,5 +1770,54 @@ mod tests {
             let altered = format!("{prefix}{}", base64::engine::general_purpose::STANDARD.encode(raw));
             assert!(open_pending(&altered, Some(key_str)).is_err());
         }
+    }
+
+    #[test]
+    fn login_begin_two_factor_reply_does_not_trigger_extra_delivery_and_exposes_channels() {
+        let client = AppleAuthClient::open(None).expect("SDK in-memory client");
+        let reply = build_two_factor_begin_reply(&client, "user@example.test", "secret-pw-999", None);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["loggedIn"], false);
+        assert_eq!(reply["needsTwoFactor"], true);
+        assert_eq!(reply["activeChannel"], "trusted_device");
+        assert_eq!(reply["deliveryState"], "pending");
+        assert_eq!(reply["resendCooldownSec"], 0);
+        assert!(!reply.to_string().contains("secret-pw-999"));
+        let channels = reply["verificationChannels"].as_array().unwrap();
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0]["id"], "trusted_device");
+        assert_eq!(channels[0]["canSend"], true);
+        assert_eq!(channels[1]["id"], "sms");
+        assert_eq!(channels[1]["canSend"], true);
+        let pending = reply["pendingSession"].as_str().unwrap();
+        assert!(pending.starts_with(store_seal::active_prefix()));
+        let key = reply["sessionKey"].as_str();
+        let (opened, _) = open_pending(pending, key).expect("pending envelope roundtrips");
+        assert_eq!(opened.email, "user@example.test");
+        assert_eq!(opened.password, "secret-pw-999");
+        assert_eq!(opened.active_channel, "trusted_device");
+    }
+
+    #[test]
+    fn runtime_caches_isolate_by_session_fingerprint_and_clear_on_logout() {
+        clear_runtime_caches();
+        let fp_a = session_fingerprint("coda-dpapi-v1:session-a", None);
+        let fp_b = session_fingerprint("coda-dpapi-v1:session-b", None);
+        assert_ne!(fp_a, fp_b);
+        put_cached_master(
+            fp_a,
+            "6771326787",
+            CachedMasterData {
+                master_url: "https://example.cdn/master.m3u8".to_string(),
+                master_text: "#EXTM3U\n".to_string(),
+                title: "Demo".to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+            },
+        );
+        assert!(get_cached_master(fp_a, "6771326787").is_some());
+        assert!(get_cached_master(fp_b, "6771326787").is_none(), "different session must not read cached master");
+        clear_runtime_caches();
+        assert!(get_cached_master(fp_a, "6771326787").is_none(), "logout/clear must evict cached master");
     }
 }

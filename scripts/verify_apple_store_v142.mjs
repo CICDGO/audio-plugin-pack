@@ -81,10 +81,10 @@ function createPlatform(platform) {
       state.lastPayloads[op] = JSON.parse(JSON.stringify(req || {}));
       if (op === 'info') {
         // Both the coda.native.info()/invoke wrapper and raw plugin_call shapes.
-        const ops = ['info', 'resolve_web_aac', 'store_session_status', 'store_login_begin', 'store_login_verify', 'store_resolve_alac', 'store_logout'];
+        const ops = ['info', 'resolve_web_aac', 'store_session_status', 'store_login_begin', 'store_login_verify', 'store_resolve_alac', 'store_resolve_audio', 'store_logout'];
         if (state.supportsSendCode) ops.push('store_login_send_code');
         return { ok: true, name: 'itunes-core', abiVersion: 1,
-          qualities: ['aac-256', 'alac'], alacPaused: false,
+          qualities: ['hires', 'lossless', 'alac', 'aac-256'], alacPaused: false,
           storePersistence: scheme, storeSealSchemes: [scheme],
           storeInteractiveLogin: !isAes, storeTwoStepLogin: true,
           storeTwoFactorChannels: state.supportsSendCode ? ['trusted_device', 'sms'] : [],
@@ -193,9 +193,42 @@ function createPlatform(platform) {
         assert.equal(opts.mimeType, 'audio/mp4');
         assert.equal(opts.ext, 'm4a');
         assert.ok(opts.timeoutMs >= 60000);
-        return { url: 'coda-blob://alac-fixture-handle', mimeType: 'audio/mp4', size: 68724270,
-          result: { ok: true, quality: 'alac', codec: 'alac', mimeType: 'audio/mp4', bytes: 68724270, title: '太阳之子', artist: '周杰伦', album: '最伟大的作品', decryption: 'fairplay-local-rust',
-            relativePath: 'alac-6771326787-fixture.m4a', sealedSession: seal('s'), ...(isAes ? { sessionKey: req.sessionKey } : {}) } };
+        const targetQ = String(req.quality || 'lossless');
+        if (targetQ === 'hires' && state.trackHasHires === false) {
+          return { result: { ok: false, code: 'quality_unsupported', message: '该曲目没有可用的高解析度无损变体' } };
+        }
+        const avail = state.trackHasHires === false ? ['lossless', 'aac-256'] : ['hires', 'lossless', 'aac-256'];
+        const isAac = targetQ === 'aac-256';
+        const isHires = targetQ === 'hires';
+        const nextSealed = state.keepSealedStable ? req.sealedSession : seal('s');
+        return {
+          url: isAac ? 'coda-blob://aac256-fixture-handle' : (isHires ? 'coda-blob://hires-fixture-handle' : 'coda-blob://alac-fixture-handle'),
+          mimeType: 'audio/mp4',
+          size: isAac ? 8200000 : (isHires ? 98000000 : 32000000),
+          result: {
+            ok: true,
+            quality: isAac ? 'aac-256' : (isHires ? 'hires' : 'lossless'),
+            actualQuality: isAac ? 'aac-256' : (isHires ? 'alac-hires' : 'alac'),
+            codec: isAac ? 'aac' : 'alac',
+            sampleRate: isAac ? 44100 : (isHires ? 96000 : 48000),
+            bitDepth: isAac ? 16 : 24,
+            availableQualities: avail,
+            hiresSampleRate: state.trackHasHires === false ? 0 : 96000,
+            hiresBitDepth: state.trackHasHires === false ? 0 : 24,
+            losslessSampleRate: 48000,
+            losslessBitDepth: 24,
+            mimeType: 'audio/mp4',
+            bytes: isAac ? 8200000 : (isHires ? 98000000 : 32000000),
+            title: '太阳之子',
+            artist: '周杰伦',
+            album: '最伟大的作品',
+            decryption: 'fairplay-local-rust',
+            sessionChanged: !state.keepSealedStable,
+            relativePath: (isAac ? 'aac' : (isHires ? 'hires' : 'alac')) + '-6771326787-fixture.m4a',
+            sealedSession: nextSealed,
+            ...(isAes ? { sessionKey: req.sessionKey } : {}),
+          },
+        };
       },
     };
   }
@@ -237,29 +270,38 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function testManifest() {
   const m = JSON.parse(jsonSource);
-  assert.equal(m.version, '1.4.5');
+  assert.equal(m.version, '1.4.6');
   assert.equal(Array.isArray(m.secrets), true);
   assert.deepEqual(Array.from(m.secrets), [SESSION_SLOT, KEY_SLOT]);
   assert.ok(m.permissions.includes('native') && m.permissions.includes('native-addon') && m.permissions.includes('secrets'));
   assert.equal(m.sources[0].profile.defaultQuality, 'lossless');
   assert.equal(m.sources[0].profile.supportsQualitySwitch, true);
-  assert.deepEqual(Array.from(m.sources[0].profile.qualities, (q) => q.id), ['lossless', 'higher']);
-  assert.equal(m.sources[0].profile.qualities[0].label, '无损');
-  assert.equal(m.sources[0].profile.qualities[0].available, true);
-  assert.equal(m.sources[0].profile.qualities[0].selectable, true);
-  assert.equal(m.sources[0].profile.qualities[1].label, '试听');
+  assert.deepEqual(Array.from(m.sources[0].profile.qualities, (q) => q.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(m.sources[0].profile.qualities[0].label, '高解析度无损');
+  assert.equal(m.sources[0].profile.qualities[1].label, '无损');
+  assert.equal(m.sources[0].profile.qualities[1].available, true);
+  assert.equal(m.sources[0].profile.qualities[1].selectable, true);
+  assert.equal(m.sources[0].profile.qualities[2].label, '高质量');
+  assert.equal(m.sources[0].profile.qualities[2].badge, 'AAC 256');
+  assert.equal(m.sources[0].profile.qualities[3].label, '试听');
   assert.doesNotMatch(JSON.stringify(m), /Apple 端当前阻断|暂不可用|Store/);
 }
 
 async function testWindowsAndAes(platform) {
   const p = createPlatform(platform);
   const secrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
-  // 1. Fresh activation: no saved unified session → unified tier labeled 高质量 (not 无损), explicit alac is login_required.
+  // 1. Fresh activation: no saved Store session -> hires/lossless locked, aac-256 (高质量) & higher (试听) available; explicit alac is login_required.
   let rt = boot(secrets, p.nativeHost);
   let q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['lossless', 'higher']);
-  assert.equal(q.qualities[0].label, '高质量');
-  assert.equal(q.qualities[1].label, '试听');
+  assert.equal(q.defaultQuality, 'aac-256');
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(q.qualities[0].label, '高解析度无损');
+  assert.equal(q.qualities[0].available, false);
+  assert.equal(q.qualities[1].label, '无损');
+  assert.equal(q.qualities[1].available, false);
+  assert.equal(q.qualities[2].label, '高质量');
+  assert.equal(q.qualities[2].available, true);
+  assert.equal(q.qualities[3].label, '试听');
   let alac = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
   assert.equal(alac.unavailable, true);
   assert.equal(alac.reason, 'login_required');
@@ -294,14 +336,32 @@ async function testWindowsAndAes(platform) {
   }
   assert.equal(rt.storage.size, 0, 'no Store secret/password leaked into ordinary storage');
 
-  // 3. Same activation: unified tier upgrades to 无损 (ALAC); both unified 'lossless' and legacy 'alac' resolve via invokeToBlob.
+  // 3. Same activation: all 4 official tiers available; hires / lossless / aac-256 resolve truthfully via invokeToBlob with zero redundant status probes.
   const beforeStatus = p.log.status;
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
   assert.equal(q.defaultQuality, 'lossless');
-  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['lossless', 'higher']);
-  assert.equal(q.qualities[0].label, '无损');
-  assert.equal(q.qualities[0].badge, 'ALAC');
-  assert.ok(p.log.status >= beforeStatus);
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(q.qualities[0].label, '高解析度无损');
+  assert.equal(q.qualities[0].available, true);
+  assert.equal(q.qualities[1].label, '无损');
+  assert.equal(q.qualities[1].badge, 'ALAC');
+  assert.equal(q.qualities[1].available, true);
+  assert.equal(q.qualities[2].label, '高质量');
+  assert.equal(q.qualities[2].badge, 'AAC 256');
+  assert.equal(q.qualities[2].available, true);
+  assert.equal(q.qualities[3].label, '试听');
+  assert.equal(p.log.status, beforeStatus, 'fresh login skips redundant store_session_status probe');
+
+  const hiresAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'hires');
+  assert.equal(hiresAudio.unavailable, undefined, JSON.stringify(hiresAudio));
+  assert.equal(hiresAudio.quality, 'hires');
+  assert.equal(hiresAudio.actualQuality, 'alac-hires');
+  assert.equal(hiresAudio.codec, 'alac');
+  assert.equal(hiresAudio.sampleRate, 96000);
+  assert.equal(hiresAudio.isTrial, false);
+  assert.equal(hiresAudio.url, 'coda-blob://hires-fixture-handle');
+  assert.equal(p.state.lastResolve.quality, 'hires');
+
   const unifiedAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
   assert.equal(unifiedAudio.unavailable, undefined, JSON.stringify(unifiedAudio));
   assert.equal(unifiedAudio.quality, 'lossless');
@@ -309,20 +369,60 @@ async function testWindowsAndAes(platform) {
   assert.equal(unifiedAudio.codec, 'alac');
   assert.equal(unifiedAudio.isTrial, false);
   assert.equal(unifiedAudio.url, 'coda-blob://alac-fixture-handle');
+  assert.equal(p.state.lastResolve.quality, 'lossless');
+
+  // Selecting 高质量 (aac-256) with Store session resolves genuine AAC 256 directly without browser media-user-token!
+  const storeAacAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'aac-256');
+  assert.equal(storeAacAudio.unavailable, undefined, JSON.stringify(storeAacAudio));
+  assert.equal(storeAacAudio.quality, 'aac-256');
+  assert.equal(storeAacAudio.actualQuality, 'aac-256');
+  assert.equal(storeAacAudio.codec, 'aac');
+  assert.equal(storeAacAudio.isTrial, false);
+  assert.equal(storeAacAudio.url, 'coda-blob://aac256-fixture-handle');
+  assert.equal(p.state.lastResolve.quality, 'aac-256');
+
   const audio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'alac');
   assert.equal(audio.unavailable, undefined, JSON.stringify(audio));
   assert.equal(audio.quality, 'alac');
   assert.equal(audio.isTrial, false);
   assert.equal(audio.mimeType, 'audio/mp4');
   assert.equal(audio.url, 'coda-blob://alac-fixture-handle');
-  // Legacy client quality IDs (hq / standard) explicitly map to unified full-track instead of falling into preview.
+
+  // Legacy client quality IDs (hq / standard) map to 高质量 (aac-256) instead of falling into preview or mislabeling lossless.
   for (const legacyQ of ['hq', 'standard']) {
     const legacyRes = await rt.caps['playback.audio@1'].getAudioSource(SONG, legacyQ);
     assert.equal(legacyRes.unavailable, undefined, JSON.stringify(legacyRes));
-    assert.equal(legacyRes.quality, 'lossless');
-    assert.equal(legacyRes.actualQuality, 'alac');
+    assert.equal(legacyRes.quality, 'aac-256');
+    assert.equal(legacyRes.actualQuality, 'aac-256');
+    assert.equal(legacyRes.codec, 'aac');
     assert.equal(legacyRes.isTrial, false);
   }
+  assert.equal(p.log.status, beforeStatus, 'direct playback resolves never run pre-playback status probe');
+
+  // Track without Hi-Res variant: hires returns quality_unsupported (never mislabels 48kHz as hires), and cached track metadata marks hires unavailable in quality picker.
+  p.state.trackHasHires = false;
+  const noHiresRes = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'hires');
+  assert.equal(noHiresRes.unavailable, true);
+  assert.equal(noHiresRes.reason, 'quality_unsupported');
+  // Unchanged sealedSession skips redundant coda.secrets.set disk writes.
+  p.state.keepSealedStable = true;
+  let secretWrites = 0;
+  const origSet = secrets.api.set;
+  secrets.api.set = (k, v) => { secretWrites += 1; return origSet(k, v); };
+  await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  await rt.caps['playback.audio@1'].getAudioSource(SONG, 'aac-256');
+  assert.equal(secretWrites, 0, 'unchanged sealedSession skips redundant secret disk writes');
+  secrets.api.set = origSet;
+  p.state.keepSealedStable = false;
+  const qNoHires = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
+  assert.equal(qNoHires.qualities[0].id, 'hires');
+  assert.equal(qNoHires.qualities[0].available, false);
+  assert.match(qNoHires.qualities[0].reason, /高解析度/);
+  assert.equal(qNoHires.qualities[1].id, 'lossless');
+  assert.equal(qNoHires.qualities[1].available, true);
+  assert.match(qNoHires.qualities[1].detail, /24-bit \/ 48 kHz/);
+  p.state.trackHasHires = true;
+
   const previewSong = { id: '6771326787', data: { appleCatalogId: '6771326787', previewUrl: 'https://audio-ssl.itunes.apple.com/preview-test.m4a' } };
   const previewRes = await rt.caps['playback.audio@1'].getAudioSource(previewSong, 'preview');
   assert.equal(previewRes.unavailable, undefined, JSON.stringify(previewRes));
@@ -339,8 +439,17 @@ async function testWindowsAndAes(platform) {
   // 4. Simulated plugin/client restart: fresh VM, fresh native module (no shared JS memory), same coda.secrets.
   const statusBeforeRestart = p.log.status;
   rt = boot(secrets, p.nativeHost);
+  // Direct playback after restart goes straight to invokeToBlob without pre-playback probe!
+  const fastRestartAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(fastRestartAudio.quality, 'lossless');
+  assert.equal(fastRestartAudio.actualQuality, 'alac');
+  assert.equal(fastRestartAudio.isTrial, false);
+  assert.equal(p.log.begin, 1, 'no second login required after restart');
+  // Separate restart checking getTrackQualities still probes online before advertising 无损.
+  rt = boot(secrets, p.nativeHost);
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.qualities[0].label, '无损', 'auto-restored after restart without login');
+  assert.equal(q.qualities[1].label, '无损', 'auto-restored after restart without login');
+  assert.equal(q.qualities[1].available, true);
   assert.ok(p.log.status > statusBeforeRestart, 'restart restore runs an authenticated probe before advertising 无损');
   assert.equal(p.log.begin, 1, 'restart never calls login_begin again');
   const restoredAudio = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
@@ -355,18 +464,21 @@ async function testWindowsAndAes(platform) {
   assert.equal(restored.ok, true);
   assert.equal(restored.loggedIn, true);
 
-  // 6. Token expiry: native returns login_required → plugin clears BOTH secret slots and downgrades label to 高质量.
+  // 6. Token expiry: native returns login_required → plugin clears BOTH secret slots and locks hires/lossless.
   p.state.mode = 'login_required';
   rt = boot(secrets, p.nativeHost); // restart state check cache
   const profBefore = await rt.caps['auth@1'].getProfile({ cookie: 'apple-store-session:v1' });
-  // getProfile only unseals locally; expiry is proven via probe path below.
+  void profBefore;
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.qualities[0].label, '高质量', 'expired session not advertised as 无损');
+  assert.equal(q.qualities[0].available, false, 'expired session locks hires');
+  assert.equal(q.qualities[1].available, false, 'expired session locks lossless');
+  assert.equal(q.qualities[2].label, '高质量');
+  assert.equal(q.defaultQuality, 'aac-256');
   assert.equal(secrets.map.has(SESSION_SLOT), false, 'expired sealed session cleared');
   assert.equal(secrets.map.has(KEY_SLOT), false, 'expired AES key cleared together');
   assert.equal(await rt.caps['auth@1'].validate({ cookie: 'apple-store-session:v1' }), false);
 
-  // 7. Network outage during probe: keep ciphertext+key for later retry, do NOT claim 无损.
+  // 7. Network outage during probe: keep ciphertext+key for later retry, do NOT claim 无损 available.
   p.state.mode = 'normal';
   await rt.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
   const savedS = secrets.map.get(SESSION_SLOT);
@@ -374,16 +486,15 @@ async function testWindowsAndAes(platform) {
   p.state.mode = 'network_error';
   rt = boot(secrets, p.nativeHost);
   q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.qualities[0].label, '高质量', 'offline probe must not advertise 无损');
-  // The native status call may return a refreshed sealed snapshot; plugin must
-  // persist a valid ciphertext for this platform while keeping AES key unchanged.
+  assert.equal(q.qualities[1].available, false, 'offline probe must not advertise 无损 available');
+  assert.equal(q.defaultQuality, 'aac-256');
   const afterSealed = secrets.map.get(SESSION_SLOT);
   assert.ok(typeof afterSealed === 'string' && afterSealed.startsWith(p.prefix), 'sealed session survives inconclusive network error');
   assert.equal(afterSealed.includes(SECRET_PW), false);
   if (p.isAes) assert.equal(secrets.map.get(KEY_SLOT), savedK, 'AES key survives inconclusive network error');
   assert.ok(savedS.startsWith(p.prefix));
 
-  // 8. Logout clears both slots.
+  // 8. Logout clears both slots and cached track metadata.
   p.state.mode = 'normal';
   rt = boot(secrets, p.nativeHost);
   await rt.caps['playback.audio@1'].getTrackQualities(SONG);
@@ -521,7 +632,8 @@ async function testWindowsInteractive() {
   p.state.mode = 'normal';
   const rtAfter = boot(secrets, p.nativeHost);
   const qAfter = await rtAfter.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(qAfter.qualities[0].label, '无损');
+  assert.equal(qAfter.qualities[1].label, '无损');
+  assert.equal(qAfter.qualities[1].available, true);
 
   // Headless mode on same Windows package: interactive:false never opens dialog and returns a challenge token.
   p.state.mode = 'twofa';
@@ -616,20 +728,30 @@ async function testAacLegacyAndTtmlCredits() {
   const restoredLegacy = rt.caps['auth@1'].restoreSession({ cookie: 'media-user-token=' + 't'.repeat(40) });
   assert.equal(restoredLegacy, undefined, 'legacy restore saves synchronously and returns undefined, no extra request');
   const q = await rt.caps['playback.audio@1'].getTrackQualities(SONG);
-  assert.equal(q.defaultQuality, 'lossless');
-  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['lossless', 'higher']);
-  assert.equal(q.qualities[0].label, '高质量');
-  assert.equal(q.qualities[0].needsRelogin, true);
-  assert.match(q.qualities[0].detail, /请重新登录以解锁无损音质/);
-  const unifiedAac = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
-  assert.equal(unifiedAac.quality, 'lossless');
-  assert.equal(unifiedAac.actualQuality, 'aac-256');
-  assert.equal(unifiedAac.needsRelogin, true);
-  assert.equal(unifiedAac.reloginMessage, '请重新登录以解锁无损音质');
-  assert.equal(unifiedAac.isTrial, false);
+  assert.equal(q.defaultQuality, 'aac-256');
+  assert.deepEqual(Array.from(q.qualities, (x) => x.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(q.qualities[0].available, false);
+  assert.equal(q.qualities[1].available, false);
+  assert.equal(q.qualities[1].needsRelogin, true);
+  assert.equal(q.qualities[2].label, '高质量');
+  assert.equal(q.qualities[2].available, true);
+  assert.equal(q.qualities[2].needsRelogin, true);
+  assert.match(q.qualities[2].detail, /请重新登录以解锁无损音质/);
+  // Explicit lossless without Store session must never mislabel AAC as lossless; returns quality_unsupported so host auto-downgrades cleanly to aac-256.
+  const losslessWithoutStore = await rt.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(losslessWithoutStore.unavailable, true);
+  assert.equal(losslessWithoutStore.reason, 'quality_unsupported');
+  // On a modern host with invokeToBlob + legacy media-user-token only, lossless surfaces needsRelogin=true.
+  const pModernLegacy = createPlatform('windows');
+  const rtModernLegacy = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), pModernLegacy.nativeHost);
+  rtModernLegacy.caps['auth@1'].restoreSession({ cookie: 'media-user-token=' + 't'.repeat(40) });
+  const modernLossless = await rtModernLegacy.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(modernLossless.unavailable, true);
+  assert.equal(modernLossless.reason, 'quality_unsupported');
+  assert.equal(modernLossless.needsRelogin, true);
   for (const legacyQ of ['hq', 'standard']) {
     const legacyAac = await rt.caps['playback.audio@1'].getAudioSource(SONG, legacyQ);
-    assert.equal(legacyAac.quality, 'lossless');
+    assert.equal(legacyAac.quality, 'aac-256');
     assert.equal(legacyAac.actualQuality, 'aac-256');
     assert.equal(legacyAac.needsRelogin, true);
     assert.equal(legacyAac.isTrial, false);
@@ -645,18 +767,165 @@ async function testAacLegacyAndTtmlCredits() {
   assert.equal(lyr.main.format, 'ttml');
   assert.match(lyr.main.text, /你住的巷子里/);
   assert.equal(lyr.lrc, "[00:00.00]词曲：周杰伦 / 方文山 / O'Brien ’ &#39;");
+  assert.match(
+    lyr.main.text,
+    /<p begin="00:00\.000" end="00:00\.001">词曲：周杰伦 \/ 方文山 \/ O'Brien ’ &amp;#39;<\/p><p begin="00:05\.00"/,
+    'TTML body also gets XML-escaped credit intro line for cross-platform clients',
+  );
 
   const t0 = Date.now();
   const bigLyr = await rt.caps['lyrics@1'].getLyrics({ id: '1721454799' });
   assert.ok(Date.now() - t0 < 500, 'bounded TTML credit scan completes quickly');
   assert.equal(bigLyr.lrc, '[00:00.00]词曲：FrontWriter');
 
-  // Unified 'lossless' falls back smoothly to AAC 256K if ALAC returns unavailable while media-user-token is present,
-  // and still surfaces needsRelogin + reloginMessage so the client can prompt relogin for lossless.
+  // Namespaced <itunes:songwriter>, Apple Music /credits (CN & HK fallback & US), composerName fallback,
+  // existing-credit dedup, and graceful no-credits passthrough — preserving verbatim <span> and x-bg backing vocals.
+  const fakeDevTok = 'eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIs.' + 'x'.repeat(40) + '.' + 'y'.repeat(40);
+  const rtCredits = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), null, {
+    net: {
+      fetch: async (url) => {
+        if (url.startsWith('https://music.apple.com/cn/')) {
+          return { ok: true, status: 200, text: async () => '<script src="assets/index~credits.js"></script>', json: async () => ({}) };
+        }
+        if (url === 'https://music.apple.com/assets/index~credits.js') {
+          return { ok: true, status: 200, text: async () => 'const k="' + fakeDevTok + '";', json: async () => ({}) };
+        }
+        // 1) AMLL TTML without <songwriter> + CN 404 -> HK /credits 200 (like 《周杰伦 - 爱在西元前》 1721454235)
+        if (url.includes('/am-lyrics/1721454235.ttml')) {
+          const ttml = '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><head><metadata><amll:meta key="musicName" value="爱在西元前"/></metadata></head><body><div begin="31.360"><p begin="31.360" end="34.866" ttm:agent="v1"><span begin="31.360" end="31.698">古</span><span begin="31.698" end="31.931">巴</span><span ttm:role="x-bg"><span begin="33.000" end="34.000">(和声)</span></span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        if (url.includes('/v1/catalog/cn/songs/1721454235/credits')) {
+          return { ok: false, status: 404, text: async () => '{}', json: async () => ({}) };
+        }
+        if (url.includes('/v1/catalog/hk/songs/1721454235/credits')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => '{}',
+            json: async () => ({
+              data: [
+                {
+                  attributes: { kind: 'performer', title: '演出藝人' },
+                  relationships: { 'credit-artists': { data: [{ attributes: { name: '周杰倫', roleNames: ['主唱', '鋼琴'] } }] } },
+                },
+                {
+                  attributes: { kind: 'composer-and-lyrics', title: '作曲與填詞' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [
+                        { attributes: { name: '周杰倫', roleNames: ['作曲'] } },
+                        { attributes: { name: '方文山', roleNames: ['填詞'] } },
+                        { attributes: { name: '林邁可', roleNames: ['編曲'] } },
+                      ],
+                    },
+                  },
+                },
+                {
+                  attributes: { kind: 'production-and-engineering', title: '製作與工程' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [{ attributes: { name: '周杰倫', roleNames: ['監製'] } }],
+                    },
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        // 2) Official/namespaced <itunes:songwriters><itunes:songwriter> when /credits is 404
+        if (url.includes('/am-lyrics/2000001.ttml')) {
+          const ttml = '<tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><head><metadata><itunes:songwriters><itunes:songwriter>周杰伦</itunes:songwriter><itunes:songwriter>方文山</itunes:songwriter></itunes:songwriters></metadata></head><body><div><p begin="10.0s" end="14.0s"><span begin="10.0s" end="11.0s">青</span><span begin="11.0s" end="14.0s">花</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        // 3) TTML already has intro credit <p> -> must not inject duplicate credit <p>
+        if (url.includes('/am-lyrics/2000002.ttml')) {
+          const ttml = '<tt><head><metadata><itunes:songwriter>方文山</itunes:songwriter></metadata></head><body><div><p begin="0.0s" end="2.0s">作词：方文山</p><p begin="10.0s" end="14.0s"><span begin="10.0s" end="11.0s">词</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        // 4) Track with no credits anywhere -> graceful passthrough
+        if (url.includes('/am-lyrics/2000003.ttml')) {
+          const ttml = '<tt><body><div><p begin="5.0s" end="8.0s"><span begin="5.0s" end="6.0s">纯</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        // 5) Track with Songwriter + Producer (English/CN roles)
+        if (url.includes('/am-lyrics/1122782283.ttml')) {
+          const ttml = '<tt><body><div><p begin="20.0s" end="24.0s"><span begin="20.0s" end="21.0s">Look</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        if (url.includes('/v1/catalog/cn/songs/1122782283/credits')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => '{}',
+            json: async () => ({
+              data: [
+                {
+                  attributes: { kind: 'composer-and-lyrics' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [
+                        { attributes: { name: 'Chris Martin', roleNames: ['词曲作者'] } },
+                        { attributes: { name: 'Guy Berryman', roleNames: ['Songwriter'] } },
+                      ],
+                    },
+                  },
+                },
+                {
+                  attributes: { kind: 'production-and-engineering' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [{ attributes: { name: 'Ken Nelson', roleNames: ['Producer'] } }],
+                    },
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+      },
+    },
+  });
+
+  const aiZai = await rtCredits.caps['lyrics@1'].getLyrics({ id: '1721454235' });
+  assert.equal(aiZai.main.format, 'ttml');
+  assert.equal(
+    aiZai.lrc,
+    '[00:00.00]作词：方文山\n[00:00.00]作曲：周杰倫\n[00:00.00]编曲：林邁可\n[00:00.00]监制：周杰倫',
+  );
+  assert.match(aiZai.main.text, /<p begin="00:00\.000" end="00:00\.001">作词：方文山<\/p>/);
+  assert.match(aiZai.main.text, /<p begin="00:00\.000" end="00:00\.001">作曲：周杰倫<\/p>/);
+  assert.match(aiZai.main.text, /<span begin="31\.360" end="31\.698">古<\/span>/, 'verbatim span preserved');
+  assert.match(aiZai.main.text, /<span ttm:role="x-bg"><span begin="33\.000" end="34\.000">\(和声\)<\/span><\/span>/, 'backing vocal preserved');
+  assert.equal(aiZai.lrc.includes('主唱'), false, 'performer instruments excluded');
+
+  const nsWriter = await rtCredits.caps['lyrics@1'].getLyrics({ id: '2000001' });
+  assert.equal(nsWriter.lrc, '[00:00.00]词曲：周杰伦 / 方文山');
+  assert.match(nsWriter.main.text, /<p begin="00:00\.000" end="00:00\.001">词曲：周杰伦 \/ 方文山<\/p><p begin="10\.0s"/);
+
+  const alreadyHasCredit = await rtCredits.caps['lyrics@1'].getLyrics({ id: '2000002' });
+  assert.equal(alreadyHasCredit.main.text.match(/begin="00:00\.000"/g), null, 'existing intro credit in TTML is not duplicated');
+
+  const noCredits = await rtCredits.caps['lyrics@1'].getLyrics({ id: '2000003' });
+  assert.equal(noCredits.lrc, noCredits.main.text, 'no fabricated credits when absent');
+  assert.equal(noCredits.main.text.includes('词曲：'), false);
+
+  const composerFallback = await rtCredits.caps['lyrics@1'].getLyrics({
+    id: '2000003',
+    data: { composerName: '陈奕迅 & 林夕' },
+  });
+  assert.equal(composerFallback.lrc, '[00:00.00]词曲：陈奕迅 / 林夕');
+
+  const yellow = await rtCredits.caps['lyrics@1'].getLyrics({ id: '1122782283' });
+  assert.equal(yellow.lrc, '[00:00.00]词曲：Chris Martin / Guy Berryman\n[00:00.00]制作人：Ken Nelson');
+
+  // Selecting 'aac-256' falls back smoothly to resolve_web_aac if Store Enhanced HLS AAC returns unavailable while media-user-token is present,
+  // while 'lossless' never mislabels AAC as lossless.
   const pFallback = createPlatform('windows');
   const fbSecrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
   const baseNative = pFallback.nativeHost();
-  const failingAlacNative = {
+  const failingStoreNative = {
     ...baseNative,
     async call(moduleId, op, req, opts) {
       if (op === 'resolve_web_aac') {
@@ -665,21 +934,22 @@ async function testAacLegacyAndTtmlCredits() {
       return baseNative.call(moduleId, op, req, opts);
     },
     async invokeToBlob() {
-      return { result: { ok: false, code: 'track_unavailable', message: 'alac unavailable for test track' } };
+      return { result: { ok: false, code: 'track_unavailable', message: 'store unavailable for test track' } };
     },
   };
-  const rtFb = boot(fbSecrets, () => failingAlacNative);
+  const rtFb = boot(fbSecrets, () => failingStoreNative);
   await rtFb.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: 'pw-fb-test' });
   rtFb.caps['auth@1'].restoreSession({ cookie: 'media-user-token=' + 't'.repeat(40) });
-  const fbAudio = await rtFb.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
-  assert.equal(fbAudio.unavailable, undefined, JSON.stringify(fbAudio));
-  assert.equal(fbAudio.quality, 'lossless');
-  assert.equal(fbAudio.actualQuality, 'aac-256');
-  assert.equal(fbAudio.codec, 'aac');
-  assert.equal(fbAudio.isTrial, false);
-  assert.equal(fbAudio.needsRelogin, true);
-  assert.equal(fbAudio.reloginMessage, '请重新登录以解锁无损音质');
-  assert.ok(fbAudio.url.startsWith('file://fake/aac-6771326787-fb.m4a'));
+  const fbLossless = await rtFb.caps['playback.audio@1'].getAudioSource(SONG, 'lossless');
+  assert.equal(fbLossless.unavailable, true, 'lossless must not mislabel AAC when Store ALAC fails');
+  assert.equal(fbLossless.reason, 'track_unavailable');
+  const fbAac = await rtFb.caps['playback.audio@1'].getAudioSource(SONG, 'aac-256');
+  assert.equal(fbAac.unavailable, undefined, JSON.stringify(fbAac));
+  assert.equal(fbAac.quality, 'aac-256');
+  assert.equal(fbAac.actualQuality, 'aac-256');
+  assert.equal(fbAac.codec, 'aac');
+  assert.equal(fbAac.isTrial, false);
+  assert.ok(fbAac.url.startsWith('file://fake/aac-6771326787-fb.m4a'));
 }
 
 async function testTwoFactorChannelsAndSanitizedPrompts() {
@@ -700,6 +970,8 @@ async function testTwoFactorChannelsAndSanitizedPrompts() {
   assert.equal(begin.needsTwoFactor, true);
   assert.equal(begin.sendMethod, 'sendTwoFactorCode');
   assert.equal(begin.activeChannel, 'trusted_device');
+  assert.equal(p.log.begin, 1, 'storeLoginBegin calls native store_login_begin exactly once');
+  assert.equal(p.log.sendCode, 0, 'storeLoginBegin never invokes store_login_send_code automatically');
   assert.ok(Array.isArray(begin.verificationChannels) && begin.verificationChannels.length === 2);
   // 严禁把内部开发调试方法名暴露给最终用户
   assert.doesNotMatch(begin.message, /auth@1\.|storeLoginVerify|passwordLogin|pendingToken|twoFactor/);
@@ -781,5 +1053,5 @@ console.log('[OK] cross-scheme / missing-key / old-native fail-closed behavior')
 await testAacLegacyAndTtmlCredits();
 console.log('[OK] legacy AAC fallback, needsRelogin hint, and TTML songwriter credits');
 await testManifest();
-console.log('[OK] v1.4.5 manifest / secrets / permissions');
-console.log('[OK] v1.4.5 plugin unified quality & cross-platform verification passed');
+console.log('[OK] v1.4.6 manifest / secrets / permissions');
+console.log('[OK] v1.4.6 plugin unified quality & cross-platform verification passed');

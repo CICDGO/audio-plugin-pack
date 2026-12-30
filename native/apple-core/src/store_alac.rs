@@ -6,17 +6,18 @@
 //! content key is passed to a helper process or written to disk.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{json, Value};
-use ureq::Agent;
+use ureq::{Agent, Proxy};
 use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
-use crate::apple_auth::{AppleAuthClient, decode_store_body};
+use crate::apple_auth::{AppleAuthClient, StorePlaybackIdentity, decode_store_body};
 use crate::fairplay_license::{ContentKey, generate_spc, unwrap_ckc};
-use crate::{DecryptInput, decrypt_to_m4a};
+use crate::{DecryptInput, PrefetchPolicy, QualityProfile, decrypt_to_m4a};
 
 const DISPATCH_ACTION: &str = "subDownload";
 const DISPATCH_MIME: &str = "application/x-apple-plist";
@@ -27,8 +28,95 @@ const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CERT_BYTES: usize = 64 * 1024;
 const MAX_MEDIA_BYTES: usize = 180 * 1024 * 1024;
 const MAX_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
+const MERGED_RANGE_MIN_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const MERGED_RANGE_MAX_CHUNK_BYTES: u64 = 6 * 1024 * 1024;
+const MAX_DOWNLOAD_WORKERS: usize = 6;
 
-/// ALAC variant selected from an Enhanced HLS master playlist.
+/// Target audio tier resolved from a Store Enhanced HLS master playlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreQuality {
+    /// Hi-Res Lossless ALAC strictly above 48 kHz (e.g., 24-bit / 96-192 kHz).
+    Hires,
+    /// Standard Lossless ALAC (prefers <= 48 kHz, e.g., 16/24-bit 44.1-48 kHz).
+    Lossless,
+    /// High Quality stereo AAC 256 kbps (`mp4a.40.2` / `audio-stereo-256`).
+    Aac256,
+}
+
+impl StoreQuality {
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        let norm = raw.unwrap_or("").trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "" | "lossless" | "alac" | "sq" => Some(Self::Lossless),
+            "hires" | "hi-res" | "alac-hires" | "hi_res" => Some(Self::Hires),
+            "aac-256" | "aac256" | "aac" | "high" | "hq" => Some(Self::Aac256),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_id(self) -> &'static str {
+        match self {
+            Self::Hires => "hires",
+            Self::Lossless => "lossless",
+            Self::Aac256 => "aac-256",
+        }
+    }
+
+    pub fn actual_quality(self) -> &'static str {
+        match self {
+            Self::Hires => "alac-hires",
+            Self::Lossless => "alac",
+            Self::Aac256 => "aac-256",
+        }
+    }
+
+    pub fn codec_name(self) -> &'static str {
+        match self {
+            Self::Hires | Self::Lossless => "alac",
+            Self::Aac256 => "aac",
+        }
+    }
+}
+
+/// Summary of real audio tiers advertised by a track's Enhanced HLS master playlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MasterVariantSummary {
+    pub has_hires: bool,
+    pub hires_sample_rate: u32,
+    pub hires_bit_depth: u8,
+    pub has_lossless: bool,
+    pub lossless_sample_rate: u32,
+    pub lossless_bit_depth: u8,
+    pub has_aac256: bool,
+}
+
+impl MasterVariantSummary {
+    pub fn available_qualities(&self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(3);
+        if self.has_hires {
+            out.push("hires");
+        }
+        if self.has_lossless {
+            out.push("lossless");
+        }
+        if self.has_aac256 {
+            out.push("aac-256");
+        }
+        out
+    }
+}
+
+/// Cached dispatch + master playlist data for fast cross-quality switching.
+#[derive(Debug, Clone)]
+pub struct CachedMasterData {
+    pub master_url: String,
+    pub master_text: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+/// ALAC or AAC variant selected from an Enhanced HLS master playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlacVariant {
     pub uri: String,
@@ -47,7 +135,7 @@ pub struct HlsSegment {
     pub range: Option<(u64, u64)>,
 }
 
-/// Parsed media playlist needed for ALAC decryption.
+/// Parsed media playlist needed for Store Enhanced HLS decryption.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlsMedia {
     pub init_url: String,
@@ -56,7 +144,7 @@ pub struct HlsMedia {
     pub fairplay_key_uris: Vec<String>,
 }
 
-/// Result metadata for a completed Store ALAC resolve.
+/// Result metadata for a completed Store audio resolve.
 #[derive(Debug, Clone)]
 pub struct StoreAlacResult {
     pub output_path: String,
@@ -65,6 +153,12 @@ pub struct StoreAlacResult {
     pub artist: String,
     pub album: String,
     pub quality: String,
+    pub actual_quality: String,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub bit_depth: u8,
+    pub summary: MasterVariantSummary,
+    pub master_data: CachedMasterData,
     pub key_uri: String,
     pub variant_url: String,
     pub decryption: String,
@@ -178,59 +272,201 @@ fn join_url(base: &str, relative: &str) -> String {
     }
 }
 
-/// Select the best ALAC variant from an Enhanced HLS master playlist.
-pub fn select_alac_variant(master_text: &str) -> Result<AlacVariant, String> {
+fn collect_master_variants(master_text: &str) -> (Vec<AlacVariant>, Vec<AlacVariant>) {
     let lines: Vec<&str> = master_text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    let mut best: Option<AlacVariant> = None;
+    let mut alac_variants = Vec::new();
+    let mut aac_variants = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        let Some(attrs_text) = line.strip_prefix("#EXT-X-STREAM-INF:") else {
-            continue;
-        };
-        let attrs = parse_attribute_list(attrs_text);
-        let audio_group = attrs.get("AUDIO").cloned().unwrap_or_default();
-        let codecs = attrs.get("CODECS").cloned().unwrap_or_default();
-        let codec_lower = codecs.to_ascii_lowercase();
-        let parsed = parse_alac_group(&audio_group);
-        let is_alac = parsed.is_some()
-            || codec_lower.split(',').any(|part| part.trim() == "alac")
-            || codec_lower.contains("alac");
-        if !is_alac {
-            continue;
-        }
-        let Some(uri_line) = lines.iter().skip(index + 1).find(|line| !line.starts_with('#')) else {
-            continue;
-        };
-        let bandwidth = attrs
-            .get("AVERAGE-BANDWIDTH")
-            .or_else(|| attrs.get("BANDWIDTH"))
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let (sample_rate, bit_depth) = parsed.unwrap_or((0, 0));
-        let candidate = AlacVariant {
-            uri: uri_line.to_string(),
-            audio_group: audio_group.clone(),
-            codecs,
-            bandwidth,
-            stable_variant_id: attrs.get("STABLE-VARIANT-ID").cloned().unwrap_or_default(),
-            sample_rate,
-            bit_depth,
-        };
-        let better = match &best {
-            None => true,
-            Some(current) => {
-                (candidate.sample_rate, candidate.bit_depth, candidate.bandwidth)
-                    > (current.sample_rate, current.bit_depth, current.bandwidth)
+        if let Some(attrs_text) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let attrs = parse_attribute_list(attrs_text);
+            let audio_group = attrs.get("AUDIO").cloned().unwrap_or_default();
+            let codecs = attrs.get("CODECS").cloned().unwrap_or_default();
+            let codec_lower = codecs.to_ascii_lowercase();
+            let group_lower = audio_group.to_ascii_lowercase();
+            let Some(uri_line) = lines.iter().skip(index + 1).find(|l| !l.starts_with('#')) else {
+                continue;
+            };
+            let bandwidth = attrs
+                .get("AVERAGE-BANDWIDTH")
+                .or_else(|| attrs.get("BANDWIDTH"))
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            let stable_variant_id = attrs.get("STABLE-VARIANT-ID").cloned().unwrap_or_default();
+            let parsed_alac = parse_alac_group(&audio_group);
+            let is_alac = parsed_alac.is_some()
+                || codec_lower.split(',').any(|part| part.trim() == "alac")
+                || codec_lower.contains("alac");
+            if is_alac {
+                let (sample_rate, bit_depth) = parsed_alac.unwrap_or((0, 0));
+                alac_variants.push(AlacVariant {
+                    uri: uri_line.to_string(),
+                    audio_group,
+                    codecs,
+                    bandwidth,
+                    stable_variant_id,
+                    sample_rate,
+                    bit_depth,
+                });
+                continue;
             }
-        };
-        if better {
-            best = Some(candidate);
+            let is_aac_lc = (codec_lower.split(',').any(|part| part.trim() == "mp4a.40.2")
+                || (group_lower.starts_with("audio-stereo-") && !codec_lower.contains("mp4a.40.5")))
+                && !codec_lower.contains("ec-3")
+                && !codec_lower.contains("ac-3")
+                && !group_lower.contains("atmos")
+                && !group_lower.contains("spatial")
+                && !group_lower.contains("binaural")
+                && !group_lower.contains("downmix")
+                && !group_lower.contains("heaac");
+            if is_aac_lc {
+                aac_variants.push(AlacVariant {
+                    uri: uri_line.to_string(),
+                    audio_group,
+                    codecs,
+                    bandwidth,
+                    stable_variant_id,
+                    sample_rate: 44_100,
+                    bit_depth: 16,
+                });
+            }
+        } else if let Some(attrs_text) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let attrs = parse_attribute_list(attrs_text);
+            if attrs.get("TYPE").map(|v| v.eq_ignore_ascii_case("AUDIO")) != Some(true) {
+                continue;
+            }
+            let Some(uri) = attrs.get("URI").filter(|u| !u.trim().is_empty()) else {
+                continue;
+            };
+            let group = attrs.get("GROUP-ID").cloned().unwrap_or_default();
+            let group_lower = group.to_ascii_lowercase();
+            let channels = attrs.get("CHANNELS").cloned().unwrap_or_default();
+            if let Some((sample_rate, bit_depth)) = parse_alac_group(&group) {
+                if !alac_variants.iter().any(|v| v.uri == *uri) {
+                    alac_variants.push(AlacVariant {
+                        uri: uri.clone(),
+                        audio_group: group,
+                        codecs: "alac".to_string(),
+                        bandwidth: 0,
+                        stable_variant_id: attrs.get("STABLE-RENDITION-ID").cloned().unwrap_or_default(),
+                        sample_rate,
+                        bit_depth,
+                    });
+                }
+            } else if group_lower.starts_with("audio-stereo-")
+                && !group_lower.contains("heaac")
+                && !group_lower.contains("atmos")
+                && !group_lower.contains("spatial")
+                && !group_lower.contains("binaural")
+                && !group_lower.contains("downmix")
+                && (channels.is_empty() || channels == "2")
+            {
+                let hinted_bw = if group_lower.contains("256") {
+                    256_000
+                } else if group_lower.contains("128") {
+                    128_000
+                } else if group_lower.contains("64") {
+                    64_000
+                } else {
+                    0
+                };
+                if !aac_variants.iter().any(|v| v.uri == *uri) {
+                    aac_variants.push(AlacVariant {
+                        uri: uri.clone(),
+                        audio_group: group,
+                        codecs: "mp4a.40.2".to_string(),
+                        bandwidth: hinted_bw,
+                        stable_variant_id: attrs.get("STABLE-RENDITION-ID").cloned().unwrap_or_default(),
+                        sample_rate: 44_100,
+                        bit_depth: 16,
+                    });
+                }
+            }
         }
     }
-    best.ok_or_else(|| "Enhanced HLS master has no ALAC variant".to_string())
+    (alac_variants, aac_variants)
+}
+
+fn pick_hires_alac(alac_variants: &[AlacVariant]) -> Option<AlacVariant> {
+    alac_variants
+        .iter()
+        .filter(|v| v.sample_rate > 48_000)
+        .max_by_key(|v| (v.sample_rate, v.bit_depth, v.bandwidth))
+        .cloned()
+}
+
+fn pick_standard_lossless_alac(alac_variants: &[AlacVariant]) -> Option<AlacVariant> {
+    // Apple Music defines standard Lossless as up to 24-bit/48 kHz ALAC.
+    // Preferring <= 48 kHz avoids needlessly downloading 120-160 MB 192 kHz
+    // files when the user requested standard Lossless.
+    let standard = alac_variants
+        .iter()
+        .filter(|v| v.sample_rate > 0 && v.sample_rate <= 48_000)
+        .max_by_key(|v| (v.sample_rate, v.bit_depth, v.bandwidth))
+        .cloned();
+    if standard.is_some() {
+        return standard;
+    }
+    // Fallback if a track has only unlabeled or exclusively >48 kHz ALAC.
+    alac_variants
+        .iter()
+        .min_by_key(|v| (v.sample_rate, v.bit_depth, v.bandwidth))
+        .cloned()
+}
+
+fn pick_aac_256(aac_variants: &[AlacVariant]) -> Option<AlacVariant> {
+    aac_variants
+        .iter()
+        .max_by_key(|v| {
+            let group_lower = v.audio_group.to_ascii_lowercase();
+            let exact_256 = group_lower == "audio-stereo-256" || group_lower.ends_with("-256");
+            let stereo = group_lower.contains("stereo") || v.codecs.to_ascii_lowercase().contains("mp4a.40.2");
+            let prefers_non_ctrp = !group_lower.contains("ctrp");
+            (exact_256, prefers_non_ctrp, stereo, v.bandwidth)
+        })
+        .cloned()
+}
+
+/// Inspect all real tiers available in an Enhanced HLS master playlist.
+pub fn inspect_master_variants(master_text: &str) -> MasterVariantSummary {
+    let (alac_variants, aac_variants) = collect_master_variants(master_text);
+    let hires = pick_hires_alac(&alac_variants);
+    let lossless = pick_standard_lossless_alac(&alac_variants);
+    let aac = pick_aac_256(&aac_variants);
+    MasterVariantSummary {
+        has_hires: hires.is_some(),
+        hires_sample_rate: hires.as_ref().map_or(0, |v| v.sample_rate),
+        hires_bit_depth: hires.as_ref().map_or(0, |v| v.bit_depth),
+        has_lossless: lossless.is_some(),
+        lossless_sample_rate: lossless.as_ref().map_or(0, |v| v.sample_rate),
+        lossless_bit_depth: lossless.as_ref().map_or(0, |v| v.bit_depth),
+        has_aac256: aac.is_some(),
+    }
+}
+
+/// Select the variant matching the requested official tier without mislabeling.
+pub fn select_store_variant(master_text: &str, quality: StoreQuality) -> Result<AlacVariant, String> {
+    let (alac_variants, aac_variants) = collect_master_variants(master_text);
+    match quality {
+        StoreQuality::Hires => pick_hires_alac(&alac_variants)
+            .ok_or_else(|| "quality_unsupported: Enhanced HLS master has no Hi-Res Lossless ALAC variant".to_string()),
+        StoreQuality::Lossless => pick_standard_lossless_alac(&alac_variants)
+            .ok_or_else(|| "quality_unsupported: Enhanced HLS master has no ALAC variant".to_string()),
+        StoreQuality::Aac256 => pick_aac_256(&aac_variants)
+            .ok_or_else(|| "quality_unsupported: Enhanced HLS master has no AAC 256 variant".to_string()),
+    }
+}
+
+/// Select the highest ALAC variant from an Enhanced HLS master playlist (kept for compatibility).
+pub fn select_alac_variant(master_text: &str) -> Result<AlacVariant, String> {
+    let (alac_variants, _) = collect_master_variants(master_text);
+    alac_variants
+        .into_iter()
+        .max_by_key(|v| (v.sample_rate, v.bit_depth, v.bandwidth))
+        .ok_or_else(|| "Enhanced HLS master has no ALAC variant".to_string())
 }
 
 /// Parse an ALAC media playlist, including BYTERANGE segments and FairPlay URIs.
@@ -316,6 +552,26 @@ pub fn select_content_key_uri(uris: &[String]) -> Result<String, String> {
         .ok_or_else(|| "ALAC media playlist has no licensed FairPlay key URI".to_string())
 }
 
+fn configured_public_proxy() -> Result<Option<Proxy>, String> {
+    if let Ok(explicit) = std::env::var("CODA_APPLE_PROXY") {
+        let value = explicit.trim();
+        if value.is_empty()
+            || ["direct", "none", "off", "0"].contains(&value.to_ascii_lowercase().as_str())
+        {
+            return Ok(None);
+        }
+        let normalized = if value.contains("://") {
+            value.to_string()
+        } else {
+            format!("http://{value}")
+        };
+        let proxy = Proxy::new(&normalized)
+            .map_err(|_| "network_error: invalid proxy configuration".to_string())?;
+        return Ok(Some(proxy));
+    }
+    Ok(Proxy::try_from_env())
+}
+
 fn make_public_agent() -> Result<Agent, String> {
     let mozilla = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/certs/mozilla-ca.pem"));
     let apple = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/certs/apple-roots.pem"));
@@ -333,9 +589,14 @@ fn make_public_agent() -> Result<Agent, String> {
         .root_certs(RootCerts::Specific(std::sync::Arc::new(certs)))
         .unversioned_rustls_crypto_provider(provider)
         .build();
+    let proxy = configured_public_proxy()?;
     let config = Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(5)
+        .proxy(proxy)
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(8)
+        .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(60)))
         .tls_config(tls)
         .build();
@@ -396,8 +657,13 @@ fn fetch_text(url: &str, max_bytes: usize) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("response from {url} is not UTF-8"))
 }
 
-/// Download and cache Apple's public FairPlay certificate bundle.
+/// Return Apple's public FairPlay certificate bundle. Uses the compiled-in
+/// bundle immediately (0 RTT) and falls back to HTTPS only if empty.
 pub fn load_fairplay_certificate() -> Result<Vec<u8>, String> {
+    let bundled = crate::web_aac::bundled_fairplay_certificate();
+    if !bundled.is_empty() && bundled.len() <= MAX_CERT_BYTES {
+        return Ok(bundled.to_vec());
+    }
     static CERT: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     match CERT.get_or_init(|| https_get(FPS_CERTIFICATE_URL, None, MAX_CERT_BYTES)) {
         Ok(bytes) => Ok(bytes.clone()),
@@ -524,11 +790,21 @@ impl AppleAuthClient {
     /// Call Store `subDownload` with the derived playback identity and sbsync
     /// proof. Returns the parsed dispatch document.
     pub fn store_dispatch(&self, track_id: &str) -> Result<Value, String> {
+        let identity = self.playback_identity()?;
+        self.store_dispatch_with_identity(track_id, &identity)
+    }
+
+    /// Call Store `subDownload` reusing a pre-derived playback identity and
+    /// skipping redundant full-state snapshot serialization.
+    pub fn store_dispatch_with_identity(
+        &self,
+        track_id: &str,
+        identity: &StorePlaybackIdentity,
+    ) -> Result<Value, String> {
         if !track_id.bytes().all(|b| b.is_ascii_digit()) || track_id.is_empty() {
             return Err("Store dispatch needs a numeric catalog track ID".to_string());
         }
-        let identity = self.playback_identity()?;
-        let (_guid, proof) = self.playback_proof(TRACK_SYNC)?;
+        let (_guid, proof) = self.playback_proof_with_identity(identity, TRACK_SYNC)?;
         let mut document = plist::Dictionary::new();
         document.insert("guid".to_string(), plist::Value::String(identity.guid.clone()));
         document.insert("salableAdamId".to_string(), plist::Value::String(track_id.to_string()));
@@ -544,7 +820,8 @@ impl AppleAuthClient {
             ("Content-Type".to_string(), DISPATCH_MIME.to_string()),
             ("Accept".to_string(), "*/*".to_string()),
         ];
-        let (reply, _snapshot) = self.store_request(DISPATCH_ACTION, "POST", &headers, &body)?;
+        let (reply, _) =
+            self.store_request_with_snapshot(DISPATCH_ACTION, "POST", &headers, &body, false)?;
         let raw = check_store_response(&reply, "Store subDownload")?;
         decode_document(&raw)
     }
@@ -557,7 +834,24 @@ impl AppleAuthClient {
         cert_bundle: &[u8],
     ) -> Result<ContentKey, String> {
         let identity = self.playback_identity()?;
-        let spc = generate_spc(cert_bundle, key_uri, track_id.parse::<u64>().map_err(|_| "track ID must be numeric")?)?;
+        self.store_fps_key_with_identity(track_id, key_uri, cert_bundle, &identity)
+    }
+
+    /// Call Store `/music/fps` reusing a pre-derived playback identity.
+    pub fn store_fps_key_with_identity(
+        &self,
+        track_id: &str,
+        key_uri: &str,
+        cert_bundle: &[u8],
+        identity: &StorePlaybackIdentity,
+    ) -> Result<ContentKey, String> {
+        let spc = generate_spc(
+            cert_bundle,
+            key_uri,
+            track_id
+                .parse::<u64>()
+                .map_err(|_| "track ID must be numeric")?,
+        )?;
         let payload = json!({
             "guid": identity.guid,
             "offline": "true",
@@ -565,14 +859,17 @@ impl AppleAuthClient {
             "spc": base64::engine::general_purpose::STANDARD.encode(&spc.spc),
             "keyUri": key_uri,
         });
-        let body = serde_json::to_vec(&payload).map_err(|e| format!("encode Store FPS request: {e}"))?;
+        let body =
+            serde_json::to_vec(&payload).map_err(|e| format!("encode Store FPS request: {e}"))?;
         let headers = [
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Accept".to_string(), "application/json".to_string()),
         ];
-        let (reply, _snapshot) = self.store_request(FPS_URL, "POST", &headers, &body)?;
+        let (reply, _) =
+            self.store_request_with_snapshot(FPS_URL, "POST", &headers, &body, false)?;
         let raw = check_store_response(&reply, "Store FPS license")?;
-        let decoded: Value = serde_json::from_slice(&raw).map_err(|e| format!("Store FPS reply invalid JSON: {e}"))?;
+        let decoded: Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("Store FPS reply invalid JSON: {e}"))?;
         let encoded = decoded
             .get("ckc")
             .and_then(Value::as_str)
@@ -635,27 +932,273 @@ fn dispatch_metadata(document: &Value) -> (String, String, String) {
     metadata
 }
 
-/// Download init + segments and return the concatenated encrypted fMP4.
-fn download_hls_media(media: &HlsMedia) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let init = https_get(
-        &media.init_url,
-        media.init_range,
-        MAX_SEGMENT_BYTES,
-    )?;
-    bytes.extend_from_slice(&init);
-    for (index, segment) in media.segments.iter().enumerate() {
-        let part = https_get(&segment.url, segment.range, MAX_SEGMENT_BYTES)
-            .map_err(|error| format!("fetch ALAC segment {index}: {error}"))?;
-        if bytes.len() + part.len() > MAX_MEDIA_BYTES {
-            return Err("ALAC media exceeds size limit".to_string());
-        }
-        bytes.extend_from_slice(&part);
+/// Coalesce contiguous single-file BYTERANGE segments (init + all segments on
+/// the same URL) into large parallel range chunks to avoid 15-30 serial RTTs.
+pub(crate) fn plan_contiguous_media_chunks(media: &HlsMedia) -> Option<Vec<HlsSegment>> {
+    let (init_off, init_len) = media.init_range?;
+    if init_len == 0 || media.segments.is_empty() {
+        return None;
     }
-    if bytes.len() < 128 {
-        return Err("ALAC media is empty".to_string());
+    let shared_url = media.init_url.as_str();
+    let mut cursor = init_off.checked_add(init_len)?;
+    for seg in &media.segments {
+        let (off, len) = seg.range?;
+        if seg.url != shared_url || len == 0 || off != cursor {
+            return None;
+        }
+        cursor = off.checked_add(len)?;
+    }
+    let total_len = cursor.checked_sub(init_off)?;
+    if total_len == 0 || total_len as usize > MAX_MEDIA_BYTES {
+        return None;
+    }
+    let chunk_size = if total_len <= MERGED_RANGE_MIN_CHUNK_BYTES {
+        total_len
+    } else {
+        total_len
+            .div_ceil(MAX_DOWNLOAD_WORKERS as u64)
+            .clamp(MERGED_RANGE_MIN_CHUNK_BYTES, MERGED_RANGE_MAX_CHUNK_BYTES)
+            .min(MAX_SEGMENT_BYTES as u64)
+    };
+    let mut tasks = Vec::new();
+    let mut pos = init_off;
+    while pos < cursor {
+        let len = (cursor - pos).min(chunk_size);
+        tasks.push(HlsSegment {
+            url: shared_url.to_string(),
+            range: Some((pos, len)),
+        });
+        pos += len;
+    }
+    Some(tasks)
+}
+
+fn https_get_with_retry(url: &str, range: Option<(u64, u64)>, max_bytes: usize) -> Result<Vec<u8>, String> {
+    match https_get(url, range, max_bytes) {
+        Ok(bytes) => Ok(bytes),
+        Err(first_err) => {
+            if first_err.contains("HTTP 401")
+                || first_err.contains("HTTP 403")
+                || first_err.contains("HTTP 404")
+                || first_err.contains("exceeds")
+            {
+                return Err(first_err);
+            }
+            std::thread::sleep(Duration::from_millis(180));
+            https_get(url, range, max_bytes)
+        }
+    }
+}
+
+/// Download init + segments concurrently (coalescing contiguous single-file
+/// BYTERANGE assets into large parallel chunks) and return the encrypted fMP4.
+fn download_hls_media(media: &HlsMedia) -> Result<Vec<u8>, String> {
+    let tasks: Vec<HlsSegment> = if let Some(coalesced) = plan_contiguous_media_chunks(media) {
+        coalesced
+    } else {
+        let mut all = Vec::with_capacity(1 + media.segments.len());
+        all.push(HlsSegment {
+            url: media.init_url.clone(),
+            range: media.init_range,
+        });
+        all.extend(media.segments.iter().cloned());
+        all
+    };
+
+    if tasks.len() == 1 {
+        let bytes = https_get_with_retry(&tasks[0].url, tasks[0].range, MAX_SEGMENT_BYTES.min(MAX_MEDIA_BYTES))?;
+        if bytes.len() < 128 {
+            return Err("Store media is empty".to_string());
+        }
+        return Ok(bytes);
+    }
+
+    let worker_count = tasks.len().clamp(1, MAX_DOWNLOAD_WORKERS);
+    let next_index = AtomicUsize::new(0);
+    let accumulated = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(vec![None; tasks.len()]);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                if first_error.lock().map(|g| g.is_some()).unwrap_or(true) {
+                    break;
+                }
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                if idx >= tasks.len() {
+                    break;
+                }
+                let task = &tasks[idx];
+                match https_get_with_retry(&task.url, task.range, MAX_SEGMENT_BYTES) {
+                    Ok(part) => {
+                        let new_total = accumulated.fetch_add(part.len(), Ordering::Relaxed) + part.len();
+                        if new_total > MAX_MEDIA_BYTES {
+                            if let Ok(mut err_slot) = first_error.lock() {
+                                if err_slot.is_none() {
+                                    *err_slot = Some("Store media exceeds size limit".to_string());
+                                }
+                            }
+                            break;
+                        }
+                        if let Ok(mut guard) = slots.lock() {
+                            guard[idx] = Some(part);
+                        }
+                    }
+                    Err(error) => {
+                        if let Ok(mut err_slot) = first_error.lock() {
+                            if err_slot.is_none() {
+                                *err_slot = Some(format!("fetch HLS media chunk {idx}: {error}"));
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner().ok().flatten() {
+        return Err(err);
+    }
+
+    let parts = slots
+        .into_inner()
+        .map_err(|_| "failed to collect downloaded HLS chunks".to_string())?;
+    let total_len: usize = parts
+        .iter()
+        .map(|p| p.as_ref().map_or(0, Vec::len))
+        .sum();
+    if total_len < 128 {
+        return Err("Store media is empty".to_string());
+    }
+    if total_len > MAX_MEDIA_BYTES {
+        return Err("Store media exceeds size limit".to_string());
+    }
+    let mut bytes = Vec::with_capacity(total_len);
+    for slot in parts {
+        let Some(chunk) = slot else {
+            return Err("network_error: incomplete HLS media download".to_string());
+        };
+        bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+fn write_output_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create output directory: {e}"))?;
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!(".store-{}-{nonce}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write Store audio output: {e}"));
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("commit Store audio output: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve one catalog track at the requested Store tier (`Hires`, `Lossless`,
+/// or `Aac256`), optionally reusing a pre-derived playback identity and cached
+/// Enhanced HLS master playlist. Runs FairPlay license fetch and parallel media
+/// download concurrently to minimize time-to-first-audio.
+pub fn resolve_store_track(
+    client: &AppleAuthClient,
+    track_id: &str,
+    quality: StoreQuality,
+    output_path: &str,
+    identity_hint: Option<&StorePlaybackIdentity>,
+    cached_master: Option<&CachedMasterData>,
+) -> Result<StoreAlacResult, String> {
+    let track_id = track_id.trim();
+    if track_id.is_empty() || !track_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("track ID must be numeric".to_string());
+    }
+    let owned_identity;
+    let identity = match identity_hint {
+        Some(existing) => existing,
+        None => {
+            owned_identity = client.playback_identity()?;
+            &owned_identity
+        }
+    };
+    let master_data = match cached_master {
+        Some(cached) => cached.clone(),
+        None => {
+            let dispatch = client.store_dispatch_with_identity(track_id, identity)?;
+            let master_url = dispatch_master_url(&dispatch, track_id)?;
+            let (title, artist, album) = dispatch_metadata(&dispatch);
+            let master_text = fetch_text(&master_url, MAX_PLAYLIST_BYTES)?;
+            CachedMasterData {
+                master_url,
+                master_text,
+                title,
+                artist,
+                album,
+            }
+        }
+    };
+    let summary = inspect_master_variants(&master_data.master_text);
+    let variant = select_store_variant(&master_data.master_text, quality)?;
+    let variant_url = join_url(&master_data.master_url, &variant.uri);
+    let media_text = fetch_text(&variant_url, MAX_PLAYLIST_BYTES)?;
+    let media = parse_media_playlist(&media_text, &variant_url)?;
+    let key_uri = select_content_key_uri(&media.fairplay_key_uris)?;
+    let certificate = load_fairplay_certificate()?;
+
+    // Run Store FPS license exchange in parallel with concurrent HLS media download.
+    let (key_res, media_res) = std::thread::scope(|scope| {
+        let media_handle = scope.spawn(|| download_hls_media(&media));
+        let key = client.store_fps_key_with_identity(track_id, &key_uri, &certificate, identity);
+        let encrypted = media_handle
+            .join()
+            .unwrap_or_else(|_| Err("network_error: media download worker panicked".to_string()));
+        (key, encrypted)
+    });
+    let content_key = key_res?;
+    let encrypted = media_res?;
+    let decrypt_opts = DecryptInput {
+        profile: QualityProfile::AlacEnhancedHls,
+        prefetch: PrefetchPolicy::EnhancedSongOnly,
+        repair_alac: matches!(quality, StoreQuality::Hires | StoreQuality::Lossless),
+    };
+    let result = decrypt_to_m4a(&encrypted, &content_key.key, decrypt_opts)
+        .map_err(|error| format!("Store audio decrypt/remux failed: {error}"))?;
+    let path = std::path::Path::new(output_path);
+    write_output_atomic(path, &result.bytes)?;
+    Ok(StoreAlacResult {
+        output_path: path.display().to_string(),
+        bytes: result.bytes.len(),
+        title: master_data.title.clone(),
+        artist: master_data.artist.clone(),
+        album: master_data.album.clone(),
+        quality: quality.canonical_id().to_string(),
+        actual_quality: quality.actual_quality().to_string(),
+        codec: quality.codec_name().to_string(),
+        sample_rate: variant.sample_rate,
+        bit_depth: variant.bit_depth,
+        summary,
+        master_data,
+        key_uri,
+        variant_url,
+        decryption: "fairplay-local-rust".to_string(),
+    })
 }
 
 /// Resolve one catalog track to a local plaintext ALAC M4A using the Store
@@ -665,41 +1208,7 @@ pub fn resolve_store_alac(
     track_id: &str,
     output_path: &str,
 ) -> Result<StoreAlacResult, String> {
-    let track_id = track_id.trim();
-    if track_id.is_empty() || !track_id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("track ID must be numeric".to_string());
-    }
-    let dispatch = client.store_dispatch(track_id)?;
-    let master_url = dispatch_master_url(&dispatch, track_id)?;
-    let (title, artist, album) = dispatch_metadata(&dispatch);
-    let master_text = fetch_text(&master_url, MAX_PLAYLIST_BYTES)?;
-    let variant = select_alac_variant(&master_text)
-        .map_err(|error| format!("quality_unsupported: {error}"))?;
-    let variant_url = join_url(&master_url, &variant.uri);
-    let media_text = fetch_text(&variant_url, MAX_PLAYLIST_BYTES)?;
-    let media = parse_media_playlist(&media_text, &variant_url)?;
-    let key_uri = select_content_key_uri(&media.fairplay_key_uris)?;
-    let certificate = load_fairplay_certificate()?;
-    let content_key = client.store_fps_key(track_id, &key_uri, &certificate)?;
-    let encrypted = download_hls_media(&media)?;
-    let result = decrypt_to_m4a(&encrypted, &content_key.key, DecryptInput::alac_enhanced_hls())
-        .map_err(|error| format!("ALAC decrypt/remux failed: {error}"))?;
-    let path = std::path::Path::new(output_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create output directory: {e}"))?;
-    }
-    std::fs::write(path, &result.bytes).map_err(|e| format!("write ALAC output: {e}"))?;
-    Ok(StoreAlacResult {
-        output_path: path.display().to_string(),
-        bytes: result.bytes.len(),
-        title,
-        artist,
-        album,
-        quality: "alac".to_string(),
-        key_uri,
-        variant_url,
-        decryption: "fairplay-local-rust".to_string(),
-    })
+    resolve_store_track(client, track_id, StoreQuality::Lossless, output_path, None, None)
 }
 
 #[cfg(test)]
@@ -776,5 +1285,106 @@ alac.m3u8\n";
             join_url("https://example.cdn/a/b.m3u8", "https://other.example/z"),
             "https://other.example/z"
         );
+    }
+
+    #[test]
+    fn selects_hires_lossless_and_aac256_strictly_without_mislabeling() {
+        let master_with_hires = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-stereo-256\",NAME=\"AAC 256\",CHANNELS=\"2\",URI=\"aac256.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=130000,CODECS=\"mp4a.40.2\",AUDIO=\"audio-stereo-128\"\n\
+aac128.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=271365,CODECS=\"mp4a.40.2\",AUDIO=\"audio-stereo-256\"\n\
+aac256.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"ec-3\",AUDIO=\"audio-atmos-2448\"\n\
+atmos.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=950000,CODECS=\"alac\",AUDIO=\"audio-alac-stereo-44100-16\"\n\
+alac44_16.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1650000,CODECS=\"alac\",AUDIO=\"audio-alac-stereo-48000-24\"\n\
+alac48_24.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=3400000,CODECS=\"alac\",AUDIO=\"audio-alac-stereo-96000-24\"\n\
+alac96_24.m3u8\n\
+#EXT-X-STREAM-INF:BANDWIDTH=5800000,CODECS=\"alac\",AUDIO=\"audio-alac-stereo-192000-24\"\n\
+alac192_24.m3u8\n";
+
+        let summary = inspect_master_variants(master_with_hires);
+        assert!(summary.has_hires);
+        assert_eq!(summary.hires_sample_rate, 192_000);
+        assert_eq!(summary.hires_bit_depth, 24);
+        assert!(summary.has_lossless);
+        assert_eq!(summary.lossless_sample_rate, 48_000);
+        assert_eq!(summary.lossless_bit_depth, 24);
+        assert!(summary.has_aac256);
+        assert_eq!(summary.available_qualities(), vec!["hires", "lossless", "aac-256"]);
+
+        // Hi-Res strictly selects >48 kHz ALAC.
+        let hi = select_store_variant(master_with_hires, StoreQuality::Hires).unwrap();
+        assert_eq!(hi.uri, "alac192_24.m3u8");
+        assert_eq!(hi.sample_rate, 192_000);
+        // Standard Lossless prefers <=48 kHz (avoiding 192 kHz 150MB bloat).
+        let std_ll = select_store_variant(master_with_hires, StoreQuality::Lossless).unwrap();
+        assert_eq!(std_ll.uri, "alac48_24.m3u8");
+        assert_eq!(std_ll.sample_rate, 48_000);
+        // High Quality strictly selects stereo AAC 256 (never Atmos/ALAC).
+        let aac = select_store_variant(master_with_hires, StoreQuality::Aac256).unwrap();
+        assert_eq!(aac.uri, "aac256.m3u8");
+        assert_eq!(aac.codecs, "mp4a.40.2");
+
+        // Track without >48 kHz ALAC must NEVER mislabel 44.1 kHz as Hi-Res.
+        let master_no_hires = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-stereo-256\",NAME=\"AAC 256\",CHANNELS=\"2\",URI=\"media_aac256.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=950000,CODECS=\"alac\",AUDIO=\"audio-alac-stereo-44100-16\"\n\
+alac44_16.m3u8\n";
+        let summary2 = inspect_master_variants(master_no_hires);
+        assert!(!summary2.has_hires);
+        assert!(summary2.has_lossless);
+        assert!(summary2.has_aac256);
+        assert_eq!(summary2.available_qualities(), vec!["lossless", "aac-256"]);
+        let hi_err = select_store_variant(master_no_hires, StoreQuality::Hires).unwrap_err();
+        assert!(hi_err.starts_with("quality_unsupported:"), "{hi_err}");
+        // Even when AAC 256 is declared only in EXT-X-MEDIA URI, it is still picked cleanly.
+        let aac2 = select_store_variant(master_no_hires, StoreQuality::Aac256).unwrap();
+        assert_eq!(aac2.uri, "media_aac256.m3u8");
+    }
+
+    #[test]
+    fn coalesces_contiguous_byterange_segments_and_keeps_disjoint_segments_separate() {
+        let mut segs = Vec::new();
+        let mut off = 1024u64;
+        for _ in 0..20 {
+            segs.push(HlsSegment {
+                url: "https://example.cdn/track/all.mp4".to_string(),
+                range: Some((off, 500_000)),
+            });
+            off += 500_000;
+        }
+        let contiguous = HlsMedia {
+            init_url: "https://example.cdn/track/all.mp4".to_string(),
+            init_range: Some((0, 1024)),
+            segments: segs,
+            fairplay_key_uris: vec![],
+        };
+        let planned = plan_contiguous_media_chunks(&contiguous).expect("should coalesce");
+        assert!(planned.len() <= 6, "20 tiny segments coalesce into <=6 large parallel chunks: got {}", planned.len());
+        let total: u64 = planned.iter().map(|s| s.range.unwrap().1).sum();
+        assert_eq!(total, 1024 + 20 * 500_000);
+        assert_eq!(planned.first().unwrap().range.unwrap().0, 0);
+
+        // Non-contiguous or multi-URL layout returns None so parallel per-segment download runs.
+        let disjoint = HlsMedia {
+            init_url: "https://example.cdn/track/init.mp4".to_string(),
+            init_range: Some((0, 1024)),
+            segments: vec![HlsSegment {
+                url: "https://example.cdn/track/seg1.m4s".to_string(),
+                range: None,
+            }],
+            fairplay_key_uris: vec![],
+        };
+        assert!(plan_contiguous_media_chunks(&disjoint).is_none());
+    }
+
+    #[test]
+    fn bundled_fairplay_certificate_is_available_without_network() {
+        let cert = load_fairplay_certificate().expect("bundled cert");
+        assert!(cert.len() > 256);
     }
 }

@@ -44,7 +44,11 @@ pub use web_aac::{WebAacError, WebAacResult, resolve_web_aac_to_file};
 #[cfg(feature = "apple-auth")]
 pub use apple_auth::{AppleAuthClient, decode_store_body};
 #[cfg(feature = "apple-auth")]
-pub use store_session::{login as store_session_login, resolve_alac as store_resolve_alac, session_status as store_session_status};
+pub use store_session::{
+    clear_runtime_caches as store_clear_runtime_caches, login as store_session_login,
+    resolve_alac as store_resolve_alac, resolve_audio as store_resolve_audio,
+    session_status as store_session_status,
+};
 
 /// Opaque owned byte buffer exchanged across the C ABI.
 #[repr(C)]
@@ -473,7 +477,7 @@ fn validate_work_dir(raw: &Path) -> Result<PathBuf, PluginCallError> {
 fn plugin_info_payload() -> serde_json::Value {
     #[cfg(feature = "apple-auth")]
     let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login, two_factor_channels) = (
-        serde_json::json!(["aac-256", "alac"]),
+        serde_json::json!(["hires", "lossless", "alac", "aac-256"]),
         false,
         serde_json::json!([
             "info",
@@ -488,7 +492,8 @@ fn plugin_info_payload() -> serde_json::Value {
             "store_logout",
             "store_session_import",
             "store_login_interactive",
-            "store_resolve_alac"
+            "store_resolve_alac",
+            "store_resolve_audio"
         ]),
         crate::store_seal::active_scheme(),
         serde_json::json!([crate::store_seal::active_scheme()]),
@@ -550,6 +555,11 @@ fn dispatch_plugin_op(
                 .get("language")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("zh-Hans-CN");
+            let developer_token_hint = req
+                .get("developerToken")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let max_bytes = req
                 .get("maxBytes")
                 .and_then(serde_json::Value::as_u64)
@@ -567,7 +577,14 @@ fn dispatch_plugin_op(
                 let out_str = out_path.to_str().ok_or_else(|| {
                     PluginCallError::new(7, "io_error", "输出路径不是有效的 UTF-8")
                 })?;
-                let res = resolve_web_aac_to_file(&track_id, &token, language, out_str, max_bytes)
+                let res = web_aac::resolve_web_aac_to_file_with_hint(
+                    &track_id,
+                    &token,
+                    language,
+                    out_str,
+                    max_bytes,
+                    developer_token_hint,
+                )
                     .map_err(|e| PluginCallError {
                         exit_code: web_aac_exit_code(e.code),
                         code: e.code,
@@ -595,7 +612,14 @@ fn dispatch_plugin_op(
                 let temp_str = temp_path.to_str().ok_or_else(|| {
                     PluginCallError::new(7, "io_error", "临时输出路径不是有效的 UTF-8")
                 })?;
-                let resolved = resolve_web_aac_to_file(&track_id, &token, language, temp_str, max_bytes);
+                let resolved = web_aac::resolve_web_aac_to_file_with_hint(
+                    &track_id,
+                    &token,
+                    language,
+                    temp_str,
+                    max_bytes,
+                    developer_token_hint,
+                );
                 let res = match resolved {
                     Ok(r) => r,
                     Err(e) => {
@@ -762,11 +786,14 @@ fn dispatch_plugin_op(
             Ok(result)
         }
         #[cfg(feature = "apple-auth")]
-        "store_logout" => Ok(serde_json::json!({
-            "ok": true,
-            "loggedIn": false,
-            "cleared": true,
-        })),
+        "store_logout" => {
+            store_clear_runtime_caches();
+            Ok(serde_json::json!({
+                "ok": true,
+                "loggedIn": false,
+                "cleared": true,
+            }))
+        }
         #[cfg(feature = "apple-auth")]
         "store_session_import" => {
             let raw_b64 = req.get("legacySnapshotBase64").and_then(serde_json::Value::as_str).unwrap_or("");
@@ -809,7 +836,7 @@ fn dispatch_plugin_op(
             "message": "原生 Store 登录窗口当前仅在 Windows 核心提供",
         })),
         #[cfg(feature = "apple-auth")]
-        "store_resolve_alac" => {
+        "store_resolve_alac" | "store_resolve_audio" => {
             let sealed = req
                 .get("sealedSession")
                 .and_then(serde_json::Value::as_str)
@@ -823,7 +850,7 @@ fn dispatch_plugin_op(
                     "ok": false,
                     "loggedIn": false,
                     "code": "login_required",
-                    "message": "请先登录 Apple Account/Store 账号后再播放 ALAC 整曲",
+                    "message": "请先登录 Apple Account/Store 账号后再播放会员整曲",
                     "clearSaved": true,
                 }));
             }
@@ -837,6 +864,14 @@ fn dispatch_plugin_op(
                         "message": e.message,
                     }));
                 }
+            };
+            let requested_quality_raw = req.get("quality").and_then(serde_json::Value::as_str);
+            let Some(store_quality) = crate::store_alac::StoreQuality::parse(requested_quality_raw) else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "code": "quality_unsupported",
+                    "message": "不支持所请求的 Apple Music 音质档位",
+                }));
             };
             let host_output_path = req.get("outputPath").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
             let (output_path, relative_path) = if let Some(path) = host_output_path {
@@ -860,7 +895,12 @@ fn dispatch_plugin_op(
                         }));
                     }
                 };
-                let filename = format!("alac-{}-{}.m4a", track_id, random_hex_8());
+                let prefix = match store_quality {
+                    crate::store_alac::StoreQuality::Hires => "hires",
+                    crate::store_alac::StoreQuality::Lossless => "alac",
+                    crate::store_alac::StoreQuality::Aac256 => "aac",
+                };
+                let filename = format!("{prefix}-{}-{}.m4a", track_id, random_hex_8());
                 let path = canonical.join(&filename);
                 let text = match path.to_str() {
                     Some(v) => v.to_string(),
@@ -877,10 +917,10 @@ fn dispatch_plugin_op(
                 return Ok(serde_json::json!({
                     "ok": false,
                     "code": "native_transport_required",
-                    "message": "宿主未提供 invokeToBlob 输出路径；ALAC 无损需要宿主的原生扩展音频直写通道",
+                    "message": "宿主未提供 invokeToBlob 输出路径；需要宿主的原生扩展音频直写通道",
                 }));
             };
-            match store_resolve_alac(sealed, session_key, &track_id, &output_path) {
+            match store_resolve_audio(sealed, session_key, &track_id, store_quality, &output_path) {
                 Ok(mut value) => {
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("relativePath".to_string(), serde_json::Value::String(relative_path));
