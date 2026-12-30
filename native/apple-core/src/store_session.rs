@@ -12,7 +12,7 @@
 
 use serde_json::{Value, json};
 
-use crate::apple_auth::AppleAuthClient;
+use crate::apple_auth::{AppleAuthClient, TrustedPhoneInfo, TwoFactorChannel, TwoFactorDispatch};
 use crate::store_alac::resolve_store_alac;
 use crate::store_seal::{self, OpenedSealed, active_scheme};
 
@@ -260,6 +260,10 @@ struct PendingLogin {
     email: String,
     password: String,
     state: Vec<u8>,
+    active_channel: String,
+    selected_phone_id: Option<i64>,
+    phones: Vec<TrustedPhoneInfo>,
+    sms_only: bool,
 }
 
 impl Drop for PendingLogin {
@@ -270,14 +274,116 @@ impl Drop for PendingLogin {
     }
 }
 
+#[derive(Clone, Default)]
+struct PendingChallengeMeta {
+    active_channel: String,
+    selected_phone_id: Option<i64>,
+    phones: Vec<TrustedPhoneInfo>,
+    sms_only: bool,
+}
+
+fn normalize_channel_name(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sms" | "phone" | "text" => "sms",
+        "trusted_device" | "device_push" | "device" | "push" => "trusted_device",
+        _ => "trusted_device",
+    }
+}
+
+fn parse_requested_channel(raw: &str) -> Option<TwoFactorChannel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "automatic" => Some(TwoFactorChannel::Automatic),
+        "trusted_device" | "device_push" | "device" | "push" => Some(TwoFactorChannel::TrustedDevice),
+        "sms" | "phone" | "text" => Some(TwoFactorChannel::Sms),
+        _ => None,
+    }
+}
+
+fn build_verification_channels(meta: &PendingChallengeMeta) -> Value {
+    let active = normalize_channel_name(&meta.active_channel);
+    let mut channels = Vec::new();
+    if !meta.sms_only {
+        channels.push(json!({
+            "id": "trusted_device",
+            "kind": "device_push",
+            "label": "受信任设备推送",
+            "actionLabel": if active == "trusted_device" { "重新发送至设备" } else { "改用设备推送" },
+            "active": active == "trusted_device",
+            "canSend": true,
+        }));
+    }
+    let targets: Vec<Value> = meta
+        .phones
+        .iter()
+        .map(|phone| {
+            json!({
+                "id": phone.id.to_string(),
+                "label": phone.display_number,
+                "selected": active == "sms" && meta.selected_phone_id == Some(phone.id),
+            })
+        })
+        .collect();
+    let mut sms_channel = json!({
+        "id": "sms",
+        "kind": "sms",
+        "label": "手机短信验证码",
+        "actionLabel": if active == "sms" { "重新发送短信" } else { "发送短信验证码" },
+        "active": active == "sms",
+        "canSend": true,
+    });
+    if !targets.is_empty() {
+        if let Some(obj) = sms_channel.as_object_mut() {
+            obj.insert("targets".to_string(), Value::Array(targets));
+        }
+    }
+    channels.push(sms_channel);
+    Value::Array(channels)
+}
+
+fn attach_challenge_meta(
+    value: &mut Value,
+    meta: &PendingChallengeMeta,
+    delivery_state: &str,
+    cooldown_sec: u32,
+) {
+    let active = normalize_channel_name(&meta.active_channel);
+    let active_target = if active == "sms" {
+        meta.selected_phone_id.map(|id| id.to_string()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if let Some(map) = value.as_object_mut() {
+        map.insert("activeChannel".to_string(), Value::String(active.to_string()));
+        map.insert("activeTargetId".to_string(), Value::String(active_target));
+        map.insert("deliveryState".to_string(), Value::String(delivery_state.to_string()));
+        map.insert("resendCooldownSec".to_string(), Value::from(cooldown_sec));
+        map.insert("verificationChannels".to_string(), build_verification_channels(meta));
+    }
+}
+
+fn meta_from_dispatch(dispatch: &TwoFactorDispatch, fallback: &PendingChallengeMeta) -> PendingChallengeMeta {
+    let phones = if !dispatch.phones.is_empty() {
+        dispatch.phones.clone()
+    } else {
+        fallback.phones.clone()
+    };
+    PendingChallengeMeta {
+        active_channel: dispatch.channel.to_string(),
+        selected_phone_id: dispatch.selected_phone_id.or(fallback.selected_phone_id),
+        phones,
+        sms_only: dispatch.sms_only || fallback.sms_only,
+    }
+}
+
 /// Seal the account credentials with the SDK's interrupted login state so a
-/// later `store_login_verify` can complete 2FA without the plugin JavaScript or
-/// the host ever holding the password. The blob is always encrypted (DPAPI on
-/// Windows, AES-256-GCM elsewhere).
+/// later `store_login_verify` or `store_login_send_code` can complete 2FA
+/// without the plugin JavaScript or the host ever holding the password.
+/// The blob is always encrypted (DPAPI on Windows, AES-256-GCM elsewhere).
 fn pending_from_client(
     client: &AppleAuthClient,
     email: &str,
     password: &str,
+    meta: &PendingChallengeMeta,
     key: Option<&str>,
 ) -> Result<(String, Option<String>), String> {
     let mut state = client.snapshot()?;
@@ -290,6 +396,10 @@ fn pending_from_client(
         "email": email,
         "passwordBase64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, password.as_bytes()),
         "stateBase64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &state),
+        "activeChannel": normalize_channel_name(&meta.active_channel),
+        "selectedPhoneId": meta.selected_phone_id,
+        "phones": meta.phones,
+        "smsOnly": meta.sms_only,
     })
     .to_string();
     let sealed = store_seal::seal_raw(envelope.as_bytes(), key);
@@ -331,7 +441,30 @@ fn open_pending(sealed: &str, key: Option<&str>) -> Result<(PendingLogin, Option
     if email.is_empty() || password.is_empty() || state.is_empty() {
         return Err("login_required: pending login challenge is incomplete".to_string());
     }
-    Ok((PendingLogin { email, password, state }, used_key))
+    let active_channel = parsed
+        .get("activeChannel")
+        .and_then(Value::as_str)
+        .map(|s| normalize_channel_name(s).to_string())
+        .unwrap_or_else(|| "trusted_device".to_string());
+    let selected_phone_id = parsed.get("selectedPhoneId").and_then(Value::as_i64).filter(|&id| id > 0);
+    let phones: Vec<TrustedPhoneInfo> = parsed
+        .get("phones")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let sms_only = parsed.get("smsOnly").and_then(Value::as_bool).unwrap_or(false);
+    Ok((
+        PendingLogin {
+            email,
+            password,
+            state,
+            active_channel,
+            selected_phone_id,
+            phones,
+            sms_only,
+        },
+        used_key,
+    ))
 }
 
 fn pending_error(error: &str) -> Value {
@@ -388,7 +521,44 @@ pub fn login_begin(email: &str, password: &str, key: Option<&str>) -> Value {
             value
         }
         Err(error) if error.starts_with("two_factor_required") => {
-            let (pending, session_key) = match pending_from_client(&client, email, password, key) {
+            // The legacy Android Store endpoint (-22947) does not reliably push a
+            // 2FA notification to trusted devices and exposes no SMS channel.
+            // Immediately trigger Apple's official GrandSlam 2FA delivery here on
+            // a best-effort basis so trusted Apple devices receive the 6-digit popup
+            // (or SMS-only accounts automatically dispatch SMS).
+            let mut meta = PendingChallengeMeta {
+                active_channel: "trusted_device".to_string(),
+                ..Default::default()
+            };
+            let (delivery_state, cooldown_sec, message) =
+                match client.trigger_two_factor(email, password, TwoFactorChannel::Automatic, None) {
+                    Ok(dispatch) if dispatch.sent => {
+                        meta = meta_from_dispatch(&dispatch, &meta);
+                        if dispatch.channel == "sms" {
+                            let label = dispatch
+                                .selected_phone_display
+                                .as_deref()
+                                .unwrap_or("受信任手机号");
+                            (
+                                "sent",
+                                60,
+                                format!("已向 {label} 发送 6 位短信验证码，请输入验证码完成登录。"),
+                            )
+                        } else {
+                            (
+                                "sent",
+                                60,
+                                "已向受信任的 Apple 设备发送 6 位验证码；如未收到可重新发送或切换手机短信验证。".to_string(),
+                            )
+                        }
+                    }
+                    _ => (
+                        "manual",
+                        0,
+                        "Apple 要求双重认证，请输入 6 位验证码；如未收到设备推送，可重新发送或切换手机短信验证。".to_string(),
+                    ),
+                };
+            let (pending, session_key) = match pending_from_client(&client, email, password, &meta, key) {
                 Ok((pending, session_key)) if !pending.is_empty() => (pending, session_key),
                 Ok(_) => return fixed_error("decrypt_failed", "无法保存双重认证挑战", false),
                 Err(err) => return pending_error(&err),
@@ -397,8 +567,9 @@ pub fn login_begin(email: &str, password: &str, key: Option<&str>) -> Value {
                 "ok": true,
                 "loggedIn": false,
                 "needsTwoFactor": true,
-                "message": "Apple 要求双重认证，请输入发送到受信任设备的 6 位验证码",
+                "message": message,
             });
+            attach_challenge_meta(&mut value, &meta, delivery_state, cooldown_sec);
             attach_pending(&mut value, pending, session_key);
             value
         }
@@ -409,7 +580,14 @@ pub fn login_begin(email: &str, password: &str, key: Option<&str>) -> Value {
     }
 }
 
-fn verify_challenge_reply(pending: &str, key: Option<&str>, ok: bool, code: &str, message: &str) -> Value {
+fn verify_challenge_reply(
+    pending: &str,
+    key: Option<&str>,
+    meta: Option<&PendingChallengeMeta>,
+    ok: bool,
+    code: &str,
+    message: &str,
+) -> Value {
     let mut value = json!({
         "ok": ok,
         "loggedIn": false,
@@ -417,8 +595,148 @@ fn verify_challenge_reply(pending: &str, key: Option<&str>, ok: bool, code: &str
         "code": code,
         "message": message,
     });
+    if let Some(m) = meta {
+        attach_challenge_meta(&mut value, m, "pending", 0);
+    }
     attach_pending(&mut value, pending.trim().to_string(), key.map(str::to_string));
     value
+}
+
+/// Resend a trusted-device 2FA push or switch to SMS delivery on an active
+/// sealed pending challenge. Passwords stay inside the native core only and
+/// are wiped before returning.
+pub fn login_send_code(
+    pending_session: &str,
+    channel: &str,
+    phone_id: Option<i64>,
+    key: Option<&str>,
+) -> Value {
+    let pending = pending_session.trim();
+    if pending.is_empty() {
+        return fixed_error("login_required", "双重认证挑战已失效，请重新输入账号密码", false);
+    }
+    let Some(requested_channel) = parse_requested_channel(channel) else {
+        return verify_challenge_reply(
+            pending,
+            key,
+            None,
+            false,
+            "invalid_argument",
+            "不支持的验证方式，请选择受信任设备推送或手机短信验证码",
+        );
+    };
+    let (credentials, reuse_key) = match open_pending(pending, key) {
+        Ok(value) => value,
+        Err(_) => return fixed_error("login_required", "双重认证挑战已失效，请重新输入账号密码", false),
+    };
+    let base_meta = PendingChallengeMeta {
+        active_channel: credentials.active_channel.clone(),
+        selected_phone_id: credentials.selected_phone_id,
+        phones: credentials.phones.clone(),
+        sms_only: credentials.sms_only,
+    };
+    let effective_channel = match requested_channel {
+        TwoFactorChannel::Automatic => {
+            if base_meta.active_channel == "sms" || base_meta.sms_only {
+                TwoFactorChannel::Sms
+            } else {
+                TwoFactorChannel::TrustedDevice
+            }
+        }
+        other => other,
+    };
+    let client = match AppleAuthClient::open(Some(&credentials.state)) {
+        Ok(client) => client,
+        Err(_) => return fixed_error("login_required", "双重认证挑战已损坏，请重新登录", false),
+    };
+    let dispatch_result = client.trigger_two_factor(
+        &credentials.email,
+        &credentials.password,
+        effective_channel,
+        phone_id.filter(|&id| id > 0),
+    );
+    match dispatch_result {
+        Ok(dispatch) => {
+            let next_meta = meta_from_dispatch(&dispatch, &base_meta);
+            let (refreshed, session_key) = match pending_from_client(
+                &client,
+                &credentials.email,
+                &credentials.password,
+                &next_meta,
+                reuse_key.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(_) => (pending.to_string(), reuse_key.clone()),
+            };
+            drop(credentials);
+            let message = if !dispatch.sent {
+                "当前账号未触发新的验证码推送，请直接输入受信任设备上显示的 6 位验证码。".to_string()
+            } else if dispatch.channel == "sms" {
+                let label = dispatch
+                    .selected_phone_display
+                    .as_deref()
+                    .unwrap_or("受信任手机号");
+                format!("已向 {label} 发送 6 位短信验证码，请注意查收并输入验证码。")
+            } else {
+                "已重新向受信任的 Apple 设备发送 6 位验证码，请留意设备弹窗。".to_string()
+            };
+            let mut value = json!({
+                "ok": true,
+                "codeSent": dispatch.sent,
+                "loggedIn": false,
+                "needsTwoFactor": true,
+                "code": "two_factor_required",
+                "message": message,
+            });
+            attach_challenge_meta(
+                &mut value,
+                &next_meta,
+                if dispatch.sent { "sent" } else { "manual" },
+                if dispatch.sent { 60 } else { 0 },
+            );
+            attach_pending(&mut value, refreshed, session_key);
+            value
+        }
+        Err(error) => {
+            let (code, message) = if error.starts_with("rate_limited") {
+                ("rate_limited", "验证码发送过于频繁，请稍后再试")
+            } else if error.starts_with("sms_required") {
+                ("sms_required", "该 Apple 账号仅支持手机短信验证，请切换手机短信验证码")
+            } else if error.starts_with("sms_unavailable") {
+                ("sms_unavailable", "当前 Apple 账号未绑定可用的受信任手机号，请改用受信任设备验证")
+            } else if error.starts_with("network_error") {
+                ("network_error", "连接 Apple 验证服务失败，请检查网络后重试")
+            } else {
+                ("delivery_failed", "暂时无法触发 Apple 验证码发送，请稍后重试或在受信任设备设置中获取验证码")
+            };
+            let mut next_meta = base_meta;
+            if code == "sms_required" {
+                next_meta.sms_only = true;
+            }
+            let (refreshed, session_key) = match pending_from_client(
+                &client,
+                &credentials.email,
+                &credentials.password,
+                &next_meta,
+                reuse_key.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(_) => (pending.to_string(), reuse_key.clone()),
+            };
+            drop(credentials);
+            let mut value = json!({
+                "ok": false,
+                "codeSent": false,
+                "loggedIn": false,
+                "needsTwoFactor": true,
+                "code": code,
+                "message": message,
+            });
+            attach_challenge_meta(&mut value, &next_meta, "failed", 0);
+            attach_pending(&mut value, refreshed, session_key);
+            value
+        }
+    }
 }
 
 /// Second step: submit only the sealed pending challenge plus a 6-digit code.
@@ -431,11 +749,17 @@ pub fn login_verify(pending_session: &str, two_factor: &str, key: Option<&str>) 
     }
     let clean_code = two_factor.trim();
     if clean_code.len() != 6 || !clean_code.bytes().all(|b| b.is_ascii_digit()) {
-        return verify_challenge_reply(pending, key, false, "login_failed", "请输入 6 位 Apple 双重认证验证码");
+        return verify_challenge_reply(pending, key, None, false, "login_failed", "请输入 6 位 Apple 双重认证验证码");
     }
     let (credentials, reuse_key) = match open_pending(pending, key) {
         Ok(value) => value,
         Err(_) => return fixed_error("login_required", "双重认证挑战已失效，请重新输入账号密码", false),
+    };
+    let meta = PendingChallengeMeta {
+        active_channel: credentials.active_channel.clone(),
+        selected_phone_id: credentials.selected_phone_id,
+        phones: credentials.phones.clone(),
+        sms_only: credentials.sms_only,
     };
     let client = match AppleAuthClient::open(Some(&credentials.state)) {
         Ok(client) => client,
@@ -463,6 +787,7 @@ pub fn login_verify(pending_session: &str, two_factor: &str, key: Option<&str>) 
                 &client,
                 &credentials.email,
                 &credentials.password,
+                &meta,
                 reuse_key.as_deref(),
             ) {
                 Ok((refreshed, session_key)) => (refreshed, session_key),
@@ -472,9 +797,10 @@ pub fn login_verify(pending_session: &str, two_factor: &str, key: Option<&str>) 
             verify_challenge_reply(
                 &refreshed,
                 session_key.as_deref(),
+                Some(&meta),
                 false,
                 "login_failed",
-                "验证码未通过或已过期，请检查后重试",
+                "验证码未通过或已过期，请检查后重试，或重新发送验证码",
             )
         }
         Err(error) => {
@@ -484,13 +810,14 @@ pub fn login_verify(pending_session: &str, two_factor: &str, key: Option<&str>) 
                     &client,
                     &credentials.email,
                     &credentials.password,
+                    &meta,
                     reuse_key.as_deref(),
                 ) {
                     Ok((refreshed, session_key)) => (refreshed, session_key),
                     Err(_) => (pending.to_string(), reuse_key.clone()),
                 };
                 drop(credentials);
-                return verify_challenge_reply(&refreshed, session_key.as_deref(), false, "network_error", message);
+                return verify_challenge_reply(&refreshed, session_key.as_deref(), Some(&meta), false, "network_error", message);
             }
             drop(credentials);
             fixed_error(if code == "login_required" { "login_required" } else { code }, message, code == "login_required")
@@ -1175,6 +1502,43 @@ mod tests {
         assert!(err.starts_with("login_required"));
         // Plaintext JSON is never accepted as a challenge without authentication.
         assert!(open_pending(r#"{"kind":"coda-store-login-pending-v1","email":"a@b.c","passwordBase64":"cA==","stateBase64":"eA=="}"#, None).is_err());
+        // Valid v1 pending envelope without channel fields stays backward-compatible.
+        let (compat_blob, compat_key) = store_seal::seal_raw(
+            br#"{"kind":"coda-store-login-pending-v1","email":"user@example.test","passwordBase64":"cA==","stateBase64":"eA=="}"#,
+            None,
+        ).unwrap();
+        let (opened, _) = open_pending(&compat_blob, compat_key.as_deref()).unwrap();
+        assert_eq!(opened.active_channel, "trusted_device");
+        assert!(opened.phones.is_empty());
+        assert!(!opened.sms_only);
+
+        // Verification channels payload contains generic device_push & sms items with masked targets.
+        let channels = build_verification_channels(&PendingChallengeMeta {
+            active_channel: "sms".to_string(),
+            selected_phone_id: Some(2),
+            phones: vec![
+                TrustedPhoneInfo { id: 1, display_number: "+86 ••• •••• ••11".to_string() },
+                TrustedPhoneInfo { id: 2, display_number: "+86 ••• •••• ••22".to_string() },
+            ],
+            sms_only: false,
+        });
+        let arr = channels.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "trusted_device");
+        assert_eq!(arr[0]["active"], false);
+        assert_eq!(arr[1]["id"], "sms");
+        assert_eq!(arr[1]["active"], true);
+        assert_eq!(arr[1]["targets"][1]["id"], "2");
+        assert_eq!(arr[1]["targets"][1]["selected"], true);
+
+        // login_send_code rejects invalid channel and corrupt/empty pending challenges cleanly.
+        let bad_channel = login_send_code("some-pending", "carrier_pigeon", None, None);
+        assert_eq!(bad_channel["ok"], false);
+        assert_eq!(bad_channel["code"], "invalid_argument");
+        assert_eq!(bad_channel["needsTwoFactor"], true);
+        let empty_pending = login_send_code("", "sms", None, None);
+        assert_eq!(empty_pending["ok"], false);
+        assert_eq!(empty_pending["code"], "login_required");
         // Tampering with an AES challenge must be detected.
         #[cfg(not(windows))]
         {
