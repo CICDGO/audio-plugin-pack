@@ -199,18 +199,25 @@ export function configureMusicPlugin(files, drmOrigin, options = {}) {
   const vipEnabled = Boolean(drmEnabled || nativeHostEnabled);
   const profile = manifest.sources && manifest.sources[0] && manifest.sources[0].profile;
   if (profile && Array.isArray(profile.qualities)) {
-    // 统一会员整曲档位（id='lossless'）：可用时自动优先无损 ALAC，否则流畅播放 AAC 256K，不再把无损与会员整曲拆成两条割裂展示。
-    const vipIds = ['lossless', 'aac-256', 'alac'];
+    const vipIds = ['hires', 'lossless', 'aac-256', 'alac'];
     if (vipEnabled) {
       for (const item of profile.qualities) {
         if (item && vipIds.includes(item.id)) {
           item.available = true;
           item.selectable = true;
           delete item.reason;
-          if (item.id === 'lossless') {
+          if (item.id === 'hires') {
+            item.label = '高解析度无损';
+            item.badge = 'Hi-Res';
+            item.detail = 'ALAC 24-bit / 96–192 kHz';
+          } else if (item.id === 'lossless') {
             item.label = '无损';
-            item.badge = '无损';
-            item.detail = 'ALAC 无损 · AAC 256 kbps';
+            item.badge = 'ALAC';
+            item.detail = 'ALAC 无损';
+          } else if (item.id === 'aac-256') {
+            item.label = '高质量';
+            item.badge = 'AAC 256';
+            item.detail = 'AAC 256 kbps';
           }
         }
       }

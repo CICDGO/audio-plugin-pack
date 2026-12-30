@@ -77,10 +77,31 @@
         "supportsQualitySwitch": true,
         "qualities": [
           {
+            "id": "hires",
+            "label": "高解析度无损",
+            "detail": "ALAC 24-bit / 96–192 kHz",
+            "badge": "Hi-Res",
+            "bitrateKbps": 4608,
+            "requiresVip": true,
+            "available": true,
+            "selectable": true
+          },
+          {
             "id": "lossless",
             "label": "无损",
-            "detail": "ALAC 无损 · AAC 256 kbps",
-            "badge": "无损",
+            "detail": "ALAC 无损",
+            "badge": "ALAC",
+            "bitrateKbps": 1411,
+            "requiresVip": true,
+            "available": true,
+            "selectable": true
+          },
+          {
+            "id": "aac-256",
+            "label": "高质量",
+            "detail": "AAC 256 kbps",
+            "badge": "AAC 256",
+            "bitrateKbps": 256,
             "requiresVip": true,
             "available": true,
             "selectable": true
@@ -90,7 +111,9 @@
             "label": "试听",
             "detail": "AAC 试听片段",
             "badge": "试听",
+            "bitrateKbps": 128,
             "requiresVip": false,
+            "available": true,
             "selectable": true
           }
         ],

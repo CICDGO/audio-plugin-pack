@@ -123,12 +123,21 @@ async function testPlugin() {
   const profile = manifest.sources[0].profile;
   assert.equal(profile.defaultQuality, 'lossless');
   assert.equal(profile.supportsQualitySwitch, true);
-  assert.deepEqual(Array.from(profile.qualities, (item) => item.id), ['lossless', 'higher']);
+  assert.deepEqual(Array.from(profile.qualities, (item) => item.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  const hiresTier = profile.qualities.find((item) => item.id === 'hires');
+  assert.equal(hiresTier.label, '高解析度无损');
+  assert.equal(hiresTier.badge, 'Hi-Res');
   const vipTier = profile.qualities.find((item) => item.id === 'lossless');
   assert.equal(vipTier.available, true);
   assert.equal(vipTier.selectable, true);
   assert.equal(vipTier.label, '无损');
-  assert.match(vipTier.detail, /ALAC 无损.*AAC 256 kbps/);
+  assert.equal(vipTier.badge, 'ALAC');
+  assert.match(vipTier.detail, /ALAC 无损/);
+  const hqTier = profile.qualities.find((item) => item.id === 'aac-256');
+  assert.equal(hqTier.available, true);
+  assert.equal(hqTier.selectable, true);
+  assert.equal(hqTier.label, '高质量');
+  assert.equal(hqTier.badge, 'AAC 256');
   assert.doesNotMatch(JSON.stringify(profile.qualities), /Store|暂不可用|wrapper/i);
   const previewTier = profile.qualities.find((item) => item.id === 'higher');
   assert.equal(previewTier.label, '试听');
@@ -212,12 +221,15 @@ async function testPlugin() {
     },
   };
   const qualities = await playback.getTrackQualities(song);
-  assert.equal(qualities.defaultQuality, 'lossless');
+  assert.equal(qualities.defaultQuality, 'aac-256');
   assert.equal(qualities.supportsQualitySwitch, true);
-  assert.deepEqual(Array.from(qualities.qualities, (item) => item.id), ['lossless', 'higher']);
-  assert.equal(qualities.qualities[0].label, '高质量');
-  assert.equal(qualities.qualities[0].requiresVip, true);
-  assert.equal(qualities.qualities[1].label, '试听');
+  assert.deepEqual(Array.from(qualities.qualities, (item) => item.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(qualities.qualities[0].available, false);
+  assert.equal(qualities.qualities[1].available, false);
+  assert.equal(qualities.qualities[2].label, '高质量');
+  assert.equal(qualities.qualities[2].requiresVip, true);
+  assert.equal(qualities.qualities[2].available, true);
+  assert.equal(qualities.qualities[3].label, '试听');
 
   const noLogin = await playback.getAudioSource(song, 'aac-256');
   assert.equal(noLogin.reason, 'login_required');
@@ -242,11 +254,11 @@ async function testPlugin() {
   assert.equal(hubCalls, 2);
   const legacyHq = await playback.getAudioSource(song, 'hq');
   assert.equal(legacyHq.isTrial, false);
-  assert.equal(legacyHq.quality, 'lossless');
+  assert.equal(legacyHq.quality, 'aac-256');
   assert.equal(legacyHq.needsRelogin, true);
   const legacyStandard = await playback.getAudioSource(song, 'standard');
   assert.equal(legacyStandard.isTrial, false);
-  assert.equal(legacyStandard.quality, 'lossless');
+  assert.equal(legacyStandard.quality, 'aac-256');
   assert.equal(legacyStandard.needsRelogin, true);
   assert.equal(hubCalls, 4);
   // 外部 Hub 处于暂停态：动态列表不含 ALAC，显式请求被 Hub 真实状态拒绝。
@@ -303,10 +315,11 @@ async function testPlugin() {
   );
   genericCallRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
   const genericQualities = await genericCallRuntime.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(genericQualities.defaultQuality, 'lossless');
-  assert.deepEqual(Array.from(genericQualities.qualities, (q) => q.id), ['lossless', 'higher']);
-  assert.equal(genericQualities.qualities[0].label, '高质量');
-  assert.equal(genericQualities.qualities[0].needsRelogin, true);
+  assert.equal(genericQualities.defaultQuality, 'aac-256');
+  assert.deepEqual(Array.from(genericQualities.qualities, (q) => q.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(genericQualities.qualities[1].available, false);
+  assert.equal(genericQualities.qualities[2].label, '高质量');
+  assert.equal(genericQualities.qualities[2].needsRelogin, true);
   const genericAudio = await genericCallRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
   assert.equal(genericAudio.isTrial, false);
   assert.equal(genericAudio.quality, 'aac-256');
@@ -376,7 +389,7 @@ async function testPlugin() {
   );
   blobRuntime.caps['auth@1'].restoreSession({ cookie: vipToken });
   const blobQualities = await blobRuntime.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(blobQualities.defaultQuality, 'lossless');
+  assert.equal(blobQualities.defaultQuality, 'aac-256');
   const blobAudio = await blobRuntime.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
   assert.equal(blobFinished, true);
   assert.equal(Buffer.concat(blobChunks).toString('utf8'), 'FAKE_M4A_AAC_STREAM_BYTES');
@@ -384,25 +397,31 @@ async function testPlugin() {
   assert.equal(blobAudio.isTrial, false);
   assert.equal(blobAudio.quality, 'aac-256');
 
-  // Hub 实验性开启 ALAC 但尚未登录统一账号：统一档标为「高质量」，显式请求 alac 如实返回 login_required。
+  // Hub 实验性开启 ALAC 但尚未登录统一账号：hires/lossless 不可用，aac-256 可用且为默认，显式请求 alac 如实返回 login_required。
   nativeGateway = 'nativeLoggedOut';
   const nativeLoggedOutQualities = await playback.getTrackQualities(song);
-  assert.equal(nativeLoggedOutQualities.defaultQuality, 'lossless');
-  assert.equal(nativeLoggedOutQualities.qualities[0].label, '高质量');
+  assert.equal(nativeLoggedOutQualities.defaultQuality, 'aac-256');
+  assert.equal(nativeLoggedOutQualities.qualities[1].available, false);
+  assert.equal(nativeLoggedOutQualities.qualities[2].label, '高质量');
   const alacNeedLogin = await playback.getAudioSource(song, 'alac');
   assert.equal(alacNeedLogin.reason, 'login_required');
   assert.equal(hubCalls, 4);
 
-  // 已登录但尚无本次实网验证：仍标为「高质量」，不虚报「无损」。
+  // 已登录但尚无本次实网验证：lossless 仍不标为可用，绝不虚报「无损」。
   nativeGateway = 'loggedInUnverified';
   const loggedInUnverifiedQualities = await playback.getTrackQualities(song);
-  assert.equal(loggedInUnverifiedQualities.qualities[0].label, '高质量');
+  assert.equal(loggedInUnverifiedQualities.qualities[1].available, false);
+  assert.equal(loggedInUnverifiedQualities.qualities[2].label, '高质量');
   nativeGateway = 'loggedIn';
-  // Hub 报告实测验证成功后，统一主档升级为「无损」；调用 lossless 自动择优 ALAC，显式 alac 仍兼容。
+  // Hub 报告实测验证成功后，无损（ALAC）开放为默认档，高质量（AAC 256）同时保留；调用 lossless 真实返回 ALAC，显式 alac 仍兼容。
   const verifiedQualities = await playback.getTrackQualities(song);
   assert.equal(verifiedQualities.defaultQuality, 'lossless');
-  assert.equal(verifiedQualities.qualities[0].id, 'lossless');
-  assert.equal(verifiedQualities.qualities[0].label, '无损');
+  assert.equal(verifiedQualities.qualities[1].id, 'lossless');
+  assert.equal(verifiedQualities.qualities[1].label, '无损');
+  assert.equal(verifiedQualities.qualities[1].available, true);
+  assert.equal(verifiedQualities.qualities[2].id, 'aac-256');
+  assert.equal(verifiedQualities.qualities[2].label, '高质量');
+  assert.equal(verifiedQualities.qualities[2].available, true);
   const unifiedAlac = await playback.getAudioSource(song, 'lossless');
   assert.equal(unifiedAlac.isTrial, false);
   assert.equal(unifiedAlac.quality, 'lossless');
@@ -447,8 +466,9 @@ async function testPlugin() {
   assert.ok(zeroNodeFiles[0].data.toString('utf8').includes("const DRM_SERVICE_ORIGIN = '';"));
   assert.equal(zeroNodeManifest.sources[0].profile.defaultQuality, 'lossless');
   assert.equal(zeroNodeManifest.sources[0].profile.supportsQualitySwitch, true);
-  assert.deepEqual(Array.from(zeroNodeManifest.sources[0].profile.qualities, (item) => item.id), ['lossless', 'higher']);
+  assert.deepEqual(Array.from(zeroNodeManifest.sources[0].profile.qualities, (item) => item.id), ['hires', 'lossless', 'aac-256', 'higher']);
   assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'lossless').available, true);
+  assert.equal(zeroNodeManifest.sources[0].profile.qualities.find((item) => item.id === 'aac-256').available, true);
   const zeroNodeNoHost = plugin(zeroNodeFiles[0].data, async () => assert.fail('默认无 Hub 包不得请求任何外部 Hub'));
   const zeroNodeNoHostQualities = await zeroNodeNoHost.caps['playback.audio@1'].getTrackQualities(song);
   assert.equal(zeroNodeNoHostQualities.defaultQuality, 'higher');
@@ -475,18 +495,19 @@ async function testPlugin() {
   );
   zeroNodeWithHost.caps['auth@1'].restoreSession({ cookie: vipToken });
   const zeroNodeNativeQualities = await zeroNodeWithHost.caps['playback.audio@1'].getTrackQualities(song);
-  assert.equal(zeroNodeNativeQualities.defaultQuality, 'lossless');
-  assert.deepEqual(Array.from(zeroNodeNativeQualities.qualities, (item) => item.id), ['lossless', 'higher']);
-  assert.equal(zeroNodeNativeQualities.qualities[0].label, '高质量');
-  assert.equal(zeroNodeNativeQualities.qualities[0].needsRelogin, true);
-  const zeroNodeNativeUnified = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'lossless');
-  assert.equal(zeroNodeNativeUnified.isTrial, false);
-  assert.equal(zeroNodeNativeUnified.quality, 'lossless');
-  assert.equal(zeroNodeNativeUnified.actualQuality, 'aac-256');
-  assert.equal(zeroNodeNativeUnified.needsRelogin, true);
+  assert.equal(zeroNodeNativeQualities.defaultQuality, 'aac-256');
+  assert.deepEqual(Array.from(zeroNodeNativeQualities.qualities, (item) => item.id), ['hires', 'lossless', 'aac-256', 'higher']);
+  assert.equal(zeroNodeNativeQualities.qualities[1].available, false);
+  assert.equal(zeroNodeNativeQualities.qualities[2].label, '高质量');
+  assert.equal(zeroNodeNativeQualities.qualities[2].needsRelogin, true);
+  const zeroNodeNativeLossless = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'lossless');
+  assert.equal(zeroNodeNativeLossless.unavailable, true);
+  assert.equal(zeroNodeNativeLossless.reason, 'quality_unsupported');
   const zeroNodeNativeAudio = await zeroNodeWithHost.caps['playback.audio@1'].getAudioSource(song, 'aac-256');
   assert.equal(zeroNodeNativeAudio.isTrial, false);
   assert.equal(zeroNodeNativeAudio.quality, 'aac-256');
+  assert.equal(zeroNodeNativeAudio.actualQuality, 'aac-256');
+  assert.equal(zeroNodeNativeAudio.needsRelogin, true);
   assert.match(zeroNodeNativeAudio.url, /^file:\/\//);
 
   // 分平台原生动态库 .codaplugin 打包与 catalog.json variants 契约校验。

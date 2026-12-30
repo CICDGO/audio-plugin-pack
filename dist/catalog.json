@@ -1,7 +1,7 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798599717359,
+  "updatedAt": 1798600655690,
   "plugins": [
     {
       "id": "itunes",
@@ -40,10 +40,31 @@
         "supportsQualitySwitch": true,
         "qualities": [
           {
+            "id": "hires",
+            "label": "高解析度无损",
+            "detail": "ALAC 24-bit / 96–192 kHz",
+            "badge": "Hi-Res",
+            "bitrateKbps": 4608,
+            "requiresVip": true,
+            "available": true,
+            "selectable": true
+          },
+          {
             "id": "lossless",
             "label": "无损",
-            "detail": "ALAC 无损 · AAC 256 kbps",
-            "badge": "无损",
+            "detail": "ALAC 无损",
+            "badge": "ALAC",
+            "bitrateKbps": 1411,
+            "requiresVip": true,
+            "available": true,
+            "selectable": true
+          },
+          {
+            "id": "aac-256",
+            "label": "高质量",
+            "detail": "AAC 256 kbps",
+            "badge": "AAC 256",
+            "bitrateKbps": 256,
             "requiresVip": true,
             "available": true,
             "selectable": true
@@ -53,7 +74,9 @@
             "label": "试听",
             "detail": "AAC 试听片段",
             "badge": "试听",
+            "bitrateKbps": 128,
             "requiresVip": false,
+            "available": true,
             "selectable": true
           }
         ],
@@ -101,20 +124,20 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "8441ea93f263df10a5b8ab54b1c02c6d3c531dc38713fe6d4419f54352a0db9f",
-      "sizeBytes": 41219,
+      "sha256": "e9038f945a461264ae7d5e06bedecf7b381902367d9313e9a904538272443065",
+      "sizeBytes": 42870,
       "variants": {
         "windows-x86_64": {
           "targetTriple": "x86_64-pc-windows-msvc",
           "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.9/itunes-windows-x86_64.codaplugin",
-          "sha256": "ce587f2fdbe41d4010252f142e722e9a365c72228141de5d0e67bd82374746e2",
-          "sizeBytes": 2089576
+          "sha256": "0348672ea90918b06e52d83866b0b09668e22838b839849a90b3cca7b274c5b3",
+          "sizeBytes": 2124102
         },
         "android-arm64-v8a": {
           "targetTriple": "aarch64-linux-android",
           "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.9/itunes-android-arm64-v8a.codaplugin",
-          "sha256": "e7ac02227a39cba05691982f4f26c1f65a31114e25342e90d658b94c879dab09",
-          "sizeBytes": 2419232
+          "sha256": "3953c92f1c795aad0854ca5d58a7a269e0446cb185f09000784ee489d15be405",
+          "sizeBytes": 2450733
         }
       }
     },

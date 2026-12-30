@@ -43,7 +43,9 @@ function activate(coda) {
   const STORE_RESOLVE_TIMEOUT_MS = 60000;
   const STORE_INTERACTIVE_TIMEOUT_MS = 300000;
   const STORE_LOGIN_FLOW_TTL_MS = 10 * 60 * 1000;
-  const STORE_PROBE_TTL_MS = 30 * 1000;
+  const STORE_PROBE_TTL_MS = 5 * 60 * 1000;
+  const TRACK_META_TTL_MS = 2 * 60 * 1000;
+  const NATIVE_INFO_TTL_MS = 60 * 1000;
   const STORE_KEY_PREFIX = 'coda-aes256gcm-v1-key:';
   const STORE_SEAL_SCHEMES = {
     'windows-dpapi-v1': { id: 'windows-dpapi-v1', prefix: 'coda-dpapi-v1:', needsKey: false },
@@ -60,6 +62,7 @@ function activate(coda) {
     pending: '',
   };
   const storeLoginFlows = new Map();
+  const trackMetaCache = new Map();
   let storeFlowSequence = 0;
   let storeEpoch = 0;
   let storeRestorePromise = null;
@@ -291,7 +294,7 @@ function activate(coda) {
   async function getNativeCoreInfo(force) {
     if (!coda.native) return null;
     const now = Date.now();
-    if (!force && nativeInfoCache && now - nativeInfoCachedAt < 5000) return nativeInfoCache;
+    if (!force && nativeInfoCache && now - nativeInfoCachedAt < NATIVE_INFO_TTL_MS) return nativeInfoCache;
     try {
       if (typeof coda.native.info === 'function') {
         const info = unwrapNativeReply(await Promise.resolve(coda.native.info()));
@@ -430,6 +433,9 @@ function activate(coda) {
     }
     const prevKey = storeSession.key;
     const prevSealed = storeSession.sealed;
+    if (sealed === prevSealed && (!scheme.needsKey || key === prevKey) && storeSession.scheme === scheme.id) {
+      return true;
+    }
     const prevStoredKey = storeSecretGet(STORE_KEY_SLOT);
     if (scheme.needsKey) {
       if (!storeSecretSet(STORE_KEY_SLOT, key)) return false;
@@ -476,6 +482,7 @@ function activate(coda) {
     storeSession.warning = '';
     storeSession.checkedAt = Date.now();
     storeSession.pending = '';
+    trackMetaCache.clear();
     clearStoreLoginFlows();
     storeSecretRemove(STORE_SECRET_SLOT);
     storeSecretRemove(STORE_KEY_SLOT);
@@ -648,6 +655,7 @@ function activate(coda) {
   // their results instead of overwriting this newly persisted session.
   function commitStoreLoginSuccess(res, scheme, flowKey) {
     storeEpoch += 1;
+    trackMetaCache.clear();
     clearStoreLoginFlows();
     storeSession.pending = '';
     storeSession.loggedIn = true;
@@ -1029,77 +1037,153 @@ function activate(coda) {
     return { ok: false, loggedIn: false, needsTwoFactor: false, code: errCode, message: String((res && res.message) || 'Apple 双重认证校验失败') };
   }
 
-  async function resolveStoreAlac(trackId, mode, scheme) {
+  function formatAlacSpec(sampleRate, bitDepth, fallback) {
+    const rate = Number(sampleRate || 0);
+    const depth = Number(bitDepth || 0);
+    if (rate > 0 && depth > 0) {
+      const khz = rate % 1000 === 0 ? String(rate / 1000) : (rate / 1000).toFixed(1).replace(/\.0$/, '');
+      return 'ALAC ' + depth + '-bit / ' + khz + ' kHz';
+    }
+    return fallback;
+  }
+
+  function getCachedTrackMeta(trackId) {
+    if (!trackId) return null;
+    const key = storeEpoch + ':' + trackId;
+    const entry = trackMetaCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAt >= TRACK_META_TTL_MS) {
+      trackMetaCache.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  function rememberTrackMeta(trackId, result) {
+    if (!trackId || !result || typeof result !== 'object') return;
+    const avail = Array.isArray(result.availableQualities)
+      ? result.availableQualities.map((v) => String(v || '').trim().toLowerCase()).filter(Boolean)
+      : null;
+    if (!avail || avail.length === 0) return;
+    if (trackMetaCache.size >= 64) {
+      const firstKey = trackMetaCache.keys().next().value;
+      if (firstKey !== undefined) trackMetaCache.delete(firstKey);
+    }
+    trackMetaCache.set(storeEpoch + ':' + trackId, {
+      hasHires: avail.includes('hires'),
+      hasLossless: avail.includes('lossless'),
+      hasAac256: avail.includes('aac-256'),
+      hiresSampleRate: Number(result.hiresSampleRate || 0) || 0,
+      hiresBitDepth: Number(result.hiresBitDepth || 0) || 0,
+      losslessSampleRate: Number(result.losslessSampleRate || 0) || 0,
+      losslessBitDepth: Number(result.losslessBitDepth || 0) || 0,
+      cachedAt: Date.now(),
+    });
+  }
+
+  async function resolveStoreTrack(trackId, requestedStoreQuality, returnQualityId, mode, scheme) {
     const loaded = loadStoredSession(scheme);
     if (!loaded || loaded.invalid) {
       if (loaded && loaded.invalid) clearStoredSession();
-      return { unavailable: true, reason: 'login_required', message: '请先登录 Apple Account/Apple Music Store 账号后再播放 ALAC 整曲' };
+      return { unavailable: true, reason: 'login_required', message: '请先登录 Apple Account 账号后再播放会员整曲' };
     }
     if (!coda.native || typeof coda.native.invokeToBlob !== 'function') {
-      return { unavailable: true, reason: 'quality_unsupported', message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布 ALAC M4A' };
+      return { unavailable: true, reason: 'quality_unsupported', message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布原生整曲 M4A' };
     }
+    const targetQuality = requestedStoreQuality === 'hires'
+      ? 'hires'
+      : (requestedStoreQuality === 'aac-256' ? 'aac-256' : 'lossless');
+    const expectedCodec = targetQuality === 'aac-256' ? 'aac' : 'alac';
+    const epoch = storeEpoch;
     let raw;
     try {
-      const payload = { sealedSession: loaded.sealed, trackId };
+      const payload = { sealedSession: loaded.sealed, trackId, quality: targetQuality };
       if (scheme.needsKey) payload.sessionKey = loaded.key;
       raw = await coda.native.invokeToBlob('store_resolve_alac', payload, {
         mimeType: 'audio/mp4', ext: 'm4a', timeoutMs: STORE_RESOLVE_TIMEOUT_MS,
       });
     } catch (err) {
       const code = nativeErrorCode(err);
-      if (code === 'login_required' || code === 'login_failed') clearStoredSession();
+      if (epoch === storeEpoch && (code === 'login_required' || code === 'login_failed')) clearStoredSession();
       const reason = ['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported', 'rate_limited'].includes(code)
         ? code : 'drm_protected';
-      return { unavailable: true, reason, message: code === 'login_required' ? 'Apple Store 登录态已失效，请重新登录' : 'Apple Music ALAC 原生解码失败' };
+      const defaultMsg = code === 'login_required'
+        ? 'Apple 登录态已失效，请重新登录'
+        : (code === 'quality_unsupported'
+          ? (targetQuality === 'hires' ? '该曲目暂不提供高解析度无损版本' : '当前曲目不支持所选音质')
+          : 'Apple Music 原生解码失败');
+      return { unavailable: true, reason, message: defaultMsg };
     }
     const outer = raw && typeof raw === 'object' ? raw : {};
     const result = outer.result && typeof outer.result === 'object' ? outer.result : unwrapNativeReply(outer);
     if (result && result.ok === false) {
       const code = nativeErrorCode(result);
-      if (code === 'login_required' || code === 'login_failed') clearStoredSession();
+      if (epoch === storeEpoch && (code === 'login_required' || code === 'login_failed')) clearStoredSession();
+      const reason = ['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported', 'rate_limited'].includes(code)
+        ? code : 'drm_protected';
       return {
         unavailable: true,
-        reason: ['login_required', 'vip_required', 'track_unavailable', 'drm_protected', 'network_error', 'quality_unsupported', 'rate_limited'].includes(code) ? code : 'drm_protected',
-        message: code === 'login_required' ? 'Apple Store 登录态已失效，请重新登录' : 'Apple Music ALAC 原生解码失败',
+        reason,
+        message: code === 'login_required'
+          ? 'Apple 登录态已失效，请重新登录'
+          : (code === 'quality_unsupported' && targetQuality === 'hires'
+            ? '该曲目暂不提供高解析度无损版本'
+            : String(result.message || 'Apple Music 原生解码失败')),
       };
     }
-    if (!result || result.ok !== true || result.quality !== 'alac' || result.codec !== 'alac') {
-      return { unavailable: true, reason: 'drm_protected', message: 'Apple Music ALAC 原生核心未返回有效的 ALAC 输出' };
+    const actualCodec = String((result && result.codec) || '').trim().toLowerCase();
+    const returnedQuality = String((result && result.quality) || '').trim().toLowerCase();
+    const validCodec = expectedCodec === 'aac'
+      ? (actualCodec === 'aac' && (returnedQuality === 'aac-256' || returnedQuality === 'aac'))
+      : (actualCodec === 'alac' && (returnedQuality === 'alac' || returnedQuality === 'lossless' || returnedQuality === 'hires'));
+    if (!result || result.ok !== true || !validCodec) {
+      return { unavailable: true, reason: 'quality_unsupported', message: 'Apple Music 原生核心未返回与所选档位匹配的音频输出' };
+    }
+    if (targetQuality === 'hires' && returnedQuality !== 'hires') {
+      return { unavailable: true, reason: 'quality_unsupported', message: '该曲目暂不提供高解析度无损版本' };
     }
     const url = typeof outer.url === 'string' ? outer.url : (typeof result.url === 'string' ? result.url : '');
     if (!url.trim()) {
-      return { unavailable: true, reason: 'drm_protected', message: 'Apple Music ALAC 原生核心没有返回可播放地址' };
+      return { unavailable: true, reason: 'drm_protected', message: 'Apple Music 原生核心没有返回可播放地址' };
     }
-    if (typeof result.sealedSession === 'string' && result.sealedSession) {
-      if (!persistStoreSession(result, scheme, loaded)) {
-        // A non-persisted refresh must not throw away already-produced audio;
-        // keep the refreshed encrypted session available for this activation.
-        if (isSealedForScheme(result.sealedSession, scheme)) {
-          storeSession.sealed = result.sealedSession.trim();
-          if (scheme.needsKey) storeSession.key = isStoreKey(result.sessionKey) ? result.sessionKey.trim() : loaded.key;
-          storeSession.scheme = scheme.id;
-          storeSession.warning = 'secret_store_failed';
+    if (epoch === storeEpoch) {
+      if (typeof result.sealedSession === 'string' && result.sealedSession) {
+        if (!persistStoreSession(result, scheme, loaded)) {
+          if (isSealedForScheme(result.sealedSession, scheme)) {
+            storeSession.sealed = result.sealedSession.trim();
+            if (scheme.needsKey) storeSession.key = isStoreKey(result.sessionKey) ? result.sessionKey.trim() : loaded.key;
+            storeSession.scheme = scheme.id;
+            storeSession.warning = 'secret_store_failed';
+          } else {
+            return { unavailable: true, reason: 'drm_protected', message: '原生核心返回了无效的刷新会话密文' };
+          }
         } else {
-          return { unavailable: true, reason: 'drm_protected', message: '原生核心返回了无效的刷新会话密文' };
+          storeSession.warning = '';
         }
-      } else {
-        storeSession.warning = '';
       }
+      storeSession.loggedIn = true;
+      storeSession.onlineVerified = true;
+      storeSession.checkedAt = Date.now();
+      if (typeof result.storefront === 'string' && result.storefront.trim()) {
+        storeSession.storefront = result.storefront.trim().slice(0, 48);
+      }
+      rememberTrackMeta(trackId, result);
     }
-    storeSession.loggedIn = true;
-    storeSession.onlineVerified = true;
-    storeSession.checkedAt = Date.now();
-    if (typeof result.storefront === 'string' && result.storefront.trim()) {
-      storeSession.storefront = result.storefront.trim().slice(0, 48);
-    }
+    const resolvedBy = targetQuality === 'hires'
+      ? 'Apple Music · 插件内置原生核心（高解析度无损 ALAC）'
+      : (targetQuality === 'aac-256'
+        ? 'Apple Music · 插件内置原生核心（高质量 AAC 256）'
+        : 'Apple Music · 插件内置原生核心（无损 ALAC）');
     return {
       url: url.trim(),
       mimeType: outer.mimeType || result.mimeType || 'audio/mp4',
-      quality: 'alac',
-      actualQuality: 'alac',
-      codec: 'alac',
+      quality: returnQualityId || targetQuality,
+      actualQuality: String(result.actualQuality || (targetQuality === 'hires' ? 'alac-hires' : (targetQuality === 'aac-256' ? 'aac-256' : 'alac'))),
+      codec: actualCodec,
+      ...(Number(result.sampleRate || 0) > 0 ? { sampleRate: Number(result.sampleRate) } : {}),
+      ...(Number(result.bitDepth || 0) > 0 ? { bitDepth: Number(result.bitDepth) } : {}),
       isTrial: false,
-      resolvedBy: 'Apple Music · 插件内置原生核心（无损 ALAC）',
+      resolvedBy,
       expiresAt: 0,
     };
   }
@@ -1436,28 +1520,23 @@ function activate(coda) {
           const hasNativeCore = Boolean(nativeMode);
           const qualities = [];
           let vipReady = false;
+          let alacVerified = false;
+          let hiresSupported = false;
           if ((hasNativeCore || DRM_SERVICE_ORIGIN) && trackId) {
-            // ALAC 只在原生包具备 Store SDK、宿主提供 invokeToBlob 且已保存
-            // 加密 Store 会话时展示。未提供通用原生加载器时，先确认显式配置的
-            // 外部 Hub 可达再暴露会员档，避免误报可用。
-            let alacVerified = false;
             if (hasNativeCore) {
               vipReady = true;
-              // Only consult Store capability/state when sealed material was
-              // actually left by a previous activation; pure AAC hosts with no
-              // Store secret never pay an extra native info round-trip here.
               const hasStoredCandidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
               const info = hasStoredCandidate ? await getNativeCoreInfo(false) : null;
               const scheme = nativeStoreScheme(info);
               if (scheme) {
-                // Persistent Store state comes only from the host's whitelisted
-                // coda.secrets slots. Querying qualities requests online proof:
-                // restoreStoreSession(true) reuses the 30s cache only when that
-                // proof already exists, otherwise it runs the authenticated probe.
-                // A local-only unseal or a network outage keeps the sealed
-                // session for later retry but never advertises ALAC as usable.
                 const state = await restoreStoreSession(true);
                 alacVerified = Boolean(state && state.loggedIn && state.onlineVerified);
+                hiresSupported = Boolean(
+                  alacVerified &&
+                  info &&
+                  Array.isArray(info.qualities) &&
+                  info.qualities.includes('hires'),
+                );
               }
             } else if (DRM_SERVICE_ORIGIN) {
               let nativeAccount = null;
@@ -1476,30 +1555,73 @@ function activate(coda) {
               const nativeReady = Boolean(nativeAccount && nativeAccount.native && nativeAccount.native.available);
               const loggedIn = Boolean(nativeAccount && nativeAccount.account && nativeAccount.account.loggedIn);
               alacVerified = Boolean(vipReady && notPaused && nativeReady && loggedIn && nativeAccount.native.liveVerified);
+              hiresSupported = Boolean(
+                alacVerified &&
+                Array.isArray(nativeAccount && nativeAccount.native && nativeAccount.native.qualities) &&
+                nativeAccount.native.qualities.includes('hires'),
+              );
             }
             if (vipReady) {
               const hasLegacyWebOnly = !alacVerified && Boolean(extractMediaUserToken(savedCookie));
-              const needsRelogin = hasLegacyWebOnly;
+              const lockReason = hasLegacyWebOnly ? '请重新登录以解锁无损' : '请登录 Apple 账号解锁';
+              const meta = alacVerified ? getCachedTrackMeta(trackId) : null;
+              const trackHasHires = !meta || meta.hasHires;
+              const hiresAvailable = Boolean(alacVerified && hiresSupported && trackHasHires);
+              const hiresReason = !alacVerified
+                ? lockReason
+                : (!hiresSupported ? '当前原生核心暂不支持高解析度无损' : (!trackHasHires ? '该曲目无高解析度版本' : ''));
+              qualities.push({
+                id: 'hires',
+                label: '高解析度无损',
+                detail: meta && meta.hasHires
+                  ? formatAlacSpec(meta.hiresSampleRate, meta.hiresBitDepth, 'ALAC 24-bit / 96–192 kHz')
+                  : 'ALAC 24-bit / 96–192 kHz',
+                badge: 'Hi-Res',
+                bitrateKbps: 4608,
+                requiresVip: true,
+                available: hiresAvailable,
+                selectable: hiresAvailable,
+                ...(hiresAvailable ? {} : { reason: hiresReason }),
+              });
               qualities.push({
                 id: 'lossless',
-                label: alacVerified ? '无损' : '高质量',
-                detail: alacVerified
-                  ? 'ALAC 无损 · AAC 256 kbps'
-                  : (needsRelogin
-                    ? 'AAC 256 kbps · 请重新登录以解锁无损音质'
-                    : 'ALAC 无损 · AAC 256 kbps'),
-                badge: alacVerified ? 'ALAC' : '高质量',
+                label: '无损',
+                detail: meta && meta.hasLossless
+                  ? formatAlacSpec(meta.losslessSampleRate, meta.losslessBitDepth, 'ALAC 无损')
+                  : 'ALAC 无损',
+                badge: 'ALAC',
+                bitrateKbps: 1411,
+                requiresVip: true,
+                available: alacVerified,
+                selectable: alacVerified,
+                ...(alacVerified ? {} : { reason: lockReason, ...(hasLegacyWebOnly ? { needsRelogin: true } : {}) }),
+              });
+              qualities.push({
+                id: 'aac-256',
+                label: '高质量',
+                detail: hasLegacyWebOnly ? 'AAC 256 kbps · 请重新登录以解锁无损音质' : 'AAC 256 kbps',
+                badge: 'AAC 256',
+                bitrateKbps: 256,
                 requiresVip: true,
                 available: true,
                 selectable: true,
-                ...(needsRelogin ? { needsRelogin: true, reloginReason: '请重新登录以解锁无损音质' } : {}),
+                ...(hasLegacyWebOnly ? { needsRelogin: true, reloginReason: '请重新登录以解锁无损音质' } : {}),
               });
             }
           }
-          qualities.push({ id: 'higher', label: '试听', detail: 'AAC 试听片段', badge: '试听', requiresVip: false, available: true, selectable: true });
+          qualities.push({
+            id: 'higher',
+            label: '试听',
+            detail: 'AAC 试听片段',
+            badge: '试听',
+            bitrateKbps: 128,
+            requiresVip: false,
+            available: true,
+            selectable: true,
+          });
           return {
             qualities,
-            defaultQuality: vipReady ? 'lossless' : 'higher',
+            defaultQuality: vipReady ? (alacVerified ? 'lossless' : 'aac-256') : 'higher',
             supportsQualitySwitch: qualities.length > 1,
           };
         },
@@ -1507,58 +1629,78 @@ function activate(coda) {
           const id = catalogTrackId(song);
           const nativeMode = await detectNativeCoreMode();
           const hasNativeCore = Boolean(nativeMode);
-          const defaultQuality = (hasNativeCore || DRM_SERVICE_ORIGIN) && id ? 'lossless' : 'higher';
-          const LEGACY_QUALITY_MAP = {
+          const hasStoreCandidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
+          const defaultQuality = (hasNativeCore || DRM_SERVICE_ORIGIN) && id
+            ? (hasStoreCandidate ? 'lossless' : 'aac-256')
+            : 'higher';
+          const QUALITY_MAP = {
+            hires: 'hires',
+            'hi-res': 'hires',
+            'alac-hires': 'hires',
+            hi_res: 'hires',
             lossless: 'lossless',
-            vip: 'lossless',
-            hq: 'lossless',
-            exhigh: 'lossless',
-            high: 'lossless',
-            '320k': 'lossless',
-            standard: 'lossless',
-            '128k': 'lossless',
             sq: 'lossless',
-            hires: 'lossless',
             flac: 'lossless',
             alac: 'alac',
             'aac-256': 'aac-256',
+            aac256: 'aac-256',
+            aac: 'aac-256',
+            vip: 'aac-256',
+            hq: 'aac-256',
+            exhigh: 'aac-256',
+            high: 'aac-256',
+            '320k': 'aac-256',
+            standard: 'aac-256',
+            '128k': 'aac-256',
             higher: 'higher',
             preview: 'higher',
             trial: 'higher',
           };
           const rawRequested = String(quality || defaultQuality).trim().toLowerCase();
-          const requested = Object.prototype.hasOwnProperty.call(LEGACY_QUALITY_MAP, rawRequested)
-            ? LEGACY_QUALITY_MAP[rawRequested]
+          const requested = Object.prototype.hasOwnProperty.call(QUALITY_MAP, rawRequested)
+            ? QUALITY_MAP[rawRequested]
             : rawRequested;
-          const isUnified = requested === 'lossless';
+          const isHires = requested === 'hires';
+          const isLossless = requested === 'lossless';
           const isAlacExplicit = requested === 'alac';
-          const isAacExplicit = requested === 'aac-256';
-          const isPreviewExplicit = requested === 'higher';
-          if (!isUnified && !isAlacExplicit && !isAacExplicit && !isPreviewExplicit) {
+          const isAac = requested === 'aac-256';
+          const isPreview = requested === 'higher';
+          if (!isHires && !isLossless && !isAlacExplicit && !isAac && !isPreview) {
             return {
               unavailable: true,
               reason: 'quality_unsupported',
-              message: '当前本地整曲解码支持会员整曲（无损 ALAC / AAC 256K）与官方试听；该扩展音质暂不可用',
+              message: '当前本地整曲解码支持高解析度无损、无损（ALAC）、高质量（AAC 256）与官方试听；该扩展音质暂不可用',
             };
           }
 
-          async function tryResolveAlac(strict) {
+          async function tryResolveStore(storeTier, returnQualityId, strict) {
             if (!id) {
-              return { unavailable: true, reason: 'quality_unsupported', message: 'Apple Music 缺少公开曲目 ID，无法解码无损整曲' };
+              return { unavailable: true, reason: 'quality_unsupported', message: 'Apple Music 缺少公开曲目 ID，无法解码会员整曲' };
             }
+            const hasLegacyWeb = Boolean(extractMediaUserToken(savedCookie));
             if (hasNativeCore) {
               if (!coda.native || typeof coda.native.invokeToBlob !== 'function') {
                 return strict
                   ? {
                       unavailable: true,
                       reason: 'quality_unsupported',
-                      message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布 ALAC M4A。请升级宿主或改用 AAC 256K',
+                      message: '当前宿主缺少 coda.native.invokeToBlob 音频直写通道，无法发布无损 ALAC M4A。请升级宿主或改用高质量（AAC 256）',
                     }
                   : null;
               }
-              if (!strict) {
-                const hasCandidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
-                if (!hasCandidate) return null;
+              const candidate = Boolean(storeSession.sealed || storeSecretGet(STORE_SECRET_SLOT));
+              if (!candidate) {
+                if (!strict) return null;
+                if (hasLegacyWeb && storeTier !== 'aac-256') {
+                  return {
+                    unavailable: true,
+                    reason: 'quality_unsupported',
+                    needsRelogin: true,
+                    reloginMessage: '请重新登录以解锁无损音质',
+                    message: '请重新登录以解锁无损音质',
+                  };
+                }
+                return { unavailable: true, reason: 'login_required', message: '请先使用 Apple Account 登录后再播放无损整曲' };
               }
               const info = await getNativeCoreInfo(false);
               const scheme = nativeStoreScheme(info);
@@ -1567,19 +1709,23 @@ function activate(coda) {
                   ? {
                       unavailable: true,
                       reason: 'quality_unsupported',
-                      message: '当前原生插件包不包含无损 ALAC / 会话封存模块（需要支持 apple-auth 的原生变体，且宿主提供 coda.native.invokeToBlob）。请安装对应的 Windows x64 / Android arm64 原生变体包，或改用 AAC 256K',
+                      message: '当前原生插件包不包含无损 ALAC / 会话封存模块（需要支持 apple-auth 的原生变体，且宿主提供 coda.native.invokeToBlob）。请安装对应的 Windows x64 / Android arm64 原生变体包，或改用高质量（AAC 256）',
                     }
                   : null;
               }
-              const restored = await restoreStoreSession(true);
-              if (!restored.loggedIn) {
-                return strict
-                  ? { unavailable: true, reason: 'login_required', message: '请先使用 Apple Account 登录后再播放无损 ALAC 整曲' }
-                  : null;
+              if (storeTier === 'hires' && !(info && Array.isArray(info.qualities) && info.qualities.includes('hires'))) {
+                return {
+                  unavailable: true,
+                  reason: 'quality_unsupported',
+                  message: '当前原生插件包暂不支持高解析度无损，请更新插件或改用无损（ALAC）',
+                };
               }
-              return await resolveStoreAlac(id, nativeMode, scheme);
+              // Fast path: skip the redundant pre-playback `store_session_status(probe=true)`
+              // round-trip; `store_resolve_alac` itself authenticates with the sealed session
+              // and clears it immediately if Apple reports `login_required`.
+              return await resolveStoreTrack(id, storeTier, returnQualityId, nativeMode, scheme);
             }
-            if (!DRM_SERVICE_ORIGIN) {
+            if (!DRM_SERVICE_ORIGIN || storeTier === 'aac-256') {
               return strict
                 ? { unavailable: true, reason: 'quality_unsupported', message: '当前宿主未启用原生 Apple Music 核心，无损 ALAC 暂不可用' }
                 : null;
@@ -1597,7 +1743,7 @@ function activate(coda) {
                   ? {
                       unavailable: true,
                       reason: 'quality_unsupported',
-                      message: (hubStatus && hubStatus.alacPausedReason) || '当前解码服务暂未启用无损 ALAC，将优先使用会员整曲 AAC 256K',
+                      message: (hubStatus && hubStatus.alacPausedReason) || '当前解码服务暂未启用无损 ALAC，请改用高质量（AAC 256）',
                     }
                   : null;
               }
@@ -1611,10 +1757,11 @@ function activate(coda) {
                   ? { unavailable: true, reason: 'login_required', message: '请先在本机 Hub 登录 Apple Account 订阅账号后再播放无损 ALAC 整曲' }
                   : null;
               }
+              const hubQuality = storeTier === 'hires' ? 'hires' : 'alac';
               const res = await coda.net.fetch(DRM_SERVICE_ORIGIN + '/api/itunes/drm/resolve', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                json: { trackId: id, language: 'zh-Hans-CN', quality: 'alac' },
+                json: { trackId: id, language: 'zh-Hans-CN', quality: hubQuality },
                 cookies: false,
                 timeout: 20000,
               });
@@ -1630,8 +1777,8 @@ function activate(coda) {
               }
               return {
                 url: data.url,
-                quality: 'alac',
-                actualQuality: 'alac',
+                quality: returnQualityId || storeTier,
+                actualQuality: storeTier === 'hires' ? 'alac-hires' : 'alac',
                 codec: 'alac',
                 isTrial: false,
                 resolvedBy: 'Apple Music · 本地 Rust FairPlay 核心（无损 ALAC）',
@@ -1642,7 +1789,7 @@ function activate(coda) {
             }
           }
 
-          async function tryResolveAac(targetQuality) {
+          async function tryResolveWebAac(targetQuality) {
             if ((!hasNativeCore && !DRM_SERVICE_ORIGIN) || !id) {
               return {
                 unavailable: true,
@@ -1669,6 +1816,9 @@ function activate(coda) {
                   maxBytes: 80 * 1024 * 1024,
                   returnBase64: !hasLocalFileMediaChannel(),
                 };
+                if (cachedDevToken && Date.now() - cachedAt < 12 * 3600 * 1000) {
+                  payload.developerToken = cachedDevToken;
+                }
                 const rawReply = nativeMode === 'call'
                   ? await coda.native.call(NATIVE_MODULE_ID, 'resolve_web_aac', payload, { timeoutMs: 45000 })
                   : await coda.native.invoke('resolve_web_aac', payload);
@@ -1688,7 +1838,7 @@ function activate(coda) {
                     actualQuality: 'aac-256',
                     codec: 'aac',
                     isTrial: false,
-                    resolvedBy: 'Apple Music · 插件内置原生核心',
+                    resolvedBy: 'Apple Music · 插件内置原生核心（高质量 AAC 256）',
                     expiresAt: published.expiresAt || Number(nativeRes && nativeRes.expiresAt) || 0,
                   };
                 }
@@ -1745,13 +1895,16 @@ function activate(coda) {
             }
           }
 
+          if (isHires) {
+            return await tryResolveStore('hires', 'hires', true);
+          }
           if (isAlacExplicit) {
-            return await tryResolveAlac(true);
+            return await tryResolveStore('lossless', 'alac', true);
           }
-          if (isAacExplicit) {
-            return await tryResolveAac('aac-256');
+          if (isLossless) {
+            return await tryResolveStore('lossless', 'lossless', true);
           }
-          if (isUnified) {
+          if (isAac) {
             if ((!hasNativeCore && !DRM_SERVICE_ORIGIN) || !id) {
               return {
                 unavailable: true,
@@ -1761,25 +1914,27 @@ function activate(coda) {
                   : '当前客户端尚未启用插件原生模块加载（coda.native）或未安装当前平台原生插件包，请改用官方试听预览',
               };
             }
-            const alacAttempt = await tryResolveAlac(false);
-            if (alacAttempt && !alacAttempt.unavailable && alacAttempt.url) {
-              return Object.assign({}, alacAttempt, { quality: 'lossless', actualQuality: 'alac', codec: 'alac' });
+            // Prefer Store Enhanced HLS AAC 256 when a Store session is active
+            // (reuses in-process hot session & master playlist cache with 0 extra login).
+            const storeAac = await tryResolveStore('aac-256', 'aac-256', false);
+            if (storeAac && !storeAac.unavailable && storeAac.url) {
+              return storeAac;
             }
             const mt = extractMediaUserToken(savedCookie);
             if (mt) {
-              const aacRes = await tryResolveAac('lossless');
-              if (aacRes && !aacRes.unavailable && aacRes.url && (!alacAttempt || alacAttempt.unavailable)) {
-                return Object.assign({}, aacRes, { needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' });
+              const webAac = await tryResolveWebAac('aac-256');
+              if (webAac && !webAac.unavailable && webAac.url && !hasStoreCandidate) {
+                return Object.assign({}, webAac, { needsRelogin: true, reloginMessage: '请重新登录以解锁无损音质' });
               }
-              return aacRes;
+              return webAac;
             }
-            if (alacAttempt && alacAttempt.unavailable) {
-              return alacAttempt;
+            if (storeAac && storeAac.unavailable) {
+              return storeAac;
             }
             return {
               unavailable: true,
               reason: 'login_required',
-              message: '请先登录有有效订阅的 Apple Music 账号，再播放会员整曲',
+              message: '请先登录有有效订阅的 Apple Music 账号，再播放高质量整曲',
             };
           }
           const direct = song && song.data && song.data.previewUrl;
