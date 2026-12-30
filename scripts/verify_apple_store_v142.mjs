@@ -59,9 +59,11 @@ function createPlatform(platform) {
   const isAes = platform === 'android';
   const scheme = isAes ? 'ring-aes256gcm-v1' : 'windows-dpapi-v1';
   const prefix = isAes ? AES_PREFIX : DPAPI_PREFIX;
-  const log = { info: 0, begin: 0, verify: 0, status: 0, resolve: 0, interactive: 0, invoke: 0, call: 0, fetch: 0 };
+  const log = { info: 0, begin: 0, sendCode: 0, verify: 0, status: 0, resolve: 0, interactive: 0, invoke: 0, call: 0, fetch: 0 };
   const state = {
     mode: 'normal', // normal | login_required | login_failed | twofa | wrong_then_ok | network_error | no_token
+    supportsSendCode: true,
+    sendCodeMode: 'ok', // ok | rate_limited
     pending: [],
     statusCalls: 0,
     sealSeq: 0,
@@ -79,11 +81,14 @@ function createPlatform(platform) {
       state.lastPayloads[op] = JSON.parse(JSON.stringify(req || {}));
       if (op === 'info') {
         // Both the coda.native.info()/invoke wrapper and raw plugin_call shapes.
+        const ops = ['info', 'resolve_web_aac', 'store_session_status', 'store_login_begin', 'store_login_verify', 'store_resolve_alac', 'store_logout'];
+        if (state.supportsSendCode) ops.push('store_login_send_code');
         return { ok: true, name: 'itunes-core', abiVersion: 1,
           qualities: ['aac-256', 'alac'], alacPaused: false,
           storePersistence: scheme, storeSealSchemes: [scheme],
           storeInteractiveLogin: !isAes, storeTwoStepLogin: true,
-          ops: ['info', 'resolve_web_aac', 'store_session_status', 'store_login_begin', 'store_login_verify', 'store_resolve_alac', 'store_logout'] };
+          storeTwoFactorChannels: state.supportsSendCode ? ['trusted_device', 'sms'] : [],
+          ops };
       }
       if (op === 'store_session_status') {
         log.status += 1;
@@ -112,6 +117,47 @@ function createPlatform(platform) {
         state.pendingSeals = [p.pendingSession];
         if (state.mode === 'no_token') return { ok: false, loggedIn: false, code: 'two_factor_required', message: 'need code' };
         return { ok: true, loggedIn: false, needsTwoFactor: true, ...p, message: '2FA required' };
+      }
+      if (op === 'store_login_send_code') {
+        log.sendCode += 1;
+        if (!req.pendingSession || !state.pendingSeals.includes(req.pendingSession)) {
+          return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: 'stale pending' };
+        }
+        if (isAes) assert.equal(req.sessionKey, state.lastPending.sessionKey, 'send_code uses pending key');
+        assert.equal(req.password, undefined, 'send_code never resends password');
+        const refreshed = seal('pending');
+        state.lastPending.pendingSession = refreshed;
+        state.pendingSeals.push(refreshed);
+        const ch = req.channel === 'sms' ? 'sms' : 'trusted_device';
+        const selectedPhone = ch === 'sms' ? String(req.phoneId || 1) : '';
+        const targets = [
+          { id: '1', label: '+86 ••• •••• ••11', selected: selectedPhone === '1' },
+          { id: '2', label: '+86 ••• •••• ••22', selected: selectedPhone === '2' },
+        ];
+        const channels = [
+          { id: 'trusted_device', kind: 'device_push', label: '受信任设备推送', actionLabel: ch === 'trusted_device' ? '重新发送至设备' : '改用设备推送', active: ch === 'trusted_device', canSend: true },
+          { id: 'sms', kind: 'sms', label: '手机短信验证码', actionLabel: ch === 'sms' ? '重新发送短信' : '发送短信验证码', active: ch === 'sms', canSend: true, targets },
+        ];
+        if (state.sendCodeMode === 'rate_limited') {
+          return {
+            ok: false, codeSent: false, loggedIn: false, needsTwoFactor: true,
+            code: 'rate_limited', pendingSession: refreshed,
+            ...(isAes ? { sessionKey: state.lastPending.sessionKey } : {}),
+            activeChannel: ch, activeTargetId: selectedPhone, deliveryState: 'failed', resendCooldownSec: 0,
+            verificationChannels: channels,
+            message: '验证码发送过于频繁，请稍后再试',
+          };
+        }
+        return {
+          ok: true, codeSent: true, loggedIn: false, needsTwoFactor: true,
+          code: 'two_factor_required', pendingSession: refreshed,
+          ...(isAes ? { sessionKey: state.lastPending.sessionKey } : {}),
+          activeChannel: ch, activeTargetId: selectedPhone, deliveryState: 'sent', resendCooldownSec: 60,
+          verificationChannels: channels,
+          message: ch === 'sms'
+            ? ('已向 ' + (targets.find((t) => t.id === selectedPhone)?.label || '受信任手机号') + ' 发送 6 位短信验证码，请注意查收并输入验证码。')
+            : '已重新向受信任的 Apple 设备发送 6 位验证码，请留意设备弹窗。',
+        };
       }
       if (op === 'store_login_verify') {
         log.verify += 1;
@@ -191,7 +237,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function testManifest() {
   const m = JSON.parse(jsonSource);
-  assert.equal(m.version, '1.4.4');
+  assert.equal(m.version, '1.4.5');
   assert.equal(Array.isArray(m.secrets), true);
   assert.deepEqual(Array.from(m.secrets), [SESSION_SLOT, KEY_SLOT]);
   assert.ok(m.permissions.includes('native') && m.permissions.includes('native-addon') && m.permissions.includes('secrets'));
@@ -636,12 +682,98 @@ async function testAacLegacyAndTtmlCredits() {
   assert.ok(fbAudio.url.startsWith('file://fake/aac-6771326787-fb.m4a'));
 }
 
+async function testTwoFactorChannelsAndSanitizedPrompts() {
+  const p = createPlatform('android');
+  const secrets = makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT]));
+  const rt = boot(secrets, p.nativeHost);
+  const auth = rt.caps['auth@1'];
+  assert.equal(auth.twoFactorChallenge.supportsResend, true);
+  assert.equal(auth.twoFactorChallenge.supportsChannelSwitch, true);
+  assert.equal(auth.twoFactorChallenge.sendMethod, 'sendTwoFactorCode');
+  assert.equal(typeof auth.sendTwoFactorCode, 'function');
+  assert.equal(typeof auth.storeLoginSendCode, 'function');
+
+  p.state.mode = 'twofa';
+  p.state.firstVerify = true;
+  const SECRET_PW = 'pw-channel-switch-secret';
+  const begin = await auth.storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
+  assert.equal(begin.needsTwoFactor, true);
+  assert.equal(begin.sendMethod, 'sendTwoFactorCode');
+  assert.equal(begin.activeChannel, 'trusted_device');
+  assert.ok(Array.isArray(begin.verificationChannels) && begin.verificationChannels.length === 2);
+  // 严禁把内部开发调试方法名暴露给最终用户
+  assert.doesNotMatch(begin.message, /auth@1\.|storeLoginVerify|passwordLogin|pendingToken|twoFactor/);
+
+  // 切换到手机短信验证：自动拉取脱敏手机号并发送至默认号码
+  const sms1 = await auth.sendTwoFactorCode({ pendingToken: begin.pendingToken, channel: 'sms' });
+  assert.equal(sms1.needsTwoFactor, true);
+  assert.equal(sms1.codeSent, true);
+  assert.equal(sms1.activeChannel, 'sms');
+  assert.equal(sms1.activeTargetId, '1');
+  assert.equal(sms1.resendCooldownSec, 60);
+  assert.match(sms1.message, /\+86 ••• •••• ••11/);
+  assert.doesNotMatch(sms1.message, /auth@1\.|storeLoginVerify|passwordLogin|pendingToken/);
+  assert.equal(JSON.stringify(sms1).includes(SECRET_PW), false);
+  const smsChannel = sms1.verificationChannels.find((c) => c.id === 'sms');
+  assert.equal(smsChannel.targets.length, 2);
+  assert.equal(smsChannel.targets[0].selected, true);
+
+  // 通过通用 passwordLogin challengeAction 切换到第二个受信任手机号
+  const sms2 = await auth.passwordLogin({
+    pendingToken: begin.pendingToken,
+    challengeAction: 'switch_channel',
+    channel: 'sms',
+    targetId: '2',
+  });
+  assert.equal(sms2.needsTwoFactor, true);
+  assert.equal(sms2.codeSent, true);
+  assert.equal(sms2.activeTargetId, '2');
+  assert.match(sms2.message, /\+86 ••• •••• ••22/);
+
+  // 切换回受信任设备重发
+  const pushResend = await auth.storeLoginSendCode({ pendingToken: begin.pendingToken, channel: 'trusted_device' });
+  assert.equal(pushResend.needsTwoFactor, true);
+  assert.equal(pushResend.codeSent, true);
+  assert.equal(pushResend.activeChannel, 'trusted_device');
+
+  // 频控失败保留挑战且不丢失 pendingToken
+  p.state.sendCodeMode = 'rate_limited';
+  const limited = await auth.sendTwoFactorCode({ pendingToken: begin.pendingToken, channel: 'sms' });
+  assert.equal(limited.needsTwoFactor, true);
+  assert.equal(limited.codeSent, false);
+  assert.equal(limited.code, 'rate_limited');
+  assert.equal(limited.pendingToken, begin.pendingToken);
+  p.state.sendCodeMode = 'ok';
+
+  // 最终输入 6 位验证码成功完成登录
+  const verified = await auth.storeLoginVerify({ pendingToken: begin.pendingToken, code: '654321' });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.loggedIn, true);
+
+  // 向后兼容：旧原生二进制不支持 store_login_send_code 时，给出友好引导且保留挑战
+  const pOld = createPlatform('windows');
+  pOld.state.supportsSendCode = false;
+  pOld.state.mode = 'twofa';
+  const rtOld = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), pOld.nativeHost);
+  const oldBegin = await rtOld.caps['auth@1'].storeLoginBegin({ email: 'fixture@example.test', password: SECRET_PW });
+  assert.equal(oldBegin.needsTwoFactor, true);
+  assert.equal(oldBegin.verificationChannels[0].canSend, false);
+  const oldResend = await rtOld.caps['auth@1'].sendTwoFactorCode({ pendingToken: oldBegin.pendingToken, channel: 'sms' });
+  assert.equal(oldResend.needsTwoFactor, true);
+  assert.equal(oldResend.codeSent, false);
+  assert.equal(oldResend.code, 'unsupported_op');
+  assert.equal(oldResend.pendingToken, oldBegin.pendingToken);
+  assert.doesNotMatch(oldResend.message, /auth@1\.|storeLoginVerify|passwordLogin/);
+}
+
 for (const platform of ['windows', 'android']) {
   await testWindowsAndAes(platform);
   console.log('[OK] store session/seal/restore/ALAC fixture:', platform);
 }
 await testLoginErrorAndTwoFactor();
 console.log('[OK] two-step login_begin/login_verify + host-headless flows');
+await testTwoFactorChannelsAndSanitizedPrompts();
+console.log('[OK] two-factor push resend, SMS channel switch, sanitized prompts & old-native fallback');
 await testWindowsInteractive();
 console.log('[OK] Windows self-contained interactive dialog continuation');
 await testCrossSchemeSafety();
@@ -649,5 +781,5 @@ console.log('[OK] cross-scheme / missing-key / old-native fail-closed behavior')
 await testAacLegacyAndTtmlCredits();
 console.log('[OK] legacy AAC fallback, needsRelogin hint, and TTML songwriter credits');
 await testManifest();
-console.log('[OK] v1.4.4 manifest / secrets / permissions');
-console.log('[OK] v1.4.4 plugin unified quality & cross-platform verification passed');
+console.log('[OK] v1.4.5 manifest / secrets / permissions');
+console.log('[OK] v1.4.5 plugin unified quality & cross-platform verification passed');

@@ -366,6 +366,7 @@ function activate(coda) {
       needsKey: base.needsKey,
       interactive: Boolean(info.storeInteractiveLogin),
       twoStep: info.storeTwoStepLogin !== false,
+      supportsSendCode: ops.includes('store_login_send_code'),
     };
   }
 
@@ -659,8 +660,115 @@ function activate(coda) {
     return storeLoginSuccessResult();
   }
 
-  function storeChallengeResult(flow, message) {
-    return {
+  function defaultVerificationChannels(activeChannel, canSend) {
+    const active = activeChannel === 'sms' ? 'sms' : 'trusted_device';
+    const sendable = Boolean(canSend);
+    return [
+      {
+        id: 'trusted_device',
+        kind: 'device_push',
+        label: '受信任设备推送',
+        actionLabel: active === 'trusted_device' ? '重新发送至设备' : '改用设备推送',
+        active: active === 'trusted_device',
+        canSend: sendable,
+      },
+      {
+        id: 'sms',
+        kind: 'sms',
+        label: '手机短信验证码',
+        actionLabel: active === 'sms' ? '重新发送短信' : '发送短信验证码',
+        active: active === 'sms',
+        canSend: sendable,
+      },
+    ];
+  }
+
+  function normalizeVerificationChannels(raw, activeChannel, canSend) {
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return defaultVerificationChannels(activeChannel, canSend);
+    }
+    const out = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const id = String(item.id || '').trim();
+      if (!id) continue;
+      const entry = {
+        id,
+        kind: String(item.kind || (id === 'sms' ? 'sms' : 'device_push')),
+        label: String(item.label || (id === 'sms' ? '手机短信验证码' : '受信任设备推送')),
+        actionLabel: String(item.actionLabel || (id === 'sms' ? '发送短信验证码' : '重新发送至设备')),
+        active: Boolean(item.active),
+        canSend: item.canSend === undefined ? Boolean(canSend) : Boolean(item.canSend),
+      };
+      if (Array.isArray(item.targets) && item.targets.length > 0) {
+        const targets = [];
+        for (const t of item.targets) {
+          if (!t || typeof t !== 'object') continue;
+          const tid = String(t.id || '').trim();
+          const tlabel = String(t.label || '').trim();
+          if (!tid || !tlabel) continue;
+          targets.push({ id: tid, label: tlabel, selected: Boolean(t.selected) });
+        }
+        if (targets.length > 0) entry.targets = targets;
+      }
+      out.push(entry);
+    }
+    return out.length > 0 ? out : defaultVerificationChannels(activeChannel, canSend);
+  }
+
+  function syncFlowChallengeMeta(flow, res) {
+    if (!flow || !res || typeof res !== 'object') return;
+    if (typeof res.activeChannel === 'string' && res.activeChannel.trim()) {
+      flow.activeChannel = res.activeChannel.trim();
+    }
+    if (typeof res.activeTargetId === 'string') {
+      flow.activeTargetId = res.activeTargetId.trim();
+    }
+    if (typeof res.deliveryState === 'string' && res.deliveryState.trim()) {
+      flow.deliveryState = res.deliveryState.trim();
+    }
+    if (typeof res.resendCooldownSec === 'number' && Number.isFinite(res.resendCooldownSec)) {
+      flow.resendCooldownSec = Math.max(0, Math.min(300, Math.floor(res.resendCooldownSec)));
+    }
+    if (Array.isArray(res.verificationChannels) && res.verificationChannels.length > 0) {
+      flow.verificationChannels = normalizeVerificationChannels(
+        res.verificationChannels,
+        flow.activeChannel,
+        flow.scheme && flow.scheme.supportsSendCode,
+      );
+    }
+  }
+
+  function defaultChallengeMessage(flow) {
+    const channel = flow && flow.activeChannel === 'sms' ? 'sms' : 'trusted_device';
+    const sent = flow && flow.deliveryState === 'sent';
+    if (channel === 'sms') {
+      const smsChan = Array.isArray(flow && flow.verificationChannels)
+        ? flow.verificationChannels.find((c) => c && c.id === 'sms')
+        : null;
+      const selected = smsChan && Array.isArray(smsChan.targets)
+        ? smsChan.targets.find((t) => t && (t.selected || (flow.activeTargetId && t.id === flow.activeTargetId)))
+        : null;
+      if (selected && selected.label) {
+        return '已向 ' + selected.label + ' 发送 6 位短信验证码，请输入验证码完成登录。';
+      }
+      return '已发送 6 位手机短信验证码，请输入验证码完成登录。';
+    }
+    if (sent) {
+      return '已向受信任的 Apple 设备发送 6 位验证码；如未收到可重新发送或切换手机短信验证。';
+    }
+    return '请输入 6 位 Apple 双重认证验证码；如未收到设备推送，可重新发送或切换手机短信验证。';
+  }
+
+  function storeChallengeResult(flow, message, extra) {
+    const activeChannel = (flow && flow.activeChannel) || 'trusted_device';
+    const channels = normalizeVerificationChannels(
+      flow && flow.verificationChannels,
+      activeChannel,
+      flow && flow.scheme && flow.scheme.supportsSendCode,
+    );
+    const cleanMsg = String(message || '').trim();
+    const out = {
       ok: false,
       loggedIn: false,
       needsTwoFactor: true,
@@ -672,9 +780,19 @@ function activate(coda) {
       challengeId: flow.id,
       flowId: flow.id,
       verifyMethod: 'storeLoginVerify',
+      sendMethod: 'sendTwoFactorCode',
       expiresAt: flow.expiresAt,
-      message: message || 'Apple 要求双重认证：请调用插件 auth@1.storeLoginVerify 提交 6 位验证码，或再次调用 passwordLogin 并附带 twoFactor 与 pendingToken',
+      activeChannel,
+      activeTargetId: String((flow && flow.activeTargetId) || ''),
+      deliveryState: String((flow && flow.deliveryState) || 'pending'),
+      resendCooldownSec: Number((flow && flow.resendCooldownSec) || 0),
+      verificationChannels: channels,
+      message: cleanMsg || defaultChallengeMessage(flow),
     };
+    if (extra && typeof extra === 'object') {
+      Object.assign(out, extra);
+    }
+    return out;
   }
 
   function registerStoreLoginFlow(res, scheme, email) {
@@ -688,6 +806,9 @@ function activate(coda) {
     storeFlowSequence += 1;
     const id = 'store-2fa-' + Date.now().toString(36) + '-' + storeFlowSequence.toString(36) + '-' +
       Math.random().toString(36).slice(2, 10);
+    const activeChannel = typeof res.activeChannel === 'string' && res.activeChannel.trim()
+      ? res.activeChannel.trim()
+      : 'trusted_device';
     const flow = {
       id,
       epoch: storeEpoch,
@@ -696,6 +817,13 @@ function activate(coda) {
       expiresAt: Date.now() + STORE_LOGIN_FLOW_TTL_MS,
       pendingSession: res.pendingSession.trim(),
       key,
+      activeChannel,
+      activeTargetId: typeof res.activeTargetId === 'string' ? res.activeTargetId.trim() : '',
+      deliveryState: typeof res.deliveryState === 'string' && res.deliveryState.trim() ? res.deliveryState.trim() : 'pending',
+      resendCooldownSec: typeof res.resendCooldownSec === 'number' && Number.isFinite(res.resendCooldownSec)
+        ? Math.max(0, Math.min(300, Math.floor(res.resendCooldownSec)))
+        : 0,
+      verificationChannels: normalizeVerificationChannels(res.verificationChannels, activeChannel, scheme.supportsSendCode),
     };
     storeLoginFlows.set(id, flow);
     return flow;
@@ -726,7 +854,7 @@ function activate(coda) {
           ok: false,
           loggedIn: false,
           code: 'secret_store_failed',
-          message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + scheme.id + '）',
+          message: '无法保存加密的 Apple Store 登录态，请检查系统凭据存储权限',
         };
       }
       return commitStoreLoginSuccess(res, scheme, '');
@@ -737,7 +865,10 @@ function activate(coda) {
         return { ok: false, loggedIn: false, code: 'decrypt_failed', message: '无法创建加密的 Apple 双重认证挑战' };
       }
       storeSession.pending = flow.id;
-      return storeChallengeResult(flow);
+      const nativeMsg = typeof res.message === 'string' && res.message.trim() && res.message.trim() !== '2FA required'
+        ? res.message.trim()
+        : '';
+      return storeChallengeResult(flow, nativeMsg);
     }
     const code = nativeErrorCode(res || {});
     return {
@@ -746,6 +877,77 @@ function activate(coda) {
       code,
       message: String((res && res.message) || (code === 'login_failed' ? 'Apple Account 邮箱或密码未通过' : 'Apple Store 登录失败，请稍后重试')),
     };
+  }
+
+  async function sendStoreLoginCodeFlow(flowId, params, mode) {
+    cleanupStoreLoginFlows();
+    const flow = storeLoginFlows.get(String(flowId || '').trim());
+    if (!flow || flow.epoch !== storeEpoch) {
+      return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '双重认证挑战已失效，请重新输入账号密码', expiresAt: 0 };
+    }
+    if (!flow.scheme || !flow.scheme.supportsSendCode) {
+      return storeChallengeResult(
+        flow,
+        '当前原生核心版本暂不支持重新发送或切换手机短信验证，请更新插件原生包，或在受信任 Apple 设备的「设置 → 登录与安全性 → 获取验证码」中查看 6 位验证码。',
+        { code: 'unsupported_op', codeSent: false, deliveryState: 'unsupported', resendCooldownSec: 0 },
+      );
+    }
+    const p = params && typeof params === 'object' ? params : {};
+    const rawChannel = String(p.channel || p.channelId || p.mode || p.method || '').trim().toLowerCase();
+    const channel = rawChannel === 'sms' || rawChannel === 'phone' || rawChannel === 'text'
+      ? 'sms'
+      : (rawChannel === 'trusted_device' || rawChannel === 'device_push' || rawChannel === 'device' || rawChannel === 'push'
+        ? 'trusted_device'
+        : (rawChannel === 'auto' || rawChannel === 'automatic' || !rawChannel ? (flow.activeChannel || 'trusted_device') : rawChannel));
+    const rawTarget = p.targetId !== undefined ? p.targetId : p.phoneId;
+    const parsedTarget = rawTarget !== undefined && rawTarget !== null && String(rawTarget).trim() !== ''
+      ? Number.parseInt(String(rawTarget).trim(), 10)
+      : 0;
+    const epoch = storeEpoch;
+    let raw;
+    try {
+      const payload = { pendingSession: flow.pendingSession, channel };
+      if (Number.isInteger(parsedTarget) && parsedTarget > 0) payload.phoneId = parsedTarget;
+      if (flow.scheme.needsKey) payload.sessionKey = flow.key;
+      raw = await nativeInvokeCore(mode, 'store_login_send_code', payload, { timeoutMs: 30000 });
+    } catch (err) {
+      const errCode = nativeErrorCode(err);
+      if (errCode === 'login_required') {
+        storeLoginFlows.delete(flow.id);
+        return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '双重认证挑战已失效，请重新输入账号密码', clearSaved: true, expiresAt: 0 };
+      }
+      return storeChallengeResult(
+        flow,
+        '暂时无法重新发送验证码，请稍后重试。',
+        { code: errCode || 'network_error', codeSent: false, deliveryState: 'failed', resendCooldownSec: 0 },
+      );
+    }
+    if (epoch !== storeEpoch) {
+      storeLoginFlows.delete(flow.id);
+      return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_cancelled', message: '登录状态已变更，请重新登录', expiresAt: 0 };
+    }
+    const res = unwrapNativeReply(raw);
+    const errCode = nativeErrorCode(res || {});
+    if (res && res.needsTwoFactor === false && errCode === 'login_required') {
+      storeLoginFlows.delete(flow.id);
+      return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: String(res.message || '双重认证挑战已失效，请重新输入账号密码'), clearSaved: Boolean(res.clearSaved), expiresAt: 0 };
+    }
+    if (res && isSealedForScheme(res.pendingSession, flow.scheme)) {
+      flow.pendingSession = res.pendingSession.trim();
+      if (flow.scheme.needsKey && isStoreKey(res.sessionKey)) flow.key = res.sessionKey.trim();
+      flow.expiresAt = Date.now() + STORE_LOGIN_FLOW_TTL_MS;
+    }
+    syncFlowChallengeMeta(flow, res);
+    storeLoginFlows.set(flow.id, flow);
+    const sent = Boolean(res && (res.codeSent === true || (res.ok === true && res.deliveryState === 'sent')));
+    const replyCode = sent
+      ? 'two_factor_required'
+      : String((res && res.code) || errCode || 'delivery_failed');
+    return storeChallengeResult(
+      flow,
+      String((res && res.message) || (sent ? defaultChallengeMessage(flow) : '验证码发送失败，请稍后重试')),
+      { code: replyCode, codeSent: sent },
+    );
   }
 
   // Pick the newest live challenge, optionally restricted to an account hint.
@@ -802,7 +1004,7 @@ function activate(coda) {
           loggedIn: false,
           needsTwoFactor: false,
           code: 'secret_store_failed',
-          message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + flow.scheme.id + '）',
+          message: '无法保存加密的 Apple Store 登录态，请检查系统凭据存储权限',
         };
       }
       return commitStoreLoginSuccess(res, flow.scheme, flow.key);
@@ -819,8 +1021,9 @@ function activate(coda) {
         flow.pendingSession = res.pendingSession.trim();
         if (flow.scheme.needsKey && isStoreKey(res.sessionKey)) flow.key = res.sessionKey.trim();
         flow.expiresAt = Date.now() + STORE_LOGIN_FLOW_TTL_MS;
-        storeLoginFlows.set(flow.id, flow);
       }
+      syncFlowChallengeMeta(flow, res);
+      storeLoginFlows.set(flow.id, flow);
       return storeChallengeResult(flow, String(res.message || '验证码未通过或已过期，请检查后重试'));
     }
     return { ok: false, loggedIn: false, needsTwoFactor: false, code: errCode, message: String((res && res.message) || 'Apple 双重认证校验失败') };
@@ -1695,10 +1898,11 @@ function activate(coda) {
         passwordRequiresNativeAddon: true,
         loginUi: 'plugin-store-native-or-two-step',
         loginUiLabel: 'Apple Account 登录',
-        loginUiHint: '使用 Apple Account 邮箱与密码登录（支持 6 位双重认证），一次登录自动支持无损与高质量播放；会话以密文封存在 coda.secrets 槽位，重启后自动恢复。',
+        loginUiHint: '使用 Apple Account 邮箱与密码登录（支持 6 位受信任设备或短信双重认证），一次登录自动支持无损与高质量播放；登录态在本地加密保存，重启后自动恢复。',
         storeLogin: {
           supportsBegin: true,
           supportsVerify: true,
+          supportsSendCode: true,
           platformInteractiveWindow: 'detected-from-native-info-storeInteractiveLogin',
           fields: [
             { name: 'email', label: 'Apple Account 邮箱', type: 'email', required: true },
@@ -1707,8 +1911,16 @@ function activate(coda) {
           ],
           beginMethod: 'storeLoginBegin',
           verifyMethod: 'storeLoginVerify',
+          sendCodeMethod: 'sendTwoFactorCode',
+          channels: ['trusted_device', 'sms'],
           challengeFields: ['pendingToken', 'challengeId', 'flowId'],
           codeFields: ['twoFactor', 'code', 'verificationCode'],
+        },
+        twoFactorChallenge: {
+          supportsResend: true,
+          supportsChannelSwitch: true,
+          sendMethod: 'sendTwoFactorCode',
+          verifyMethod: 'storeLoginVerify',
         },
         webLoginCookie: {
           loginUrl: APPLE_OFFICIAL_LOGIN_URL,
@@ -1786,13 +1998,27 @@ function activate(coda) {
           const password = String(p.password || '');
           const code = String(p.twoFactor || p.code || p.verificationCode || '').trim();
           let pendingToken = String(p.pendingToken || p.challengeId || p.flowId || p.token || '').trim();
-          if (!pendingToken && (code || p.twoFactorRequired)) {
+          const challengeAction = String(p.challengeAction || p.action || '').trim().toLowerCase();
+          const wantsSendCode = Boolean(
+            challengeAction === 'resend' ||
+            challengeAction === 'switch_channel' ||
+            challengeAction === 'send_code' ||
+            p.resend === true ||
+            (typeof p.switchChannel === 'string' && p.switchChannel.trim()),
+          );
+          if (!pendingToken && (code || p.twoFactorRequired || wantsSendCode)) {
             // Generic-host fallback: some hosts re-call passwordLogin(email,
             // password, code) without echoing our pendingToken. Match the
             // newest live challenge for the same account instead.
             pendingToken = findStoreLoginFlow('', email);
           }
           if (pendingToken) {
+            if (!code && wantsSendCode) {
+              return await sendStoreLoginCodeFlow(pendingToken, {
+                channel: p.channel || p.channelId || p.switchChannel || p.mode,
+                targetId: p.targetId !== undefined ? p.targetId : p.phoneId,
+              }, mode);
+            }
             if (!code) {
               const existing = storeLoginFlows.get(pendingToken);
               if (!existing) {
@@ -1835,7 +2061,7 @@ function activate(coda) {
                     return { ok: false, loggedIn: false, code: 'login_cancelled', message: '登录状态已变更，请重新登录' };
                   }
                   if (!persistStoreSession(ui, scheme, { key: flow.key })) {
-                    return { ok: false, loggedIn: false, code: 'secret_store_failed', message: '无法把加密的 Apple Store 登录态写入 coda.secrets 声明的凭据槽位（' + scheme.id + '）' };
+                    return { ok: false, loggedIn: false, code: 'secret_store_failed', message: '无法保存加密的 Apple Store 登录态，请检查系统凭据存储权限' };
                   }
                   return commitStoreLoginSuccess(ui, scheme, flow.key);
                 }
@@ -1851,7 +2077,7 @@ function activate(coda) {
                 }
                 if (ui && ui.code === 'login_cancelled') {
                   // Keep the challenge valid for an explicit retry via code.
-                  return { ...storeChallengeResult(flow), code: 'login_cancelled', message: '登录窗口已取消，可继续调用 storeLoginVerify 输入 6 位验证码，或再次登录打开窗口' };
+                  return { ...storeChallengeResult(flow), code: 'login_cancelled', message: '已关闭登录窗口，请输入 6 位双重认证验证码完成登录，或重新发起登录' };
                 }
                 if (ui && ui.ok === true && ui.loggedIn !== true && ui.needsTwoFactor === true) return storeChallengeResult(flow);
                 return res;
@@ -1888,6 +2114,28 @@ function activate(coda) {
           }
           return await beginStoreLoginInternal(email, password, mode, scheme);
         },
+        // Cross-platform two-step Step 2a: resend trusted-device push or switch
+        // to SMS delivery on an active 2FA challenge without retyping password.
+        async sendTwoFactorCode(params) {
+          const p = params && typeof params === 'object' ? params : {};
+          const mode = await detectNativeCoreMode();
+          const info = await getNativeCoreInfo(true);
+          const scheme = nativeStoreScheme(info);
+          if (!mode || !scheme) {
+            return { ok: false, loggedIn: false, code: 'store_unavailable', message: '当前原生插件包不包含 Store ALAC / 会话封存能力' };
+          }
+          let token = String(p.pendingToken || p.challengeId || p.flowId || p.token || '').trim();
+          if (!token) {
+            token = findStoreLoginFlow('', String(p.email || p.account || ''));
+          }
+          if (!token) {
+            return { ok: false, loggedIn: false, needsTwoFactor: false, code: 'login_required', message: '双重认证挑战已失效，请重新输入账号密码' };
+          }
+          return await sendStoreLoginCodeFlow(token, p, mode);
+        },
+        async storeLoginSendCode(params) {
+          return await this.sendTwoFactorCode(params);
+        },
         // Cross-platform two-step Step 2: pendingToken + 6-digit code -> logged
         // in. The encrypted challenge (and AES key on non-Windows) stays in
         // per-flow JS memory only; the password never returns to JS or storage.
@@ -1923,7 +2171,7 @@ function activate(coda) {
               ok: false,
               loggedIn: false,
               code: 'unsupported_op',
-              message: '当前平台没有原生插件登录窗口（Win32 仅 Windows 原生包提供），请改用两步 storeLoginBegin + storeLoginVerify，或通用登录容器调用 passwordLogin',
+              message: '当前平台不提供内置独立登录窗口，请直接在应用内登录表单完成邮箱密码与双重认证。',
             };
           }
           const p = params && typeof params === 'object' ? params : {};

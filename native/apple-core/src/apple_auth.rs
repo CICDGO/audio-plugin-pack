@@ -21,6 +21,10 @@ use ureq::tls::{PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 const PLATFORM_ANDROID: c_int = 4;
 const SESSION_STORE: c_int = 1;
 const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+const VERIFY_AUTOMATIC: c_int = 0;
+const VERIFY_TRUSTED_DEVICE: c_int = 1;
+const VERIFY_SMS: c_int = 2;
+const LOGIN_RECOVER_SMS_DELIVERY: u32 = 1;
 
 #[repr(C)]
 struct AauthClientBuffer {
@@ -80,11 +84,32 @@ struct AauthClientConfig {
 
 type TwoFactorCallback =
     Option<unsafe extern "C" fn(*mut c_void, *mut c_char, usize, *mut usize) -> c_int>;
+type PhoneSelectionCallback =
+    Option<unsafe extern "C" fn(*mut c_void, *const c_char, *mut i64) -> c_int>;
+
+#[repr(C)]
+struct AauthVerificationOptions {
+    method: c_int,
+    phone_number_id: i64,
+    code: TwoFactorCallback,
+    select_phone: PhoneSelectionCallback,
+    context: *mut c_void,
+}
 
 unsafe extern "C" {
     fn aauth_client_create(config: *const AauthClientConfig, output: *mut *mut c_void) -> c_int;
     fn aauth_client_free(client: *mut c_void);
     fn aauth_client_last_error() -> *const c_char;
+    fn aauth_client_provision(client: *mut c_void) -> c_int;
+    fn aauth_client_login_ex(
+        client: *mut c_void,
+        email: *const c_char,
+        password: *const c_char,
+        verification: *const AauthVerificationOptions,
+        flags: u32,
+        output: *mut *mut c_void,
+    ) -> c_int;
+    fn aauth_account_session_free(session: *mut c_void);
     fn aauth_client_state(client: *const c_void, output: *mut AauthClientBuffer) -> c_int;
     fn aauth_client_session_data(
         client: *const c_void,
@@ -652,6 +677,146 @@ struct TwoFactorContext {
     requested: bool,
 }
 
+/// Masked trusted phone number metadata returned by Apple's `secondaryAuth` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustedPhoneInfo {
+    pub id: i64,
+    #[serde(rename = "displayNumber")]
+    pub display_number: String,
+}
+
+/// Requested 2FA delivery channel via GrandSlam (`gsa.apple.com`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwoFactorChannel {
+    Automatic,
+    TrustedDevice,
+    Sms,
+}
+
+/// Outcome of an official GrandSlam 2FA delivery request (push or SMS).
+#[derive(Clone, Debug)]
+pub struct TwoFactorDispatch {
+    pub channel: &'static str,
+    pub sent: bool,
+    pub sms_only: bool,
+    pub selected_phone_id: Option<i64>,
+    pub selected_phone_display: Option<String>,
+    pub phones: Vec<TrustedPhoneInfo>,
+    pub detail_code: &'static str,
+}
+
+struct GsaTriggerContext {
+    requested_phone_id: Option<i64>,
+    selected_phone_id: Option<i64>,
+    selected_phone_display: Option<String>,
+    phones: Vec<TrustedPhoneInfo>,
+    phone_callback_called: bool,
+    code_requested: bool,
+    delivery_http_status: Option<i64>,
+    allows_trusted_device: Option<bool>,
+}
+
+fn parse_trusted_phones_json(raw: &str) -> (Vec<TrustedPhoneInfo>, Option<i64>, Option<bool>) {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+        return (Vec::new(), None, None);
+    };
+    let mut phones = Vec::new();
+    let mut delivery_http_status = None;
+    let mut allows_trusted_device = None;
+    for item in items.into_iter().take(32) {
+        let Some(obj) = item.as_object() else { continue };
+        if let Some(status) = obj.get("sms_delivery_status").and_then(Value::as_i64) {
+            if status > 0 && delivery_http_status.is_none() {
+                delivery_http_status = Some(status);
+            }
+        }
+        if let Some(allowed) = obj.get("allows_trusted_device").and_then(Value::as_bool) {
+            allows_trusted_device = Some(allowed);
+        }
+        let Some(id) = obj.get("id").and_then(Value::as_i64).filter(|&v| v > 0) else {
+            continue;
+        };
+        if phones.iter().any(|p: &TrustedPhoneInfo| p.id == id) {
+            continue;
+        }
+        let display = obj
+            .get("display_number")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|| format!("受信任手机号 #{id}"));
+        phones.push(TrustedPhoneInfo {
+            id,
+            display_number: display,
+        });
+    }
+    (phones, delivery_http_status, allows_trusted_device)
+}
+
+unsafe extern "C" fn gsa_phone_selection_callback(
+    context: *mut c_void,
+    phones_json: *const c_char,
+    selected: *mut i64,
+) -> c_int {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if context.is_null() || phones_json.is_null() || selected.is_null() {
+            return -1;
+        }
+        let ctx = unsafe { &mut *(context as *mut GsaTriggerContext) };
+        let Ok(raw) = unsafe { CStr::from_ptr(phones_json) }.to_str() else {
+            return -1;
+        };
+        let (phones, delivery_status, allows_trusted) = parse_trusted_phones_json(raw);
+        if !phones.is_empty() {
+            ctx.phones = phones;
+        }
+        if let Some(allowed) = allows_trusted {
+            ctx.allows_trusted_device = Some(allowed);
+        }
+        if let Some(http_status) = delivery_status {
+            ctx.delivery_http_status = Some(http_status);
+            return -1;
+        }
+        let chosen = ctx
+            .requested_phone_id
+            .and_then(|req_id| ctx.phones.iter().find(|p| p.id == req_id))
+            .or_else(|| ctx.phones.first())
+            .cloned();
+        let Some(chosen) = chosen else {
+            return -1;
+        };
+        ctx.phone_callback_called = true;
+        ctx.selected_phone_id = Some(chosen.id);
+        ctx.selected_phone_display = Some(chosen.display_number);
+        unsafe { *selected = chosen.id };
+        0
+    }));
+    result.unwrap_or(-1)
+}
+
+unsafe extern "C" fn gsa_code_cancel_callback(
+    context: *mut c_void,
+    _output: *mut c_char,
+    _capacity: usize,
+    _written: *mut usize,
+) -> c_int {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if context.is_null() {
+            return -1;
+        }
+        let ctx = unsafe { &mut *(context as *mut GsaTriggerContext) };
+        ctx.code_requested = true;
+        -1
+    }));
+    result.unwrap_or(-1)
+}
+
 unsafe extern "C" fn two_factor_callback(
     context: *mut c_void,
     output: *mut c_char,
@@ -955,6 +1120,124 @@ impl AppleAuthClient {
         })();
         unsafe { aauth_store_session_free(session) };
         result
+    }
+
+    /// Trigger official Apple 2FA verification delivery through GrandSlam (`gsa.apple.com`):
+    /// - `TrustedDevice`: sends/resends the 6-digit push popup to trusted Apple devices.
+    /// - `Sms`: queries `secondaryAuth` for masked trusted phone numbers and dispatches SMS.
+    /// - `Automatic`: follows Apple's account state (`requires_two_factor` vs `requires_sms`).
+    ///
+    /// Cancels synchronously at the code-entry callback after delivery is confirmed, so no
+    /// single-use verification code is consumed before `StoreClient::login` verifies it.
+    pub fn trigger_two_factor(
+        &self,
+        email: &str,
+        password: &str,
+        channel: TwoFactorChannel,
+        phone_id: Option<i64>,
+    ) -> Result<TwoFactorDispatch, String> {
+        let email_c = checked_cstring(email.trim(), "Apple Account email")?;
+        if password.as_bytes().contains(&0) {
+            return Err("Apple Account password contains a NUL character".to_string());
+        }
+        let mut password_bytes = Vec::with_capacity(password.len() + 1);
+        password_bytes.extend_from_slice(password.as_bytes());
+        password_bytes.push(0);
+
+        check(
+            unsafe { aauth_client_provision(self.handle) },
+            "provision Apple Account device",
+        )?;
+
+        let mut ctx = GsaTriggerContext {
+            requested_phone_id: phone_id.filter(|&id| id > 0),
+            selected_phone_id: None,
+            selected_phone_display: None,
+            phones: Vec::new(),
+            phone_callback_called: false,
+            code_requested: false,
+            delivery_http_status: None,
+            allows_trusted_device: None,
+        };
+        let method = match channel {
+            TwoFactorChannel::Automatic => VERIFY_AUTOMATIC,
+            TwoFactorChannel::TrustedDevice => VERIFY_TRUSTED_DEVICE,
+            TwoFactorChannel::Sms => VERIFY_SMS,
+        };
+        // Always pass phone_number_id = 0 and pick inside gsa_phone_selection_callback so
+        // `GET secondaryAuth` always runs and returns the full masked phone list + display labels.
+        let options = AauthVerificationOptions {
+            method,
+            phone_number_id: 0,
+            code: Some(gsa_code_cancel_callback),
+            select_phone: Some(gsa_phone_selection_callback),
+            context: &mut ctx as *mut GsaTriggerContext as *mut c_void,
+        };
+        let mut account_session: *mut c_void = ptr::null_mut();
+        let status = unsafe {
+            aauth_client_login_ex(
+                self.handle,
+                email_c.as_ptr(),
+                password_bytes.as_ptr() as *const c_char,
+                &options,
+                LOGIN_RECOVER_SMS_DELIVERY,
+                &mut account_session,
+            )
+        };
+        password_bytes.fill(0);
+        if !account_session.is_null() {
+            unsafe { aauth_account_session_free(account_session) };
+        }
+        if ctx.code_requested {
+            let actual_channel = if ctx.phone_callback_called || channel == TwoFactorChannel::Sms {
+                "sms"
+            } else {
+                "trusted_device"
+            };
+            let sms_only = (channel == TwoFactorChannel::Automatic && actual_channel == "sms")
+                || ctx.allows_trusted_device == Some(false);
+            return Ok(TwoFactorDispatch {
+                channel: actual_channel,
+                sent: true,
+                sms_only,
+                selected_phone_id: ctx.selected_phone_id,
+                selected_phone_display: ctx.selected_phone_display,
+                phones: ctx.phones,
+                detail_code: "sent",
+            });
+        }
+        if status == 0 {
+            return Ok(TwoFactorDispatch {
+                channel: "trusted_device",
+                sent: false,
+                sms_only: false,
+                selected_phone_id: None,
+                selected_phone_display: None,
+                phones: Vec::new(),
+                detail_code: "not_required",
+            });
+        }
+        if let Some(http_status) = ctx.delivery_http_status {
+            if http_status == 423 || http_status == 429 {
+                return Err("rate_limited: Apple 暂时限制了短信发送频率，请稍后再试".to_string());
+            }
+            return Err("delivery_failed: Apple 短信服务暂时无法发送验证码，请稍后重试".to_string());
+        }
+        let detail = last_sdk_error();
+        let detail_lower = detail.to_ascii_lowercase();
+        if detail_lower.contains("http 423") || detail_lower.contains("http 429") {
+            return Err("rate_limited: Apple 暂时限制了验证码发送频率，请稍后再试".to_string());
+        }
+        if detail_lower.contains("requires sms verification") {
+            return Err("sms_required: 该 Apple 账号仅支持手机短信验证".to_string());
+        }
+        if detail_lower.contains("no trusted sms phone numbers") {
+            return Err("sms_unavailable: 当前 Apple 账号未绑定可用的受信任手机号".to_string());
+        }
+        if status == 4 {
+            return Err("network_error: 连接 Apple 验证服务失败，请检查网络后重试".to_string());
+        }
+        Err("delivery_failed: 暂时无法触发 Apple 验证码发送，请稍后重试".to_string())
     }
 
     /// Issue a signed Store/Play HTTPS request using the saved Store session.

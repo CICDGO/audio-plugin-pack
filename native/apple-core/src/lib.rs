@@ -472,7 +472,7 @@ fn validate_work_dir(raw: &Path) -> Result<PathBuf, PluginCallError> {
 
 fn plugin_info_payload() -> serde_json::Value {
     #[cfg(feature = "apple-auth")]
-    let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login) = (
+    let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login, two_factor_channels) = (
         serde_json::json!(["aac-256", "alac"]),
         false,
         serde_json::json!([
@@ -482,6 +482,7 @@ fn plugin_info_payload() -> serde_json::Value {
             "decrypt_cbc2_to_m4a",
             "store_session_status",
             "store_login_begin",
+            "store_login_send_code",
             "store_login_verify",
             "store_login",
             "store_logout",
@@ -493,9 +494,10 @@ fn plugin_info_payload() -> serde_json::Value {
         serde_json::json!([crate::store_seal::active_scheme()]),
         cfg!(windows),
         true,
+        serde_json::json!(["trusted_device", "sms"]),
     );
     #[cfg(not(feature = "apple-auth"))]
-    let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login) = (
+    let (qualities, alac_paused, ops, store_persistence, store_schemes, interactive_login, two_step_login, two_factor_channels) = (
         serde_json::json!(["aac-256"]),
         true,
         serde_json::json!(["info", "capabilities", "resolve_web_aac", "decrypt_cbc2_to_m4a"]),
@@ -503,6 +505,7 @@ fn plugin_info_payload() -> serde_json::Value {
         serde_json::json!([]),
         false,
         false,
+        serde_json::json!([]),
     );
     serde_json::json!({
         "ok": true,
@@ -515,6 +518,7 @@ fn plugin_info_payload() -> serde_json::Value {
         "storeSealSchemes": store_schemes,
         "storeInteractiveLogin": interactive_login,
         "storeTwoStepLogin": two_step_login,
+        "storeTwoFactorChannels": two_factor_channels,
         "ops": ops,
         "methods": ops,
     })
@@ -705,6 +709,28 @@ fn dispatch_plugin_op(
                 return Err(store_call_error(&result, false));
             }
             Ok(result)
+        }
+        #[cfg(feature = "apple-auth")]
+        "store_login_send_code" => {
+            let pending = req.get("pendingSession").and_then(serde_json::Value::as_str).unwrap_or("");
+            let channel = req
+                .get("channel")
+                .or_else(|| req.get("mode"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("auto");
+            let phone_id = req
+                .get("phoneId")
+                .or_else(|| req.get("targetId"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .filter(|&id| id > 0);
+            let session_key = req
+                .get("sessionKey")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty());
+            Ok(crate::store_session::login_send_code(pending, channel, phone_id, session_key))
         }
         #[cfg(feature = "apple-auth")]
         "store_login_verify" => {
@@ -1072,6 +1098,7 @@ mod plugin_abi_tests {
         {
             assert_eq!(info["alacPaused"], false);
             assert!(info["ops"].as_array().unwrap().iter().any(|v| v == "store_login_begin"));
+            assert!(info["ops"].as_array().unwrap().iter().any(|v| v == "store_login_send_code"));
             assert!(info["ops"].as_array().unwrap().iter().any(|v| v == "store_login_verify"));
             assert!(info["storePersistence"].as_str().unwrap().starts_with("windows-dpapi-v1")
                 || info["storePersistence"].as_str().unwrap().starts_with("ring-aes256gcm-v1"));
