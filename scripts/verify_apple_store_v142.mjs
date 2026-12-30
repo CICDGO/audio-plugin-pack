@@ -237,7 +237,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function testManifest() {
   const m = JSON.parse(jsonSource);
-  assert.equal(m.version, '1.4.5');
+  assert.equal(m.version, '1.4.6');
   assert.equal(Array.isArray(m.secrets), true);
   assert.deepEqual(Array.from(m.secrets), [SESSION_SLOT, KEY_SLOT]);
   assert.ok(m.permissions.includes('native') && m.permissions.includes('native-addon') && m.permissions.includes('secrets'));
@@ -645,11 +645,158 @@ async function testAacLegacyAndTtmlCredits() {
   assert.equal(lyr.main.format, 'ttml');
   assert.match(lyr.main.text, /你住的巷子里/);
   assert.equal(lyr.lrc, "[00:00.00]词曲：周杰伦 / 方文山 / O'Brien ’ &#39;");
+  assert.match(
+    lyr.main.text,
+    /<p begin="00:00\.000" end="00:00\.001">词曲：周杰伦 \/ 方文山 \/ O'Brien ’ &amp;#39;<\/p><p begin="00:05\.00"/,
+    'TTML body also gets XML-escaped credit intro line for cross-platform clients',
+  );
 
   const t0 = Date.now();
   const bigLyr = await rt.caps['lyrics@1'].getLyrics({ id: '1721454799' });
   assert.ok(Date.now() - t0 < 500, 'bounded TTML credit scan completes quickly');
   assert.equal(bigLyr.lrc, '[00:00.00]词曲：FrontWriter');
+
+  // Namespaced <itunes:songwriter>, Apple Music /credits (CN & HK fallback & US), composerName fallback,
+  // existing-credit dedup, and graceful no-credits passthrough — preserving verbatim <span> and x-bg backing vocals.
+  const fakeDevTok = 'eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIs.' + 'x'.repeat(40) + '.' + 'y'.repeat(40);
+  const rtCredits = boot(makeSecrets({}, new Set([SESSION_SLOT, KEY_SLOT])), null, {
+    net: {
+      fetch: async (url) => {
+        if (url.startsWith('https://music.apple.com/cn/')) {
+          return { ok: true, status: 200, text: async () => '<script src="assets/index~credits.js"></script>', json: async () => ({}) };
+        }
+        if (url === 'https://music.apple.com/assets/index~credits.js') {
+          return { ok: true, status: 200, text: async () => 'const k="' + fakeDevTok + '";', json: async () => ({}) };
+        }
+        // 1) AMLL TTML without <songwriter> + CN 404 -> HK /credits 200 (like 《周杰伦 - 爱在西元前》 1721454235)
+        if (url.includes('/am-lyrics/1721454235.ttml')) {
+          const ttml = '<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><head><metadata><amll:meta key="musicName" value="爱在西元前"/></metadata></head><body><div begin="31.360"><p begin="31.360" end="34.866" ttm:agent="v1"><span begin="31.360" end="31.698">古</span><span begin="31.698" end="31.931">巴</span><span ttm:role="x-bg"><span begin="33.000" end="34.000">(和声)</span></span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        if (url.includes('/v1/catalog/cn/songs/1721454235/credits')) {
+          return { ok: false, status: 404, text: async () => '{}', json: async () => ({}) };
+        }
+        if (url.includes('/v1/catalog/hk/songs/1721454235/credits')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => '{}',
+            json: async () => ({
+              data: [
+                {
+                  attributes: { kind: 'performer', title: '演出藝人' },
+                  relationships: { 'credit-artists': { data: [{ attributes: { name: '周杰倫', roleNames: ['主唱', '鋼琴'] } }] } },
+                },
+                {
+                  attributes: { kind: 'composer-and-lyrics', title: '作曲與填詞' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [
+                        { attributes: { name: '周杰倫', roleNames: ['作曲'] } },
+                        { attributes: { name: '方文山', roleNames: ['填詞'] } },
+                        { attributes: { name: '林邁可', roleNames: ['編曲'] } },
+                      ],
+                    },
+                  },
+                },
+                {
+                  attributes: { kind: 'production-and-engineering', title: '製作與工程' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [{ attributes: { name: '周杰倫', roleNames: ['監製'] } }],
+                    },
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        // 2) Official/namespaced <itunes:songwriters><itunes:songwriter> when /credits is 404
+        if (url.includes('/am-lyrics/2000001.ttml')) {
+          const ttml = '<tt xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><head><metadata><itunes:songwriters><itunes:songwriter>周杰伦</itunes:songwriter><itunes:songwriter>方文山</itunes:songwriter></itunes:songwriters></metadata></head><body><div><p begin="10.0s" end="14.0s"><span begin="10.0s" end="11.0s">青</span><span begin="11.0s" end="14.0s">花</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        // 3) TTML already has intro credit <p> -> must not inject duplicate credit <p>
+        if (url.includes('/am-lyrics/2000002.ttml')) {
+          const ttml = '<tt><head><metadata><itunes:songwriter>方文山</itunes:songwriter></metadata></head><body><div><p begin="0.0s" end="2.0s">作词：方文山</p><p begin="10.0s" end="14.0s"><span begin="10.0s" end="11.0s">词</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        // 4) Track with no credits anywhere -> graceful passthrough
+        if (url.includes('/am-lyrics/2000003.ttml')) {
+          const ttml = '<tt><body><div><p begin="5.0s" end="8.0s"><span begin="5.0s" end="6.0s">纯</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        // 5) Track with Songwriter + Producer (English/CN roles)
+        if (url.includes('/am-lyrics/1122782283.ttml')) {
+          const ttml = '<tt><body><div><p begin="20.0s" end="24.0s"><span begin="20.0s" end="21.0s">Look</span></p></div></body></tt>';
+          return { ok: true, status: 200, text: async () => ttml, json: async () => ({}) };
+        }
+        if (url.includes('/v1/catalog/cn/songs/1122782283/credits')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => '{}',
+            json: async () => ({
+              data: [
+                {
+                  attributes: { kind: 'composer-and-lyrics' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [
+                        { attributes: { name: 'Chris Martin', roleNames: ['词曲作者'] } },
+                        { attributes: { name: 'Guy Berryman', roleNames: ['Songwriter'] } },
+                      ],
+                    },
+                  },
+                },
+                {
+                  attributes: { kind: 'production-and-engineering' },
+                  relationships: {
+                    'credit-artists': {
+                      data: [{ attributes: { name: 'Ken Nelson', roleNames: ['Producer'] } }],
+                    },
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+      },
+    },
+  });
+
+  const aiZai = await rtCredits.caps['lyrics@1'].getLyrics({ id: '1721454235' });
+  assert.equal(aiZai.main.format, 'ttml');
+  assert.equal(
+    aiZai.lrc,
+    '[00:00.00]作词：方文山\n[00:00.00]作曲：周杰倫\n[00:00.00]编曲：林邁可\n[00:00.00]监制：周杰倫',
+  );
+  assert.match(aiZai.main.text, /<p begin="00:00\.000" end="00:00\.001">作词：方文山<\/p>/);
+  assert.match(aiZai.main.text, /<p begin="00:00\.000" end="00:00\.001">作曲：周杰倫<\/p>/);
+  assert.match(aiZai.main.text, /<span begin="31\.360" end="31\.698">古<\/span>/, 'verbatim span preserved');
+  assert.match(aiZai.main.text, /<span ttm:role="x-bg"><span begin="33\.000" end="34\.000">\(和声\)<\/span><\/span>/, 'backing vocal preserved');
+  assert.equal(aiZai.lrc.includes('主唱'), false, 'performer instruments excluded');
+
+  const nsWriter = await rtCredits.caps['lyrics@1'].getLyrics({ id: '2000001' });
+  assert.equal(nsWriter.lrc, '[00:00.00]词曲：周杰伦 / 方文山');
+  assert.match(nsWriter.main.text, /<p begin="00:00\.000" end="00:00\.001">词曲：周杰伦 \/ 方文山<\/p><p begin="10\.0s"/);
+
+  const alreadyHasCredit = await rtCredits.caps['lyrics@1'].getLyrics({ id: '2000002' });
+  assert.equal(alreadyHasCredit.main.text.match(/begin="00:00\.000"/g), null, 'existing intro credit in TTML is not duplicated');
+
+  const noCredits = await rtCredits.caps['lyrics@1'].getLyrics({ id: '2000003' });
+  assert.equal(noCredits.lrc, noCredits.main.text, 'no fabricated credits when absent');
+  assert.equal(noCredits.main.text.includes('词曲：'), false);
+
+  const composerFallback = await rtCredits.caps['lyrics@1'].getLyrics({
+    id: '2000003',
+    data: { composerName: '陈奕迅 & 林夕' },
+  });
+  assert.equal(composerFallback.lrc, '[00:00.00]词曲：陈奕迅 / 林夕');
+
+  const yellow = await rtCredits.caps['lyrics@1'].getLyrics({ id: '1122782283' });
+  assert.equal(yellow.lrc, '[00:00.00]词曲：Chris Martin / Guy Berryman\n[00:00.00]制作人：Ken Nelson');
 
   // Unified 'lossless' falls back smoothly to AAC 256K if ALAC returns unavailable while media-user-token is present,
   // and still surfaces needsRelogin + reloginMessage so the client can prompt relogin for lossless.
@@ -700,6 +847,8 @@ async function testTwoFactorChannelsAndSanitizedPrompts() {
   assert.equal(begin.needsTwoFactor, true);
   assert.equal(begin.sendMethod, 'sendTwoFactorCode');
   assert.equal(begin.activeChannel, 'trusted_device');
+  assert.equal(p.log.begin, 1, 'storeLoginBegin calls native store_login_begin exactly once');
+  assert.equal(p.log.sendCode, 0, 'storeLoginBegin never invokes store_login_send_code automatically');
   assert.ok(Array.isArray(begin.verificationChannels) && begin.verificationChannels.length === 2);
   // 严禁把内部开发调试方法名暴露给最终用户
   assert.doesNotMatch(begin.message, /auth@1\.|storeLoginVerify|passwordLogin|pendingToken|twoFactor/);
@@ -781,5 +930,5 @@ console.log('[OK] cross-scheme / missing-key / old-native fail-closed behavior')
 await testAacLegacyAndTtmlCredits();
 console.log('[OK] legacy AAC fallback, needsRelogin hint, and TTML songwriter credits');
 await testManifest();
-console.log('[OK] v1.4.5 manifest / secrets / permissions');
-console.log('[OK] v1.4.5 plugin unified quality & cross-platform verification passed');
+console.log('[OK] v1.4.6 manifest / secrets / permissions');
+console.log('[OK] v1.4.6 plugin unified quality & cross-platform verification passed');

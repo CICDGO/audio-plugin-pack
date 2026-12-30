@@ -1029,6 +1029,36 @@ impl AppleAuthClient {
         parse_json_buffer(unsafe { take_buffer(buffer) }, "store headers")
     }
 
+    /// Build the NUL-terminated Store `authenticateAccount` password buffer.
+    /// When a 6-digit 2FA code is already available (such as during
+    /// `store_login_verify`), append it directly to the password so
+    /// `StoreClient::login` submits `password + code` on its very first
+    /// `authenticateAccount` POST instead of sending a bare-password
+    /// `attempt="1"` request first (which would trigger a duplicate 2FA push
+    /// on the user's trusted Apple devices).
+    pub(crate) fn build_store_login_password_bytes(
+        password: &str,
+        two_factor_code: Option<&str>,
+    ) -> Result<(Vec<u8>, bool), String> {
+        if password.as_bytes().contains(&0) {
+            return Err("Apple Account password contains a NUL character".to_string());
+        }
+        let clean_code = two_factor_code.map(str::trim).filter(|c| !c.is_empty());
+        if let Some(code_str) = clean_code {
+            if code_str.as_bytes().contains(&0) {
+                return Err("Apple two-factor code contains a NUL character".to_string());
+            }
+        }
+        let mut password_bytes =
+            Vec::with_capacity(password.len() + clean_code.map_or(0, str::len) + 1);
+        password_bytes.extend_from_slice(password.as_bytes());
+        if let Some(code_str) = clean_code {
+            password_bytes.extend_from_slice(code_str.as_bytes());
+        }
+        password_bytes.push(0);
+        Ok((password_bytes, clean_code.is_some()))
+    }
+
     /// Sign in with Apple Account credentials and persist the Store session
     /// into this client's in-memory state. Returns the SDK session info.
     pub fn login(
@@ -1038,17 +1068,10 @@ impl AppleAuthClient {
         two_factor_code: Option<&str>,
     ) -> Result<Value, String> {
         let email_c = checked_cstring(email.trim(), "Apple Account email")?;
-        if password.as_bytes().contains(&0) {
-            return Err("Apple Account password contains a NUL character".to_string());
-        }
-        let mut password_bytes = Vec::with_capacity(password.len() + 1);
-        password_bytes.extend_from_slice(password.as_bytes());
-        password_bytes.push(0);
-        let mut code = two_factor_code
-            .map(|c| c.trim().as_bytes().to_vec())
-            .unwrap_or_default();
+        let (mut password_bytes, had_code) =
+            Self::build_store_login_password_bytes(password, two_factor_code)?;
         let mut ctx = TwoFactorContext {
-            code: if code.is_empty() { None } else { Some(code.clone()) },
+            code: None,
             requested: false,
         };
         let mut session: *mut c_void = ptr::null_mut();
@@ -1070,14 +1093,12 @@ impl AppleAuthClient {
         };
         // Best-effort scrub of password/code copies on every exit path.
         password_bytes.fill(0);
-        code.fill(0);
-        if let Some(slot) = ctx.code.as_mut() {
-            slot.fill(0);
-        }
-        let had_code = ctx.code.is_some();
         let requested_code = ctx.requested;
-        if status != 0 && requested_code && !had_code {
-            return Err("two_factor_required: Apple requested a verification code".to_string());
+        if status != 0 && requested_code {
+            if !had_code {
+                return Err("two_factor_required: Apple requested a verification code".to_string());
+            }
+            return Err("login_failed: Apple rejected the verification code".to_string());
         }
         if let Err(error) = check(status, "Apple Store login") {
             // A rejected password/code is a login failure, not a missing
@@ -1463,5 +1484,48 @@ mod tests {
             .expect("proof");
         assert_eq!(packet.len(), 708);
         assert_eq!(&packet[..4], &[4, 2, 0, 1]);
+    }
+
+    #[test]
+    fn store_login_appends_two_factor_code_directly_to_avoid_duplicate_prompt() {
+        let (bare, had_code) =
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", None).unwrap();
+        assert!(!had_code);
+        assert_eq!(bare, b"secret-pw\0");
+
+        let (blank, had_blank) =
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", Some("   ")).unwrap();
+        assert!(!had_blank);
+        assert_eq!(blank, b"secret-pw\0");
+
+        let (combined, had_combined) =
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", Some(" 123456 "))
+                .unwrap();
+        assert!(had_combined);
+        assert_eq!(combined, b"secret-pw123456\0");
+
+        assert!(AppleAuthClient::build_store_login_password_bytes("bad\0pw", None).is_err());
+        assert!(
+            AppleAuthClient::build_store_login_password_bytes("secret-pw", Some("12\0345")).is_err()
+        );
+
+        // When callback receives no pre-supplied code, it cancels synchronously and marks requested=true.
+        let mut ctx = TwoFactorContext {
+            code: None,
+            requested: false,
+        };
+        let mut buf = [0i8; 16];
+        let mut written = 99usize;
+        let rc = unsafe {
+            two_factor_callback(
+                &mut ctx as *mut TwoFactorContext as *mut c_void,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut written,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert!(ctx.requested);
+        assert_eq!(written, 99);
     }
 }

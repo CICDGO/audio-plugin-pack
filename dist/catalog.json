@@ -1,14 +1,14 @@
 {
   "name": "社区音乐平台扩展集",
   "version": "1.0.0",
-  "updatedAt": 1798595138160,
+  "updatedAt": 1798599717359,
   "plugins": [
     {
       "id": "itunes",
       "sourceId": "itunes",
       "name": "Apple Music",
       "shortName": "Apple",
-      "version": "1.4.5",
+      "version": "1.4.6",
       "author": "Community Contributors",
       "description": "使用有效 Apple Music 订阅账号，通过插件内置纯本地 FairPlay 原生核心自动择优播放无损 ALAC 与高质量 AAC 256K 整曲；登录会话以密文封存至 coda.secrets 槽位并在重启后自动恢复，支持资料库同步与试听。",
       "brandColor": "#FA2D48",
@@ -101,20 +101,20 @@
       },
       "iconUrl": "icons/itunes.png",
       "url": "packages/itunes.codaplugin",
-      "sha256": "77221527e3bfdd5ffa3694b31f65bd18b7da358a21830d425d48305c5463725e",
-      "sizeBytes": 38747,
+      "sha256": "8441ea93f263df10a5b8ab54b1c02c6d3c531dc38713fe6d4419f54352a0db9f",
+      "sizeBytes": 41219,
       "variants": {
         "windows-x86_64": {
           "targetTriple": "x86_64-pc-windows-msvc",
-          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.8/itunes-windows-x86_64.codaplugin",
-          "sha256": "fbd82ffb196d3a6366b2b00c65157908bd703aef08baf003f1ec9b79c40e5f66",
-          "sizeBytes": 2087305
+          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.9/itunes-windows-x86_64.codaplugin",
+          "sha256": "ce587f2fdbe41d4010252f142e722e9a365c72228141de5d0e67bd82374746e2",
+          "sizeBytes": 2089576
         },
         "android-arm64-v8a": {
           "targetTriple": "aarch64-linux-android",
-          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.8/itunes-android-arm64-v8a.codaplugin",
-          "sha256": "3d2998621a781648ea4ba8e3dc572a990e9a89e46d9ce86a286f8d9f580ad162",
-          "sizeBytes": 2416713
+          "url": "https://github.com/CICDGO/audio-plugin-pack/releases/download/v1.4.9/itunes-android-arm64-v8a.codaplugin",
+          "sha256": "e7ac02227a39cba05691982f4f26c1f65a31114e25342e90d658b94c879dab09",
+          "sizeBytes": 2419232
         }
       }
     },

@@ -153,7 +153,7 @@ function activate(coda) {
     }
   }
 
-  async function ampRequest(method, pathAndQuery, mutToken, bodyObj, allowRetry) {
+  async function ampRequest(method, pathAndQuery, mutToken, bodyObj, allowRetry, timeoutMs) {
     // 统一使用 music.apple.com 公开网页身份与 media-user-token 凭据。
     const devToken = await getDevToken(false);
     if (!devToken) throw new Error('无法连接 Apple Music 官方服务');
@@ -164,14 +164,14 @@ function activate(coda) {
       Referer: 'https://music.apple.com/',
     };
     if (mutToken) headers['Media-User-Token'] = mutToken;
-    const opts = { method, cookies: false, headers, timeout: 10000 };
+    const opts = { method, cookies: false, headers, timeout: Number(timeoutMs) || 10000 };
     if (bodyObj !== undefined) opts.json = bodyObj;
     const res = await coda.net.fetch('https://amp-api.music.apple.com' + pathAndQuery, opts);
     if ((res.status === 401 || res.status === 403) && allowRetry !== false) {
       cachedDevToken = '';
       cachedAt = 0;
       const fresh = await getDevToken(true);
-      if (fresh) return ampRequest(method, pathAndQuery, mutToken, bodyObj, false);
+      if (fresh) return ampRequest(method, pathAndQuery, mutToken, bodyObj, false, timeoutMs);
     }
     if (res.status === 401 || res.status === 403) {
       throw new Error('Apple Music 会话已失效，请重新授权');
@@ -182,8 +182,8 @@ function activate(coda) {
     return typeof res.json === 'function' ? res.json().catch(() => null) : null;
   }
 
-  async function ampGet(pathAndQuery, mutToken, allowRetry) {
-    return ampRequest('GET', pathAndQuery, mutToken, undefined, allowRetry);
+  async function ampGet(pathAndQuery, mutToken, allowRetry, timeoutMs) {
+    return ampRequest('GET', pathAndQuery, mutToken, undefined, allowRetry, timeoutMs);
   }
 
   async function verifyProfile(rawCookie) {
@@ -1809,6 +1809,7 @@ function activate(coda) {
           const MAX_TTML_CREDIT_SCAN_CHARS = 65536;
           const MAX_TTML_SONGWRITERS = 16;
           const MAX_WRITER_RAW_CHARS = 512;
+          const CREDIT_PREFIX_RE = /^\s*(作词|作曲|词曲|编曲|填词|制作人|监制|作詞|詞曲|編曲|填詞|監製|Lyrics|Composed|Composer)\s*[:：]/i;
           const decodeXml = (raw) => String(raw || '')
             .replace(/&#x([0-9a-fA-F]{1,6});/gi, (_full, hex) => {
               const cp = Number.parseInt(hex, 16);
@@ -1828,59 +1829,250 @@ function activate(coda) {
             .replace(/&amp;/gi, '&')
             .replace(/\s+/g, ' ')
             .trim();
-          const extractTtmlCreditsLrc = (ttmlText) => {
+          const escapeXmlText = (raw) => String(raw || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+          const pushCreditName = (list, raw) => {
+            if (!Array.isArray(list) || list.length >= MAX_TTML_SONGWRITERS) return;
+            const clean = String(raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (clean && !list.includes(clean)) list.push(clean);
+          };
+          const emptyBuckets = () => ({
+            lyricists: [],
+            composers: [],
+            songwriters: [],
+            arrangers: [],
+            producers: [],
+            execProducers: [],
+            composerName: '',
+          });
+          const classifyCreditRole = (roleRaw) => {
+            const role = String(roleRaw || '').trim();
+            if (!role) return '';
+            const lower = role.toLowerCase();
+            if (
+              role === '作词' || role === '作詞' || role === '填词' || role === '填詞' ||
+              role === '作词人' || role === '作词家' || role === '作詞人' || role === '作詞家' ||
+              lower === 'lyricist' || lower === 'lyrics' || lower === 'lyrics by'
+            ) return 'lyricists';
+            if (
+              role === '作曲' || role === '作曲家' || role === '作曲人' ||
+              lower === 'composer' || lower === 'composed by' || lower === 'music'
+            ) return 'composers';
+            if (
+              role === '词曲' || role === '詞曲' || role === '词曲作者' || role === '詞曲作者' ||
+              lower === 'songwriter' || lower === 'songwriters' || lower === 'writer' || lower === 'writers'
+            ) return 'songwriters';
+            if (
+              role === '编曲' || role === '編曲' || role === '编曲人' || role === '編曲人' ||
+              lower === 'arranger' || lower === 'arranged by' || lower === 'arrangement'
+            ) return 'arrangers';
+            if (
+              role === '制作人' || role === '製作人' ||
+              lower === 'producer' || lower === 'produced by'
+            ) return 'producers';
+            if (
+              role === '监制' || role === '監製' || role === '执行监制' || role === '執行監製' ||
+              lower === 'executive producer'
+            ) return 'execProducers';
+            return '';
+          };
+          const extractTtmlHeadCredits = (ttmlText) => {
+            const buckets = emptyBuckets();
             const raw = String(ttmlText || '');
-            const boundedPrefix = raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS + 7);
-            const headEnd = boundedPrefix.toLowerCase().indexOf('</head>');
-            const scanText = headEnd >= 0 && headEnd < MAX_TTML_CREDIT_SCAN_CHARS
-              ? boundedPrefix.slice(0, headEnd + 7)
+            const boundedPrefix = raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS + 16);
+            const headCloseMatch = /<\/(?:[a-zA-Z0-9_-]+:)?head>/i.exec(boundedPrefix);
+            const scanText = headCloseMatch && headCloseMatch.index < MAX_TTML_CREDIT_SCAN_CHARS
+              ? boundedPrefix.slice(0, headCloseMatch.index + headCloseMatch[0].length)
               : raw.slice(0, MAX_TTML_CREDIT_SCAN_CHARS);
             const lowerScan = scanText.toLowerCase();
-            const writers = [];
-            const openRe = /<songwriter\b[^>]{0,256}>/gi;
+            const openRe = /<(?:([a-zA-Z0-9_-]+):)?songwriter\b[^>]{0,256}>/gi;
             let m;
-            while (writers.length < MAX_TTML_SONGWRITERS && (m = openRe.exec(scanText)) !== null) {
+            while (buckets.songwriters.length < MAX_TTML_SONGWRITERS && (m = openRe.exec(scanText)) !== null) {
+              const prefix = m[1] ? (m[1].toLowerCase() + ':') : '';
+              const closeTag = '</' + prefix + 'songwriter>';
               const contentStart = openRe.lastIndex;
-              const closeIdx = lowerScan.indexOf('</songwriter>', contentStart);
+              const closeIdx = lowerScan.indexOf(closeTag, contentStart);
               if (closeIdx < 0) break;
               if (closeIdx - contentStart <= MAX_WRITER_RAW_CHARS) {
                 const inner = scanText.slice(contentStart, closeIdx).replace(/<[^>]{0,256}>/g, '');
-                const name = decodeXml(inner);
-                if (name && !writers.includes(name)) writers.push(name);
+                pushCreditName(buckets.songwriters, decodeXml(inner));
               }
-              openRe.lastIndex = closeIdx + 13;
+              openRe.lastIndex = closeIdx + closeTag.length;
             }
-            if (writers.length === 0) {
-              const composer = String((song && song.data && song.data.composerName) || '').slice(0, MAX_WRITER_RAW_CHARS).trim();
-              if (composer) {
-                composer.split(/[\/、,&]+/).map((s) => s.trim()).filter(Boolean).forEach((n) => {
-                  if (writers.length < MAX_TTML_SONGWRITERS && !writers.includes(n)) writers.push(n);
-                });
-              }
+            const metaRe = /<(?:[a-zA-Z0-9_-]+:)?meta\b([^>]{1,512})\/?>/gi;
+            let metaCount = 0;
+            while (metaCount < 128 && (m = metaRe.exec(scanText)) !== null) {
+              metaCount += 1;
+              const attrs = m[1] || '';
+              const keyMatch = /\bkey\s*=\s*(?:"([^"]{1,64})"|'([^']{1,64})')/i.exec(attrs);
+              const valMatch = /\bvalue\s*=\s*(?:"([^"]{1,512})"|'([^']{1,512})')/i.exec(attrs);
+              if (!keyMatch || !valMatch) continue;
+              const bucket = classifyCreditRole(decodeXml(keyMatch[1] || keyMatch[2] || ''));
+              if (bucket) pushCreditName(buckets[bucket], decodeXml(valMatch[1] || valMatch[2] || ''));
             }
-            return writers.length > 0 ? '[00:00.00]词曲：' + writers.join(' / ') : '';
+            return buckets;
           };
+          const parseAmpCreditsPayload = (payload) => {
+            const buckets = emptyBuckets();
+            const categories = payload && Array.isArray(payload.data) ? payload.data : [];
+            let count = 0;
+            for (let i = 0; i < categories.length; i++) {
+              const cat = categories[i];
+              const kind = String((cat && cat.attributes && cat.attributes.kind) || '').toLowerCase();
+              if (kind && kind !== 'composer-and-lyrics' && kind !== 'production-and-engineering') continue;
+              const artists = (cat && cat.relationships && cat.relationships['credit-artists'] && Array.isArray(cat.relationships['credit-artists'].data))
+                ? cat.relationships['credit-artists'].data
+                : [];
+              for (let j = 0; j < artists.length; j++) {
+                const attr = artists[j] && artists[j].attributes;
+                const name = String((attr && attr.name) || '').slice(0, MAX_WRITER_RAW_CHARS).trim();
+                const roles = attr && Array.isArray(attr.roleNames) ? attr.roleNames : [];
+                if (!name || roles.length === 0) continue;
+                for (let k = 0; k < roles.length; k++) {
+                  const bucket = classifyCreditRole(roles[k]);
+                  if (bucket) {
+                    pushCreditName(buckets[bucket], name);
+                    count += 1;
+                  }
+                }
+              }
+            }
+            return count > 0 ? buckets : null;
+          };
+          const fetchAmpSongCredits = async (trackId, mt) => {
+            if (!/^[1-9]\d{0,18}$/.test(trackId)) return null;
+            const region = await storefront();
+            const candidates = [];
+            const addRegion = (code) => {
+              const c = String(code || '').trim().toLowerCase();
+              if (/^[a-z]{2}$/.test(c) && !candidates.includes(c)) candidates.push(c);
+            };
+            const pathMatch = /^\/([a-z]{2})\//i.exec(String((song && song.data && song.data.webPlayerPath) || ''));
+            if (pathMatch) addRegion(pathMatch[1]);
+            addRegion(region);
+            addRegion(publicCountry(region));
+            for (let i = 0; i < candidates.length; i++) {
+              try {
+                const data = await ampGet(
+                  '/v1/catalog/' + candidates[i] + '/songs/' + encodeURIComponent(trackId) + '/credits?l=zh-Hans-CN',
+                  mt || undefined,
+                  false,
+                  2600,
+                );
+                const parsed = parseAmpCreditsPayload(data);
+                if (parsed) return parsed;
+              } catch (_e) {}
+            }
+            // 部分早期单曲未开放 /credits 子资源但目录详情保留 composerName，仅在本地缺省时轻量兜底一次。
+            if (!String((song && song.data && song.data.composerName) || '').trim()) {
+              for (let i = 0; i < candidates.length; i++) {
+                try {
+                  const detail = await ampGet(
+                    '/v1/catalog/' + candidates[i] + '/songs/' + encodeURIComponent(trackId) + '?l=zh-Hans-CN',
+                    mt || undefined,
+                    false,
+                    2200,
+                  );
+                  const composer = String((detail && detail.data && detail.data[0] && detail.data[0].attributes && detail.data[0].attributes.composerName) || '').trim();
+                  if (composer) {
+                    const fallback = emptyBuckets();
+                    fallback.composerName = composer;
+                    return fallback;
+                  }
+                } catch (_e) {}
+              }
+            }
+            return null;
+          };
+          const buildCreditLines = (ampCredits, ttmlCredits) => {
+            const amp = ampCredits || emptyBuckets();
+            const head = ttmlCredits || emptyBuckets();
+            const lyricists = amp.lyricists.length > 0 ? amp.lyricists : head.lyricists;
+            const composers = amp.composers.length > 0 ? amp.composers : head.composers;
+            const arrangers = amp.arrangers.length > 0 ? amp.arrangers : head.arrangers;
+            const producers = amp.producers.length > 0 ? amp.producers : head.producers;
+            const execProducers = producers.length === 0 ? amp.execProducers : [];
+            const lines = [];
+            if (lyricists.length > 0) lines.push('作词：' + lyricists.join(' / '));
+            if (composers.length > 0) lines.push('作曲：' + composers.join(' / '));
+            if (lyricists.length === 0 && composers.length === 0) {
+              const writers = [];
+              const sourceWriters = amp.songwriters.length > 0 ? amp.songwriters : head.songwriters;
+              for (let i = 0; i < sourceWriters.length; i++) pushCreditName(writers, sourceWriters[i]);
+              if (writers.length === 0) {
+                const rawComposer = String(
+                  (song && song.data && song.data.composerName) || amp.composerName || '',
+                ).slice(0, MAX_WRITER_RAW_CHARS).trim();
+                if (rawComposer) {
+                  rawComposer.split(/[\/、,&]+/).forEach((part) => pushCreditName(writers, part));
+                }
+              }
+              if (writers.length > 0) lines.push('词曲：' + writers.join(' / '));
+            }
+            if (arrangers.length > 0) lines.push('编曲：' + arrangers.join(' / '));
+            if (producers.length > 0) lines.push('制作人：' + producers.join(' / '));
+            if (execProducers.length > 0) lines.push('监制：' + execProducers.join(' / '));
+            return lines;
+          };
+          const injectTtmlCredits = (ttmlText, creditLines) => {
+            const raw = String(ttmlText || '');
+            if (!Array.isArray(creditLines) || creditLines.length === 0) return raw;
+            const bodyMatch = /<(?:[a-zA-Z0-9_-]+:)?body\b[^>]*>/i.exec(raw);
+            if (!bodyMatch) return raw;
+            const bodyAfter = bodyMatch.index + bodyMatch[0].length;
+            const probeSlice = raw.slice(bodyAfter, bodyAfter + 8192);
+            const pScanRe = /<((?:[a-zA-Z0-9_-]+:)?)p\b[^>]*>([\s\S]*?)<\/\1p>/gi;
+            let checked = 0;
+            let pm;
+            while (checked < 8 && (pm = pScanRe.exec(probeSlice)) !== null) {
+              checked += 1;
+              const plain = decodeXml(String(pm[2] || '').replace(/<[^>]{0,256}>/g, ''));
+              if (CREDIT_PREFIX_RE.test(plain)) return raw;
+            }
+            const firstPMatch = /<((?:[a-zA-Z0-9_-]+:)?)p\b/i.exec(raw.slice(bodyAfter));
+            if (!firstPMatch) return raw;
+            const insertAt = bodyAfter + firstPMatch.index;
+            const pTag = (firstPMatch[1] || '') + 'p';
+            const injected = creditLines
+              .map((line) => '<' + pTag + ' begin="00:00.000" end="00:00.001">' + escapeXmlText(line) + '</' + pTag + '>')
+              .join('');
+            return raw.slice(0, insertAt) + injected + raw.slice(insertAt);
+          };
+          const buildTtmlReply = (rawTtml, provider, ampCredits) => {
+            const txt = String(rawTtml || '');
+            const headCredits = extractTtmlHeadCredits(txt);
+            const creditLines = buildCreditLines(ampCredits, headCredits);
+            const enrichedTtml = injectTtmlCredits(txt, creditLines);
+            const creditLrc = creditLines.map((line) => '[00:00.00]' + line).join('\n');
+            return {
+              main: { format: 'ttml', text: enrichedTtml },
+              ttml: enrichedTtml,
+              lrc: creditLrc || enrichedTtml,
+              provider,
+            };
+          };
+          const mt = extractMediaUserToken(savedCookie);
+          const creditsPromise = fetchAmpSongCredits(id, mt).catch(() => null);
           try {
             if (/^[a-zA-Z0-9_-]+$/.test(id)) {
               const amll = await coda.net.fetch('https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/am-lyrics/' + id + '.ttml', { cookies: false, timeout: 2600 });
               if (amll.ok) {
                 const txt = await amll.text();
                 if (txt.indexOf('<tt') >= 0 && txt.indexOf('<p') >= 0) {
-                  const creditLrc = extractTtmlCreditsLrc(txt);
-                  return { main: { format: 'ttml', text: txt }, ttml: txt, lrc: creditLrc || txt, provider: 'AMLL TTML DB' };
+                  return buildTtmlReply(txt, 'AMLL TTML DB', await creditsPromise);
                 }
               }
             }
           } catch (_e) {}
-          const mt = extractMediaUserToken(savedCookie);
           if (!mt) return null;
           try {
             const region = await storefront();
             const data = await ampGet('/v1/catalog/' + region + '/songs/' + encodeURIComponent(id) + '/lyrics?l=zh-Hans-CN', mt);
             const ttml = data && data.data && data.data[0] && data.data[0].attributes && data.data[0].attributes.ttml;
             if (ttml && String(ttml).trim()) {
-              const creditLrc = extractTtmlCreditsLrc(String(ttml));
-              return { main: { format: 'ttml', text: ttml }, ttml, lrc: creditLrc || ttml, provider: 'Apple Music' };
+              return buildTtmlReply(ttml, 'Apple Music', await creditsPromise);
             }
           } catch (_e) {}
           return null;

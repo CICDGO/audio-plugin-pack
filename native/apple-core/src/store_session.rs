@@ -489,6 +489,37 @@ fn attach_pending(value: &mut Value, sealed: String, key: Option<String>) {
     }
 }
 
+fn build_two_factor_begin_reply(
+    client: &AppleAuthClient,
+    email: &str,
+    password: &str,
+    key: Option<&str>,
+) -> Value {
+    // Store `authenticateAccount` (-22947) already initiated the initial 2FA
+    // challenge for this login attempt. Do NOT immediately call GrandSlam
+    // `trigger_two_factor` here, otherwise Apple sends a duplicate 2FA push.
+    // Users who did not receive the trusted-device prompt or prefer SMS can
+    // explicitly trigger GrandSlam delivery via `store_login_send_code`.
+    let meta = PendingChallengeMeta {
+        active_channel: "trusted_device".to_string(),
+        ..Default::default()
+    };
+    let (pending, session_key) = match pending_from_client(client, email, password, &meta, key) {
+        Ok((pending, session_key)) if !pending.is_empty() => (pending, session_key),
+        Ok(_) => return fixed_error("decrypt_failed", "无法保存双重认证挑战", false),
+        Err(err) => return pending_error(&err),
+    };
+    let mut value = json!({
+        "ok": true,
+        "loggedIn": false,
+        "needsTwoFactor": true,
+        "message": "Apple 要求双重认证，请输入受信任设备上收到的 6 位验证码；如未收到设备推送，可重新发送或切换手机短信验证。",
+    });
+    attach_challenge_meta(&mut value, &meta, "pending", 0);
+    attach_pending(&mut value, pending, session_key);
+    value
+}
+
 /// First step of the platform-agnostic two-step Store login: submit email and
 /// password. Returns either a signed-in sealed session or a sealed pending
 /// challenge. The challenge encloses the temporary credentials so the second
@@ -521,57 +552,7 @@ pub fn login_begin(email: &str, password: &str, key: Option<&str>) -> Value {
             value
         }
         Err(error) if error.starts_with("two_factor_required") => {
-            // The legacy Android Store endpoint (-22947) does not reliably push a
-            // 2FA notification to trusted devices and exposes no SMS channel.
-            // Immediately trigger Apple's official GrandSlam 2FA delivery here on
-            // a best-effort basis so trusted Apple devices receive the 6-digit popup
-            // (or SMS-only accounts automatically dispatch SMS).
-            let mut meta = PendingChallengeMeta {
-                active_channel: "trusted_device".to_string(),
-                ..Default::default()
-            };
-            let (delivery_state, cooldown_sec, message) =
-                match client.trigger_two_factor(email, password, TwoFactorChannel::Automatic, None) {
-                    Ok(dispatch) if dispatch.sent => {
-                        meta = meta_from_dispatch(&dispatch, &meta);
-                        if dispatch.channel == "sms" {
-                            let label = dispatch
-                                .selected_phone_display
-                                .as_deref()
-                                .unwrap_or("受信任手机号");
-                            (
-                                "sent",
-                                60,
-                                format!("已向 {label} 发送 6 位短信验证码，请输入验证码完成登录。"),
-                            )
-                        } else {
-                            (
-                                "sent",
-                                60,
-                                "已向受信任的 Apple 设备发送 6 位验证码；如未收到可重新发送或切换手机短信验证。".to_string(),
-                            )
-                        }
-                    }
-                    _ => (
-                        "manual",
-                        0,
-                        "Apple 要求双重认证，请输入 6 位验证码；如未收到设备推送，可重新发送或切换手机短信验证。".to_string(),
-                    ),
-                };
-            let (pending, session_key) = match pending_from_client(&client, email, password, &meta, key) {
-                Ok((pending, session_key)) if !pending.is_empty() => (pending, session_key),
-                Ok(_) => return fixed_error("decrypt_failed", "无法保存双重认证挑战", false),
-                Err(err) => return pending_error(&err),
-            };
-            let mut value = json!({
-                "ok": true,
-                "loggedIn": false,
-                "needsTwoFactor": true,
-                "message": message,
-            });
-            attach_challenge_meta(&mut value, &meta, delivery_state, cooldown_sec);
-            attach_pending(&mut value, pending, session_key);
-            value
+            build_two_factor_begin_reply(&client, email, password, key)
         }
         Err(error) => {
             let (code, message) = classify_native_error(&error);
@@ -1550,5 +1531,31 @@ mod tests {
             let altered = format!("{prefix}{}", base64::engine::general_purpose::STANDARD.encode(raw));
             assert!(open_pending(&altered, Some(key_str)).is_err());
         }
+    }
+
+    #[test]
+    fn login_begin_two_factor_reply_does_not_trigger_extra_delivery_and_exposes_channels() {
+        let client = AppleAuthClient::open(None).expect("SDK in-memory client");
+        let reply = build_two_factor_begin_reply(&client, "user@example.test", "secret-pw-999", None);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["loggedIn"], false);
+        assert_eq!(reply["needsTwoFactor"], true);
+        assert_eq!(reply["activeChannel"], "trusted_device");
+        assert_eq!(reply["deliveryState"], "pending");
+        assert_eq!(reply["resendCooldownSec"], 0);
+        assert!(!reply.to_string().contains("secret-pw-999"));
+        let channels = reply["verificationChannels"].as_array().unwrap();
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0]["id"], "trusted_device");
+        assert_eq!(channels[0]["canSend"], true);
+        assert_eq!(channels[1]["id"], "sms");
+        assert_eq!(channels[1]["canSend"], true);
+        let pending = reply["pendingSession"].as_str().unwrap();
+        assert!(pending.starts_with(store_seal::active_prefix()));
+        let key = reply["sessionKey"].as_str();
+        let (opened, _) = open_pending(pending, key).expect("pending envelope roundtrips");
+        assert_eq!(opened.email, "user@example.test");
+        assert_eq!(opened.password, "secret-pw-999");
+        assert_eq!(opened.active_channel, "trusted_device");
     }
 }
